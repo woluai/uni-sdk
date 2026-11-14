@@ -857,6 +857,69 @@ POST /sync/:workspaceId/apply                       Body: { ops: SyncOp[] }   //
   later replay. Reads continue to serve the last-known view (optionally from a
   host-provided snapshot) while offline.
 
+### Sync documents
+
+A **document log** per record: a durable, gapless, ordered list of opaque
+updates plus an optional snapshot. The server never reads the bytes — the app
+picks its merge (a CRDT such as Yjs, or a strict op log with `expectSeq`).
+Bytes are base64 on the wire. `seq` is per document, starts at 1, has no gaps,
+and is assigned in commit order. Tombstoning the record drops its log.
+
+```
+GET  /sync/:workspaceId/docs/:ns/:collection/:id?after=N
+     → { seq, snapshotSeq, snapshot: base64 | null, updates: [{ seq, data }] }
+POST /sync/:workspaceId/docs/:ns/:collection/:id/updates
+     Body: { data: base64, expectSeq?: number, origin?: clientId }   → { seq }
+POST /sync/:workspaceId/docs/:ns/:collection/:id/snapshot
+     Body: { data: base64, seq: number }                             → { snapshotSeq }
+```
+
+- **read** returns updates after `max(after, snapshotSeq)`. A reader behind the
+  snapshot (`after < snapshotSeq`) also gets `snapshot`, the state through
+  `snapshotSeq`. Both come from one statement, so a compaction can't split them.
+- **updates** appends one update (at most 256 KiB). `expectSeq` makes it
+  conditional on the log still being at that seq; `0` = only into an empty log.
+  A mismatch is 409 `doc_seq_conflict`. A tombstoned record is 410
+  `doc_deleted`. `origin` (the live socket's `clientId`) keeps the sender from
+  getting its own update back on the socket.
+- **snapshot** stores a state covering every update through `seq` (at most
+  8 MiB) and drops those updates. An older snapshot is a no-op; a `seq` past
+  the head is 400 `doc_seq_ahead`.
+- Writes need Pro (403 `plan_required`); reads stay open to members.
+
+### Sync live socket
+
+`WS /v1/sync/:workspaceId/live` (also `/api/v1/sync/...`), authenticated like
+the relay: `Sec-WebSocket-Protocol: unified-bearer.<token>` (echoed) or
+`Authorization: Bearer`. Connect to unified-api directly — dev proxies drop the
+upgrade. Frames are JSON; `doc` is `{ ns, collection, id }`.
+
+```
+client → server
+  { type: "join",     doc }
+  { type: "leave",    doc }
+  { type: "update",   doc, ref, data, expectSeq? }
+  { type: "presence", doc, state }            // state: any JSON ≤ 4 KiB, null clears
+server → client
+  { type: "hello",    clientId }
+  { type: "ack",      doc, ref, seq }          // the sender's update is stored
+  { type: "nack",     doc, ref, code, message }
+  { type: "update",   doc, seq, data, origin } // to everyone else in the room
+  { type: "presence", doc, clientId, userId, state }   // userId is server-stamped
+  { type: "poke",     syncId, ns: string[] }   // records changed: fetch a delta
+  { type: "error",    message }
+```
+
+- An update is **stored before** it is acked or broadcast. One socket's updates
+  get seqs in the order sent; broadcasts from different senders may arrive out
+  of seq order, so clients hold back gaps and fill them from `GET …/docs`.
+- `poke` goes to every socket on the workspace after any `apply`.
+- Presence is per socket and disappears when it leaves or disconnects. On
+  `join`, the server sends the presence already in the room.
+- Sockets drop on deploys and at the 3600 s request timeout. Clients reconnect,
+  re-`join`, resend unacked updates (at-least-once) and catch up over HTTP.
+  The hub is in memory on one instance.
+
 ## Namespace sharing
 
 A generic, domain-agnostic grant layer so **any** marketplace app can expose a

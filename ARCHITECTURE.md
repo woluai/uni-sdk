@@ -13,6 +13,7 @@ without forcing any consumer to bundle Node-only or test-only modules.
 @unifiedai/sdk/node      → strict superset; adds OAuth/PKCE/keychain/loopback
 @unifiedai/sdk/logos     → brand-logo helpers (~58 KB data-URI table, kept out of the core bundle)
 @unifiedai/sdk/testing   → test doubles (FakeSyncServer, createLocalSharingRuntime)
+@unifiedai/sdk/yjs       → bindYDoc(doc, ydoc) for sdk.sync documents (yjs is an optional peer dep)
 ```
 
 Bundlers auto-resolve via the `browser` / `node` export conditions in
@@ -28,6 +29,8 @@ src/
 │   └── index.ts              # @unifiedai/sdk/logos entry — brand-logo helpers (~58 KB data-URIs)
 ├── testing/
 │   └── index.ts              # @unifiedai/sdk/testing entry — FakeSyncServer + local sharing runtime
+├── yjs/
+│   └── index.ts              # @unifiedai/sdk/yjs entry — bindYDoc over a SyncDoc
 ├── auth/
 │   └── browser-sign-in.ts    # browser sign-in helper
 ├── assets/
@@ -57,7 +60,7 @@ src/
 │   ├── sharing.ts            # public namespace-grant types (sdk.storage.grants / sdk.sync.grants)
 │   ├── fs/                   # jailed file workspace (cloud backend, path jail, errors)
 │   ├── storage/              # typed collections (cloud + in-memory backends)
-│   ├── sync/                 # workspace sync engine (+ fake-server, exported via /testing)
+│   ├── sync/                 # workspace sync engine, document logs (doc.ts), live socket (live.ts) (+ fake-server, exported via /testing)
 │   ├── actions.ts            # ─┐
 │   ├── artifacts.ts          #  │
 │   ├── audio.ts              #  │

@@ -331,6 +331,38 @@ Local UnifiedApp/desktop injects a shared `grantStore` + `MemoryBackend` (or
 without production unified-api. Cloud Pro-gating (`plan_required`) stays in
 the contract; deploy comes later.
 
+## Live documents and presence
+
+For content several people edit at once (rich text, a canvas), keep the body
+in a **document log** and the listing fields (title, preview) on the record.
+With Yjs:
+
+```ts
+import * as Y from "yjs";
+import { bindYDoc } from "@unifiedai/sdk/yjs";
+
+const ws = sdk.sync.workspace(workspaceId);
+const doc = ws.doc({ ns: "my-app", collection: "boards", id });
+const ydoc = new Y.Doc();
+const binding = await bindYDoc(doc, ydoc);   // loads, then syncs both ways
+
+doc.setPresence({ name: "Ada" });             // others see { clientId, userId, state }
+doc.onPresence((peers) => render(peers));
+
+binding.unbind();
+doc.close();
+```
+
+Edits from other people arrive in under a second over the workspace's live
+socket; without one, the doc polls. Remote updates carry `REMOTE_ORIGIN`, so a
+`Y.UndoManager` that tracks only local origins undoes only your own edits.
+
+For a list-style app on records only, `sdk.sync.workspace(id, { live: true })`
+fetches changes as soon as anyone writes, instead of on the next 5 s poll.
+
+The socket opens with the first open document (or `live: true`) and closes 60 s
+after the page is hidden. See PROTOCOL.md §Sync documents / §Sync live socket.
+
 ## Standalone dev
 
 `vite dev` runs your app outside the shell. The `unifiedApp()` plugin aliases
