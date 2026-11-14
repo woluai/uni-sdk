@@ -1,4 +1,15 @@
 import { MemoryGrantStore } from "../_kv/sharing.js";
+interface FakePeer {
+    sock: FakeSocketLike;
+    clientId: string;
+    workspaceId: string;
+    rooms: Set<string>;
+    presence: Map<string, unknown>;
+}
+interface FakeSocketLike {
+    deliver(frame: unknown): void;
+    drop(): void;
+}
 export interface FakeSyncServerOptions {
     /** Workspace ids that reject blob ops with 400 `blobs_not_supported_in_shared_workspaces`. */
     sharedWorkspaces?: string[];
@@ -30,7 +41,49 @@ export declare class FakeSyncServer {
     private cloudPlanId;
     /** Number of requests served — for asserting no redundant round-trips. */
     requestCount: number;
+    private readonly peers;
+    private peerCounter;
+    private socketsRefused;
+    private dropNextAck;
+    /** Frames the fake socket received, for assertions. */
+    readonly socketLog: Array<{
+        clientId: string;
+        frame: Record<string, unknown>;
+    }>;
+    /**
+     * A WebSocket class bound to this server, for
+     * `sdk.sync.workspace(id, { webSocket: server.WebSocket })`. Speaks the same
+     * frames as unified-api's live hub, asynchronously (one macrotask per hop).
+     */
+    readonly WebSocket: typeof WebSocket;
     constructor(opts?: FakeSyncServerOptions);
+    /** Close every open fake socket (as a deploy or network drop would). */
+    dropSockets(): void;
+    /** While on, new fake sockets close immediately (clients fall back to HTTP). */
+    refuseSockets(on: boolean): void;
+    /** Store the next socket update, then drop the socket before acking it. */
+    dropAfterNextStore(): void;
+    /** Number of open fake sockets. */
+    get socketCount(): number;
+    /** A document log's raw state, for assertions. */
+    docLog(workspaceId: string, ns: string, collection: string, id: string): {
+        seq: number;
+        snapshotSeq: number;
+        updates: number;
+    } | null;
+    /** @internal — the fake socket's server half. */
+    _socketOpen(url: string, sock: FakeSocketLike): FakePeer | null;
+    /** @internal */
+    _socketClose(peer: FakePeer): void;
+    /** @internal */
+    _socketMessage(peer: FakePeer, text: string): void;
+    private leaveRoom;
+    private publishDoc;
+    private poke;
+    private docAppend;
+    /** Server-side append (bypassing HTTP), broadcast to live rooms like a real write. */
+    appendDoc(workspaceId: string, ns: string, collection: string, id: string, data: Uint8Array): number;
+    private docRoute;
     /** Override the caller's plan for the Pro gate (`0` = Free). */
     setCloudPlanId(id: number | undefined): void;
     /** Bump the epoch so the next bootstrap/delta with an older cursor → 409. */
@@ -79,4 +132,5 @@ export declare class FakeSyncServer {
     private nsVisible;
     private handleGrants;
 }
+export {};
 //# sourceMappingURL=fake-server.d.ts.map

@@ -124,6 +124,16 @@ export interface WorkspaceSyncOptions {
      * this base and returns to it on recovery.
      */
     pollIntervalMs?: number;
+    /**
+     * Open the workspace's live socket on `start()`: a change made anywhere
+     * (a "poke") triggers a delta fetch at once instead of on the next poll.
+     * Documents (`doc()`) always use the socket while open, whatever this says.
+     */
+    live?: boolean;
+    /** Absolute unified-api base for the live socket (see live.ts for the fallbacks). */
+    wsBaseUrl?: string;
+    /** WebSocket implementation (tests, node). Defaults to `globalThis.WebSocket`. */
+    webSocket?: typeof WebSocket;
 }
 export interface SyncDeltaOptions {
     cursor: string;
@@ -150,5 +160,29 @@ export interface SyncDeltaPage {
     records: SyncDeltaRecord[];
     cursor: string;
     hasMore: boolean;
+}
+/** Which record a document log belongs to. */
+export interface DocRef {
+    ns: string;
+    collection: string;
+    id: string;
+}
+/** What `SyncDoc.load()` returns: apply `snapshot` (if any), then `updates` in order. */
+export interface SyncDocLoad {
+    snapshot: Uint8Array | null;
+    updates: Uint8Array[];
+    /** The log's seq as of this read. */
+    seq: number;
+}
+/** Passed with each remote update. `snapshot: true` = state through `seq` (we fell behind a compaction). */
+export interface DocUpdateInfo {
+    seq: number;
+    snapshot: boolean;
+}
+/** Someone else in a document. `userId` is stamped by the server; `state` is whatever they set. */
+export interface PresencePeer {
+    clientId: string;
+    userId: string;
+    state: unknown;
 }
 //# sourceMappingURL=types.d.ts.map

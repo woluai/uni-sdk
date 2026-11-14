@@ -5352,6 +5352,345 @@ class Observable {
   }
 }
 
+// src/resources/sync/doc.ts
+var POLL_MS = 3000;
+var GAP_WAIT_MS = 400;
+var refCounter = 0;
+
+class SyncDoc {
+  client;
+  workspaceId;
+  ref;
+  socket;
+  onClose;
+  seq = 0;
+  snapshotSeq = 0;
+  loaded = false;
+  closed = false;
+  ahead = new Map;
+  pending = [];
+  updateListeners = new Set;
+  presenceListeners = new Set;
+  peers = new Map;
+  myPresence = null;
+  gapTimer = null;
+  pollTimer = null;
+  catchingUp = null;
+  unsubs = [];
+  release = null;
+  joined = false;
+  key;
+  frameListener = (f) => this.onFrame(f);
+  constructor(client, workspaceId, ref, socket, onClose) {
+    this.client = client;
+    this.workspaceId = workspaceId;
+    this.ref = ref;
+    this.socket = socket;
+    this.onClose = onClose;
+    this.key = JSON.stringify([ref.ns, ref.collection, ref.id]);
+  }
+  async load() {
+    if (this.closed)
+      throw new Error("SyncDoc is closed");
+    this.unsubs.push(this.socket.onFrame(this.frameListener));
+    this.unsubs.push(this.socket.onConnection((c) => this.onConnection(c)));
+    this.release = this.socket.retain();
+    this.socket.join(this.key, this.ref);
+    this.joined = true;
+    const res = await this.read(0);
+    this.seq = res.seq;
+    this.snapshotSeq = res.snapshotSeq;
+    this.loaded = true;
+    this.dropAhead();
+    this.drain();
+    this.syncPolling();
+    return {
+      snapshot: res.snapshot ? base64ToBytes(res.snapshot) : null,
+      updates: res.updates.map((u) => base64ToBytes(u.data)),
+      seq: res.seq
+    };
+  }
+  async readFrom(after = 0) {
+    const res = await this.read(after);
+    this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
+    return {
+      snapshot: res.snapshot ? base64ToBytes(res.snapshot) : null,
+      updates: res.updates.map((u) => base64ToBytes(u.data)),
+      seq: res.seq
+    };
+  }
+  onUpdate(listener) {
+    this.updateListeners.add(listener);
+    return () => this.updateListeners.delete(listener);
+  }
+  append(data, opts = {}) {
+    if (this.closed)
+      return Promise.reject(new Error("SyncDoc is closed"));
+    return new Promise((resolve, reject) => {
+      const p = {
+        ref: `r${++refCounter}`,
+        data: bytesToBase64(data),
+        resolve,
+        reject,
+        sent: false,
+        ...opts.expectSeq !== undefined ? { expectSeq: opts.expectSeq } : {}
+      };
+      this.pending.push(p);
+      this.flushPending();
+    });
+  }
+  async snapshot(state, seq) {
+    const res = await this.client.request(this.path("/snapshot"), {
+      method: "POST",
+      body: { data: bytesToBase64(state), seq },
+      retry: false
+    });
+    this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
+  }
+  setPresence(state) {
+    this.myPresence = state ?? null;
+    this.socket.send({ type: "presence", doc: this.ref, state: this.myPresence });
+  }
+  presence() {
+    return [...this.peers.values()];
+  }
+  onPresence(listener) {
+    this.presenceListeners.add(listener);
+    return () => this.presenceListeners.delete(listener);
+  }
+  get live() {
+    return this.socket.connected;
+  }
+  close() {
+    if (this.closed)
+      return;
+    this.closed = true;
+    if (this.joined)
+      this.socket.leave(this.key);
+    for (const u of this.unsubs.splice(0))
+      u();
+    if (this.gapTimer)
+      clearTimeout(this.gapTimer);
+    if (this.pollTimer)
+      clearInterval(this.pollTimer);
+    this.release?.();
+    for (const p of this.pending.splice(0))
+      p.reject(new Error("SyncDoc closed"));
+    this.onClose();
+  }
+  sameDoc(doc) {
+    const d = doc;
+    return !!d && d.ns === this.ref.ns && d.collection === this.ref.collection && d.id === this.ref.id;
+  }
+  onFrame(frame) {
+    if (!this.sameDoc(frame.doc))
+      return;
+    if (frame.type === "update") {
+      const seq = Number(frame.seq);
+      if (seq > this.seq && !this.ahead.has(seq))
+        this.ahead.set(seq, base64ToBytes(String(frame.data)));
+      this.drain();
+    } else if (frame.type === "ack" || frame.type === "nack") {
+      const i = this.pending.findIndex((p2) => p2.ref === frame.ref);
+      if (i < 0)
+        return;
+      const p = this.pending.splice(i, 1)[0];
+      if (frame.type === "ack")
+        this.ownSeq(p, Number(frame.seq));
+      else
+        p.reject(Object.assign(new Error(String(frame.message ?? frame.code)), { code: frame.code }));
+    } else if (frame.type === "presence") {
+      const clientId = String(frame.clientId);
+      if (frame.state === null || frame.state === undefined)
+        this.peers.delete(clientId);
+      else
+        this.peers.set(clientId, { clientId, userId: String(frame.userId), state: frame.state });
+      this.emitPresence();
+    }
+  }
+  onConnection(connected) {
+    if (this.closed)
+      return;
+    if (connected) {
+      if (this.myPresence !== null)
+        this.socket.send({ type: "presence", doc: this.ref, state: this.myPresence });
+      for (const p of this.pending)
+        p.sent = false;
+      this.flushPending();
+      if (this.loaded)
+        this.catchUp();
+    } else {
+      if (this.peers.size) {
+        this.peers.clear();
+        this.emitPresence();
+      }
+      if (this.pending.length)
+        this.flushPending();
+    }
+    this.syncPolling();
+  }
+  ownSeq(p, seq) {
+    if (seq > this.seq)
+      this.ahead.set(seq, null);
+    this.socket.echo({ type: "update", doc: this.ref, seq, data: p.data, origin: "local" }, this.frameListener);
+    p.resolve({ seq });
+    this.drain();
+  }
+  drain() {
+    if (!this.loaded)
+      return;
+    for (;; ) {
+      const next = this.seq + 1;
+      if (!this.ahead.has(next))
+        break;
+      const data = this.ahead.get(next);
+      this.ahead.delete(next);
+      this.seq = next;
+      if (data)
+        this.emitUpdate(data, { seq: next, snapshot: false });
+    }
+    if (this.ahead.size && !this.gapTimer) {
+      this.gapTimer = setTimeout(() => {
+        this.gapTimer = null;
+        if (this.ahead.size)
+          this.catchUp();
+      }, GAP_WAIT_MS);
+    }
+  }
+  dropAhead() {
+    for (const seq of this.ahead.keys())
+      if (seq <= this.seq)
+        this.ahead.delete(seq);
+  }
+  catchUp() {
+    if (!this.catchingUp) {
+      this.catchingUp = this.doCatchUp().finally(() => {
+        this.catchingUp = null;
+      });
+    }
+    return this.catchingUp;
+  }
+  async doCatchUp() {
+    if (this.closed || !this.loaded)
+      return;
+    let res;
+    try {
+      res = await this.read(this.seq);
+    } catch {
+      return;
+    }
+    if (this.closed)
+      return;
+    if (res.snapshot) {
+      this.seq = res.snapshotSeq;
+      this.emitUpdate(base64ToBytes(res.snapshot), { seq: res.snapshotSeq, snapshot: true });
+    }
+    this.snapshotSeq = res.snapshotSeq;
+    for (const u of res.updates) {
+      if (u.seq <= this.seq)
+        continue;
+      if (!this.ahead.has(u.seq))
+        this.ahead.set(u.seq, base64ToBytes(u.data));
+    }
+    this.drain();
+    this.dropAhead();
+  }
+  flushPending() {
+    if (this.socket.connected) {
+      for (const p of this.pending) {
+        if (p.sent)
+          continue;
+        const frame = { type: "update", doc: this.ref, ref: p.ref, data: p.data };
+        if (p.expectSeq !== undefined)
+          frame.expectSeq = p.expectSeq;
+        p.sent = this.socket.send(frame);
+      }
+      return;
+    }
+    this.flushHttp();
+  }
+  httpFlushing = false;
+  async flushHttp() {
+    if (this.httpFlushing)
+      return;
+    this.httpFlushing = true;
+    try {
+      while (!this.socket.connected && this.pending.length && !this.closed) {
+        const p = this.pending[0];
+        p.sent = true;
+        try {
+          const res = await this.client.request(this.path("/updates"), {
+            method: "POST",
+            body: {
+              data: p.data,
+              ...p.expectSeq !== undefined ? { expectSeq: p.expectSeq } : {},
+              ...this.socket.clientId ? { origin: this.socket.clientId } : {}
+            },
+            retry: false
+          });
+          this.pending.shift();
+          this.ownSeq(p, res.seq);
+        } catch (err) {
+          const status = err.status;
+          if (status !== undefined && status < 500 && status !== 429) {
+            this.pending.shift();
+            const body = err.body;
+            p.reject(Object.assign(new Error(err.message), {
+              code: typeof body?.code === "string" ? body.code : err.code,
+              status,
+              cause: err
+            }));
+            continue;
+          }
+          p.sent = false;
+          break;
+        }
+      }
+    } finally {
+      this.httpFlushing = false;
+    }
+  }
+  syncPolling() {
+    const want = this.loaded && !this.closed && !this.socket.connected;
+    if (want && !this.pollTimer) {
+      this.pollTimer = setInterval(() => {
+        if (this.pending.length)
+          this.flushHttp();
+        this.catchUp();
+      }, POLL_MS);
+    } else if (!want && this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+  read(after) {
+    return this.client.request(this.path(""), {
+      method: "GET",
+      query: { after },
+      retry: false
+    });
+  }
+  path(suffix) {
+    const r = this.ref;
+    return `/api/v1/sync/${encodeURIComponent(this.workspaceId)}/docs/${encodeURIComponent(r.ns)}/${encodeURIComponent(r.collection)}/${encodeURIComponent(r.id)}${suffix}`;
+  }
+  emitUpdate(data, info) {
+    for (const l of this.updateListeners) {
+      try {
+        l(data, info);
+      } catch {}
+    }
+  }
+  emitPresence() {
+    const peers = this.presence();
+    for (const l of this.presenceListeners) {
+      try {
+        l(peers);
+      } catch {}
+    }
+  }
+}
+
 // src/resources/sync/errors.ts
 var syncError = subsystemError;
 function isEpochMismatch(err) {
@@ -5362,6 +5701,257 @@ function isEpochMismatch(err) {
     return false;
   const body = e.body;
   return !!body && typeof body === "object" && body.code === "cursor_epoch_mismatch";
+}
+
+// src/localAgents/config.ts
+var config = {};
+function configureLocalAgents(next) {
+  config = { ...config, ...next };
+}
+function localAgentsConfig() {
+  return config;
+}
+async function unifiedToken() {
+  const client = config.client;
+  if (!client)
+    return null;
+  try {
+    const token = await client.accessToken();
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+function unifiedApiUrl() {
+  return config.client?.apiUrl ?? "";
+}
+function relayWsBase() {
+  const explicit = config.wsBaseUrl?.trim();
+  if (explicit)
+    return withApiPrefix(explicit);
+  const api = unifiedApiUrl().trim();
+  if (api && /^https?:\/\//i.test(api))
+    return withApiPrefix(api);
+  const origin = typeof location !== "undefined" ? location.origin : "http://localhost";
+  return `${origin}/api/v1`;
+}
+function withApiPrefix(base) {
+  const trimmed = base.replace(/\/+$/, "");
+  return /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
+}
+
+// src/resources/sync/live.ts
+var HIDDEN_CLOSE_MS = 60000;
+var BACKOFF_MIN_MS = 1000;
+var BACKOFF_MAX_MS = 30000;
+function withApiPrefix2(base) {
+  const trimmed = base.replace(/\/+$/, "");
+  return /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
+}
+function liveSocketUrl(client, workspaceId, explicit) {
+  const api = client.apiUrl.trim();
+  const configured = localAgentsConfig().wsBaseUrl?.trim();
+  const base = explicit?.trim() && withApiPrefix2(explicit.trim()) || configured && withApiPrefix2(configured) || /^https?:\/\//i.test(api) && withApiPrefix2(api) || `${typeof location !== "undefined" ? location.origin : "http://localhost"}/api/v1`;
+  const url = new URL(`${base}/sync/${encodeURIComponent(workspaceId)}/live`);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.toString();
+}
+
+class LiveSocket {
+  client;
+  workspaceId;
+  opts;
+  clientId = null;
+  ws = null;
+  holders = 0;
+  listeners = new Set;
+  connectListeners = new Set;
+  backoff = BACKOFF_MIN_MS;
+  retryTimer = null;
+  hiddenTimer = null;
+  WS;
+  onVisibility = () => this.visibilityChanged();
+  joins = new Map;
+  constructor(client, workspaceId, opts = {}) {
+    this.client = client;
+    this.workspaceId = workspaceId;
+    this.opts = opts;
+    this.WS = opts.webSocket ?? globalThis.WebSocket;
+  }
+  get connected() {
+    return this.clientId !== null;
+  }
+  get supported() {
+    return this.WS !== undefined;
+  }
+  retain() {
+    this.holders += 1;
+    if (this.holders === 1) {
+      if (typeof document !== "undefined")
+        document.addEventListener("visibilitychange", this.onVisibility);
+      this.connect();
+    }
+    let released = false;
+    return () => {
+      if (released)
+        return;
+      released = true;
+      this.holders -= 1;
+      if (this.holders === 0) {
+        if (typeof document !== "undefined")
+          document.removeEventListener("visibilitychange", this.onVisibility);
+        this.disconnect();
+      }
+    };
+  }
+  onFrame(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  onConnection(listener) {
+    this.connectListeners.add(listener);
+    return () => this.connectListeners.delete(listener);
+  }
+  join(key, doc) {
+    const j = this.joins.get(key);
+    if (j)
+      j.count += 1;
+    else {
+      this.joins.set(key, { doc, count: 1 });
+      this.send({ type: "join", doc });
+    }
+  }
+  leave(key) {
+    const j = this.joins.get(key);
+    if (!j)
+      return;
+    j.count -= 1;
+    if (j.count > 0)
+      return;
+    this.joins.delete(key);
+    this.send({ type: "leave", doc: j.doc });
+  }
+  echo(frame, from) {
+    for (const l of this.listeners) {
+      if (l === from)
+        continue;
+      try {
+        l(frame);
+      } catch {}
+    }
+  }
+  send(frame) {
+    if (!this.connected || !this.ws)
+      return false;
+    try {
+      this.ws.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  hidden() {
+    return typeof document !== "undefined" && document.visibilityState === "hidden";
+  }
+  visibilityChanged() {
+    if (!this.hidden()) {
+      if (this.hiddenTimer)
+        clearTimeout(this.hiddenTimer);
+      this.hiddenTimer = null;
+      if (this.holders > 0 && !this.ws)
+        this.connect();
+      return;
+    }
+    if (this.hiddenTimer || !this.ws)
+      return;
+    this.hiddenTimer = setTimeout(() => {
+      this.hiddenTimer = null;
+      if (this.hidden())
+        this.disconnect();
+    }, HIDDEN_CLOSE_MS);
+  }
+  async connect() {
+    if (!this.WS || this.ws || this.holders === 0 || this.hidden())
+      return;
+    if (this.retryTimer)
+      clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    const token = await this.client.accessToken?.().catch(() => "");
+    if (this.ws || this.holders === 0)
+      return;
+    const url = liveSocketUrl(this.client, this.workspaceId, this.opts.wsBaseUrl);
+    let ws;
+    try {
+      ws = token ? new this.WS(url, [`unified-bearer.${token}`]) : new this.WS(url);
+    } catch {
+      return this.scheduleRetry();
+    }
+    this.ws = ws;
+    ws.onmessage = (e) => {
+      let frame;
+      try {
+        frame = JSON.parse(String(e.data));
+      } catch {
+        return;
+      }
+      if (frame.type === "hello") {
+        this.clientId = String(frame.clientId);
+        this.backoff = BACKOFF_MIN_MS;
+        for (const j of this.joins.values())
+          this.send({ type: "join", doc: j.doc });
+        this.emitConnection(true);
+        return;
+      }
+      for (const l of this.listeners) {
+        try {
+          l(frame);
+        } catch {}
+      }
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws)
+        return;
+      this.ws = null;
+      const was = this.connected;
+      this.clientId = null;
+      if (was)
+        this.emitConnection(false);
+      this.scheduleRetry();
+    };
+  }
+  scheduleRetry() {
+    if (this.holders === 0 || this.hidden() || this.retryTimer)
+      return;
+    const delay2 = this.backoff;
+    this.backoff = Math.min(this.backoff * 2, BACKOFF_MAX_MS);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.connect();
+    }, delay2);
+  }
+  disconnect() {
+    if (this.retryTimer)
+      clearTimeout(this.retryTimer);
+    if (this.hiddenTimer)
+      clearTimeout(this.hiddenTimer);
+    this.retryTimer = this.hiddenTimer = null;
+    const ws = this.ws;
+    this.ws = null;
+    const was = this.connected;
+    this.clientId = null;
+    try {
+      ws?.close(1000);
+    } catch {}
+    if (was)
+      this.emitConnection(false);
+  }
+  emitConnection(connected) {
+    for (const l of this.connectListeners) {
+      try {
+        l(connected);
+      } catch {}
+    }
+  }
 }
 
 // src/resources/sync/merge.ts
@@ -5490,12 +6080,22 @@ class WorkspaceSync {
   loopPromise = null;
   saveTimer = null;
   abort = new AbortController;
+  live;
+  socketOpts;
+  liveSocket = null;
+  releaseLive = null;
+  docs = new Set;
   constructor(client, workspaceId, backend = null, opts = {}, timing = defaultTiming) {
     this.client = client;
     this.workspaceId = workspaceId;
     this.backend = backend;
     this.timing = timing;
     this.pollIntervalMs = Math.max(MIN_POLL_MS, opts.pollIntervalMs ?? DEFAULT_POLL_MS);
+    this.live = opts.live === true;
+    this.socketOpts = {
+      ...opts.wsBaseUrl !== undefined ? { wsBaseUrl: opts.wsBaseUrl } : {},
+      ...opts.webSocket !== undefined ? { webSocket: opts.webSocket } : {}
+    };
     this.statusObs = new Observable({ state: "idle" });
     this.status = this.statusObs;
   }
@@ -5507,6 +6107,10 @@ class WorkspaceSync {
   async stop() {
     this.running = false;
     this.abort.abort();
+    this.releaseLive?.();
+    this.releaseLive = null;
+    for (const d of [...this.docs])
+      d.close();
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
@@ -5524,6 +6128,25 @@ class WorkspaceSync {
       });
     }
     return this.syncInflight;
+  }
+  doc(ref) {
+    const d = new SyncDoc(this.client, this.workspaceId, { ...ref }, this.socket(), () => this.docs.delete(d));
+    this.docs.add(d);
+    return d;
+  }
+  socket() {
+    if (!this.liveSocket) {
+      this.liveSocket = new LiveSocket(this.client, this.workspaceId, this.socketOpts);
+      this.liveSocket.onFrame((f) => {
+        if (f.type === "poke" && this.running)
+          this.sync().catch(() => {});
+      });
+      this.liveSocket.onConnection((up) => {
+        if (up && this.running)
+          this.sync().catch(() => {});
+      });
+    }
+    return this.liveSocket;
   }
   collection(ns, collection) {
     const cpk = cpkOf(ns, collection);
@@ -5608,6 +6231,8 @@ class WorkspaceSync {
   }
   async doStart() {
     this.running = true;
+    if (this.live)
+      this.releaseLive = this.socket().retain();
     if (this.backend) {
       this.setStatus({ state: "hydrating" });
       try {
@@ -6194,43 +6819,6 @@ class Videos {
     });
   }
 }
-// src/localAgents/config.ts
-var config = {};
-function configureLocalAgents(next) {
-  config = { ...config, ...next };
-}
-function localAgentsConfig() {
-  return config;
-}
-async function unifiedToken() {
-  const client = config.client;
-  if (!client)
-    return null;
-  try {
-    const token = await client.accessToken();
-    return token || null;
-  } catch {
-    return null;
-  }
-}
-function unifiedApiUrl() {
-  return config.client?.apiUrl ?? "";
-}
-function relayWsBase() {
-  const explicit = config.wsBaseUrl?.trim();
-  if (explicit)
-    return withApiPrefix(explicit);
-  const api = unifiedApiUrl().trim();
-  if (api && /^https?:\/\//i.test(api))
-    return withApiPrefix(api);
-  const origin = typeof location !== "undefined" ? location.origin : "http://localhost";
-  return `${origin}/api/v1`;
-}
-function withApiPrefix(base) {
-  const trimmed = base.replace(/\/+$/, "");
-  return /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
-}
-
 // src/localAgents/dirListing.ts
 function normalizeDirListing(value) {
   const v = value ?? {};
@@ -6562,8 +7150,8 @@ function dispatchFrame(frame, handlers) {
 var REQUEST_TIMEOUT_MS2 = 30000;
 var WAKE_TIMEOUT_MS = 1e4;
 var WAKE_RETRY_MS = 500;
-var BACKOFF_MIN_MS = 500;
-var BACKOFF_MAX_MS = 15000;
+var BACKOFF_MIN_MS2 = 500;
+var BACKOFF_MAX_MS2 = 15000;
 async function listRelayHosts() {
   const token = await unifiedToken();
   if (!token)
@@ -6666,7 +7254,7 @@ function createConnection(deviceId) {
   const runs = new Map;
   const readyWaiters = [];
   let socket = null;
-  let backoff = BACKOFF_MIN_MS;
+  let backoff = BACKOFF_MIN_MS2;
   let retryTimer = null;
   let closedByUs = false;
   let opening = false;
@@ -6872,7 +7460,7 @@ function createConnection(deviceId) {
     socket = ws;
     ws.onopen = () => {
       connected.set(true);
-      backoff = BACKOFF_MIN_MS;
+      backoff = BACKOFF_MIN_MS2;
       lastError.set(null);
     };
     ws.onmessage = (event) => {
@@ -6921,7 +7509,7 @@ function createConnection(deviceId) {
     if (closedByUs || retryTimer)
       return;
     const delay2 = backoff;
-    backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
+    backoff = Math.min(backoff * 2, BACKOFF_MAX_MS2);
     retryTimer = setTimeout(() => {
       retryTimer = null;
       open();
@@ -10065,6 +10653,7 @@ export {
   UnifiedAIError,
   UnifiedAIAuthError,
   UnifiedAI2 as UnifiedAI,
+  SyncDoc,
   Sync,
   StreamInterruptedError,
   Storage,
@@ -10111,5 +10700,5 @@ export {
   Actions
 };
 
-//# debugId=75C5D9ADF51DB89864756E2164756E21
+//# debugId=626C3C8AEE6A1C0364756E2164756E21
 //# sourceMappingURL=index.js.map
