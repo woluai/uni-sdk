@@ -76,16 +76,19 @@ export class Sync {
    * `metadata.conversationId`. A 409 means the epoch moved: read `head()` again.
    */
   async delta(workspaceId: string, opts: SyncDeltaOptions): Promise<SyncDeltaPage> {
-    return this.client.request<SyncDeltaPage>(`/api/v1/sync/${encodeURIComponent(workspaceId)}/delta`, {
-      method: "GET",
-      query: {
-        cursor: opts.cursor,
-        ...(opts.ns ? { ns: opts.ns } : {}),
-        ...(opts.thin ? { thin: "1" } : {}),
-        ...(opts.limit ? { limit: opts.limit } : {}),
+    return this.client.request<SyncDeltaPage>(
+      `/api/v1/sync/${encodeURIComponent(workspaceId)}/delta`,
+      {
+        method: "GET",
+        query: {
+          cursor: opts.cursor,
+          ...(opts.ns ? { ns: opts.ns } : {}),
+          ...(opts.thin ? { thin: "1" } : {}),
+          ...(opts.limit ? { limit: opts.limit } : {}),
+        },
+        retry: false,
       },
-      retry: false,
-    });
+    );
   }
 
   /**

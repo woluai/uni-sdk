@@ -6,13 +6,18 @@
 // never ships in the main bundles.
 export { Sync } from "./sync";
 export { WorkspaceSync, defaultTiming } from "./workspace";
+export { SyncDoc } from "./doc";
 export type { SyncTiming } from "./workspace";
 export { syncError, isEpochMismatch } from "./errors";
 export type { SyncErrorCode } from "./errors";
 export { encodeSnapshot, decodeSnapshot } from "./snapshot";
 export type { SyncSnapshot } from "./snapshot";
 export type {
+  DocRef,
+  DocUpdateInfo,
+  PresencePeer,
   SnapshotBackend,
+  SyncDocLoad,
   SyncApplyResult,
   SyncCollection,
   SyncListFilter,
