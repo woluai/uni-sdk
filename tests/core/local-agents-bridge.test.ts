@@ -590,3 +590,65 @@ describe("SSE frame dispatch", () => {
     expect(seen).toEqual([{ code: null, canceled: true, stderr: "" }]);
   });
 });
+
+describe("a second bridge client", () => {
+  test("keeps its own port and token, and leaves the default client's alone", async () => {
+    const { createBridgeClient } = await import("../../src/localAgents/bridgeClient");
+    // The bridge on this machine, paired by origin.
+    responder = pairs({ body: { token: "local-token" } });
+    await pairBridge("me");
+    expect(bridgeToken()).toBe("local-token");
+
+    const pairedWith: string[] = [];
+    const hosted = createBridgeClient({
+      port: 51234,
+      pair: async (origin) => {
+        pairedWith.push(origin);
+        return "hosted-token";
+      },
+    });
+    const other = createBridgeClient({ port: () => 51999, pair: async () => "other-token" });
+    responder = (c) => online(c) ?? (c.url.endsWith("/detect") ? { body: { deviceId: c.url } } : undefined);
+
+    // Pairs on first use, through its own `pair`, at its own port, with no range probe.
+    calls.length = 0;
+    expect(((await hosted.detect()) as { deviceId: string }).deviceId).toBe("http://127.0.0.1:51234/detect");
+    expect(pairedWith).toEqual(["http://127.0.0.1:51234"]);
+    expect(calls.map((c) => c.url)).toEqual(["http://127.0.0.1:51234/detect"]);
+    expect(calls[0]!.headers.Authorization).toBe("Bearer hosted-token");
+    expect(((await other.detect()) as { deviceId: string }).deviceId).toBe("http://127.0.0.1:51999/detect");
+
+    // Three clients, three tokens; nothing of the hosted ones reached localStorage.
+    expect(hosted.token()).toBe("hosted-token");
+    expect(other.token()).toBe("other-token");
+    expect(bridgeToken()).toBe("local-token");
+    expect((await bridgeDetect()).deviceId).toBe("http://127.0.0.1:47825/detect");
+    hosted.clearToken();
+    expect(hosted.hasToken()).toBe(false);
+    expect(hasBridgeToken()).toBe(true);
+  });
+
+  test("asks for the port again after a network failure, and re-pairs on a 401", async () => {
+    const { createBridgeClient } = await import("../../src/localAgents/bridgeClient");
+    let port = 51000;
+    let minted = 0;
+    const asked: boolean[] = [];
+    const hosted = createBridgeClient({
+      port: (fresh) => {
+        asked.push(fresh);
+        return port;
+      },
+      pair: async () => `token-${++minted}`,
+    });
+    responder = (c) => (c.url.startsWith("http://127.0.0.1:51000/") ? { body: {} } : undefined);
+    await hosted.detect();
+    // The tunnel was reopened on another port: the old one is dead.
+    port = 52000;
+    responder = (c) =>
+      c.url.startsWith("http://127.0.0.1:52000/") ? (c.headers.Authorization === "Bearer token-1" ? { status: 401 } : { body: { ok: 1 } }) : undefined;
+    expect(await hosted.request<{ ok: number }>("/detect")).toEqual({ ok: 1 });
+    // Once to pair, once after the dead port, once for the re-pair: each a fresh ask.
+    expect(asked).toEqual([true, true, true]);
+    expect(hosted.token()).toBe("token-2");
+  });
+});

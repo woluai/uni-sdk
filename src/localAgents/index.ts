@@ -37,6 +37,11 @@ export {
   // IPC, when the webview IS the desktop app) that this module cannot have, so
   // it keeps its own selector and consumes these. Exporting them is what keeps
   // the wire contract single-sourced instead of hand-copied per surface.
+  // A second, independent client for a bridge reached another way (a forwarded
+  // port): its own port and token, nothing shared with the one above.
+  createBridgeClient,
+  type BridgeClient,
+  type BridgeClientOptions,
   bridgeCursorModels,
   bridgeDetect,
   bridgeListDir,
