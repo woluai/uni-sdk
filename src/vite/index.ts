@@ -76,6 +76,17 @@ export function unifiedApp(opts: UnifiedAppOptions): Plugin {
         define: {
           "import.meta.env.VITE_UNIFIED_APP_ID": JSON.stringify(opts.appId),
         },
+        // The shim's OAuth sign-in exchanges its code at `/oauth/token` on this
+        // origin; unified-api root-mounts that endpoint and sends no CORS
+        // headers, so it must be proxied or the exchange 404s and sign-in loops.
+        server: {
+          proxy: {
+            "/oauth": {
+              target: process.env.VITE_UNIFIED_API_URL || "http://localhost:3141",
+              changeOrigin: true,
+            },
+          },
+        },
       };
     },
   };
