@@ -27,6 +27,14 @@ function unifiedApp(opts) {
         },
         define: {
           "import.meta.env.VITE_UNIFIED_APP_ID": JSON.stringify(opts.appId)
+        },
+        server: {
+          proxy: {
+            "/oauth": {
+              target: process.env.VITE_UNIFIED_API_URL || "http://localhost:3141",
+              changeOrigin: true
+            }
+          }
         }
       };
     }
@@ -36,5 +44,5 @@ export {
   unifiedApp
 };
 
-//# debugId=8D6A7666A0556BEA64756E2164756E21
+//# debugId=BFEC4FE3B98EDCFD64756E2164756E21
 //# sourceMappingURL=index.js.map

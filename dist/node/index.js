@@ -4514,8 +4514,12 @@ class CloudStorageBackend {
   constructor(client) {
     this.client = client;
   }
-  post(path, body, opts) {
+  post(path, body, opts, read = false) {
     const req = { method: "POST", body };
+    if (read) {
+      req.idempotent = true;
+      req.retry = { maxRetries: 1 };
+    }
     if (opts?.signal)
       req.signal = opts.signal;
     return this.client.request(`/api/v1/storage${path}`, req);
@@ -4538,16 +4542,16 @@ class CloudStorageBackend {
     });
   }
   async get(ns, collection, id, opts) {
-    const { record } = await this.post("/get", { ns, collection, id }, opts);
+    const { record } = await this.post("/get", { ns, collection, id }, opts, true);
     return record;
   }
   query(ns, collection, query, opts) {
-    return this.post("/query-v2", { ns, collection, query }, opts);
+    return this.post("/query-v2", { ns, collection, query }, opts, true);
   }
   async count(ns, collection, query, opts) {
     throwIfAborted(opts?.signal, `count on "${collection}"`);
     const { limit: _limit, after: _after, ...rest } = query;
-    const { count } = await this.post("/count-v2", { ns, collection, query: rest }, opts);
+    const { count } = await this.post("/count-v2", { ns, collection, query: rest }, opts, true);
     return count;
   }
   async delete(ns, collection, id) {
@@ -4555,7 +4559,7 @@ class CloudStorageBackend {
     return deleted;
   }
   async readBlob(ns, collection, id, opts) {
-    const { blobB64 } = await this.post("/read-blob", { ns, collection, id }, opts);
+    const { blobB64 } = await this.post("/read-blob", { ns, collection, id }, opts, true);
     return blobB64 ? base64ToBytes(blobB64) : null;
   }
   async listVersions(ns, collection, id) {
@@ -6863,17 +6867,6 @@ function writeLocal(key, value) {
       globalThis.localStorage?.setItem(key, value);
   } catch {}
 }
-function bridgeToken() {
-  return readLocal(TOKEN_KEY);
-}
-function hasBridgeToken() {
-  return !!bridgeToken();
-}
-function clearBridgeToken() {
-  writeLocal(TOKEN_KEY, null);
-}
-var cachedPort = null;
-var scanFoundNothing = false;
 function bridgeOrigin(port) {
   return `http://127.0.0.1:${port}`;
 }
@@ -6891,166 +6884,226 @@ async function probe(port) {
     return false;
   }
 }
-async function discoverBridge(force = false) {
-  if (!force && cachedPort !== null)
-    return cachedPort;
-  if (!force && scanFoundNothing)
-    return null;
-  const remembered = Number(readLocal(PORT_KEY));
-  const order = BRIDGE_PORTS.includes(remembered) ? [remembered, ...BRIDGE_PORTS.filter((p) => p !== remembered)] : [...BRIDGE_PORTS];
-  for (const port of order) {
-    if (await probe(port)) {
-      cachedPort = port;
-      writeLocal(PORT_KEY, String(port));
-      return port;
-    }
-  }
-  cachedPort = null;
-  scanFoundNothing = true;
-  writeLocal(PORT_KEY, null);
-  return null;
-}
-function invalidateBridgePort() {
-  cachedPort = null;
-  scanFoundNothing = false;
-}
-async function bridgeHealth() {
-  const port = await discoverBridge(true);
-  return { ok: port !== null, port };
-}
-async function requirePort() {
-  const port = await discoverBridge();
-  if (port === null)
-    throw new Error("The desktop app isn't running on this machine.");
-  return port;
-}
-async function pairBridge(name = defaultPairName(), silent = false) {
-  const port = await discoverBridge(true);
-  if (port === null)
-    throw new Error("The desktop app isn't running on this machine.");
-  const account = await unifiedToken();
-  const res = await fetch(`${bridgeOrigin(port)}/pair`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name,
-      ...silent ? { silent: true } : {},
-      ...account ? { token: account } : {}
-    })
-  });
-  if (res.status === 403)
-    throw new Error("The desktop app declined this connection.");
-  if (!res.ok)
-    throw new Error(`Pairing failed (HTTP ${res.status}).`);
-  const body = await res.json();
-  if (typeof body?.token !== "string" || !body.token)
-    throw new Error("Pairing returned no token.");
-  writeLocal(TOKEN_KEY, body.token);
-  return body.token;
-}
 function defaultPairName() {
   const name = localAgentsConfig().clientName?.trim() || "UnifiedAI app";
   if (typeof location === "undefined")
     return `${name} (browser)`;
   return `${name} — ${location.host}`;
 }
-var reauthorizing = null;
-function ensureBridgeToken() {
-  if (!reauthorizing) {
-    reauthorizing = pairBridge(defaultPairName(), true).finally(() => {
-      reauthorizing = null;
+function createBridgeClient(options) {
+  let ownToken = null;
+  let cachedPort = null;
+  let scanFoundNothing = false;
+  function token() {
+    return options ? ownToken : readLocal(TOKEN_KEY);
+  }
+  function setToken(value) {
+    if (options)
+      ownToken = value;
+    else
+      writeLocal(TOKEN_KEY, value);
+  }
+  async function discover(force = false) {
+    if (options) {
+      if (!force && cachedPort !== null)
+        return cachedPort;
+      try {
+        cachedPort = typeof options.port === "function" ? await options.port(force) : options.port;
+      } catch {
+        cachedPort = null;
+      }
+      return cachedPort;
+    }
+    if (!force && cachedPort !== null)
+      return cachedPort;
+    if (!force && scanFoundNothing)
+      return null;
+    const remembered = Number(readLocal(PORT_KEY));
+    const order = BRIDGE_PORTS.includes(remembered) ? [remembered, ...BRIDGE_PORTS.filter((p) => p !== remembered)] : [...BRIDGE_PORTS];
+    for (const port of order) {
+      if (await probe(port)) {
+        cachedPort = port;
+        writeLocal(PORT_KEY, String(port));
+        return port;
+      }
+    }
+    cachedPort = null;
+    scanFoundNothing = true;
+    writeLocal(PORT_KEY, null);
+    return null;
+  }
+  function invalidatePort() {
+    cachedPort = null;
+    scanFoundNothing = false;
+  }
+  async function health() {
+    const port = await discover(true);
+    if (options)
+      return { ok: port !== null && await probe(port), port };
+    return { ok: port !== null, port };
+  }
+  async function requirePort() {
+    const port = await discover();
+    if (port === null)
+      throw new Error("The desktop app isn't running on this machine.");
+    return port;
+  }
+  async function pair(name = defaultPairName(), silent = false) {
+    const port = await discover(true);
+    if (port === null)
+      throw new Error("The desktop app isn't running on this machine.");
+    if (options?.pair) {
+      const minted = await options.pair(bridgeOrigin(port));
+      if (typeof minted !== "string" || !minted)
+        throw new Error("Pairing returned no token.");
+      setToken(minted);
+      return minted;
+    }
+    const account = await unifiedToken();
+    const res = await fetch(`${bridgeOrigin(port)}/pair`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name,
+        ...silent ? { silent: true } : {},
+        ...account ? { token: account } : {}
+      })
+    });
+    if (res.status === 403)
+      throw new Error("The desktop app declined this connection.");
+    if (!res.ok)
+      throw new Error(`Pairing failed (HTTP ${res.status}).`);
+    const body = await res.json();
+    if (typeof body?.token !== "string" || !body.token)
+      throw new Error("Pairing returned no token.");
+    setToken(body.token);
+    return body.token;
+  }
+  let reauthorizing = null;
+  function ensureToken() {
+    if (!reauthorizing) {
+      reauthorizing = pair(defaultPairName(), true).finally(() => {
+        reauthorizing = null;
+      });
+    }
+    return reauthorizing;
+  }
+  async function send(path, opts, bearer) {
+    const port = await requirePort();
+    return await fetch(`${bridgeOrigin(port)}${path}`, {
+      method: opts.method ?? "GET",
+      headers: {
+        Authorization: `Bearer ${bearer}`,
+        ...opts.body !== undefined ? { "Content-Type": "application/json" } : {}
+      },
+      ...opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {},
+      ...opts.noTimeout ? {} : { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
     });
   }
-  return reauthorizing;
-}
-async function send(path, opts, token) {
-  const port = await requirePort();
-  return await fetch(`${bridgeOrigin(port)}${path}`, {
-    method: opts.method ?? "GET",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...opts.body !== undefined ? { "Content-Type": "application/json" } : {}
+  async function authed(path, opts = {}) {
+    const bearer = token() ?? (options?.pair ? await ensureToken() : null);
+    if (!bearer)
+      throw new Error("Not connected to the desktop app.");
+    let res;
+    try {
+      res = await send(path, opts, bearer);
+    } catch {
+      invalidatePort();
+      await discover(true);
+      res = await send(path, opts, bearer);
+    }
+    if (res.status === 401) {
+      const fresh = await ensureToken();
+      res = await send(path, opts, fresh);
+    }
+    if (!res.ok)
+      throw new Error(`Agent bridge request failed (HTTP ${res.status}).`);
+    return res;
+  }
+  async function request(path, opts = {}) {
+    const res = await authed(path, opts);
+    const text = await res.text();
+    return text ? JSON.parse(text) : null;
+  }
+  async function openRunEvents(runId, handlers) {
+    const controller = new AbortController;
+    const bearer = token() ?? (options?.pair ? await ensureToken() : null);
+    if (!bearer)
+      throw new Error("Not connected to the desktop app.");
+    const port = await requirePort();
+    const attach = async (b) => await fetch(`${bridgeOrigin(port)}/runs/${encodeURIComponent(runId)}/events`, {
+      headers: { Authorization: `Bearer ${b}`, Accept: "text/event-stream" },
+      signal: controller.signal
+    });
+    let res = await attach(bearer);
+    if (res.status === 401)
+      res = await attach(await ensureToken());
+    if (!res.ok || !res.body) {
+      controller.abort();
+      throw new Error(`Could not open the run stream (HTTP ${res.status}).`);
+    }
+    pump(res.body, handlers, controller.signal);
+    return { close: () => controller.abort() };
+  }
+  return {
+    token,
+    hasToken: () => !!token(),
+    clearToken: () => setToken(null),
+    discover,
+    invalidatePort,
+    health,
+    pair,
+    ensureToken,
+    request,
+    detect: () => request("/detect"),
+    async cursorModels(json) {
+      const body = await request(`/cursor/models?format=${json ? "json" : "text"}`);
+      return body?.output ?? "";
     },
-    ...opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {},
-    ...opts.noTimeout ? {} : { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
-  });
+    async startRun(body) {
+      await authed("/runs", { method: "POST", body });
+    },
+    async stopRun(runId) {
+      await authed(`/runs/${encodeURIComponent(runId)}/stop`, { method: "POST", body: {} });
+    },
+    async mcpResult(id, result) {
+      await authed("/mcp/result", { method: "POST", body: { id, result } });
+    },
+    async listDir(path) {
+      const body = await request("/list-dir", {
+        method: "POST",
+        body: path !== undefined ? { path } : {}
+      });
+      return normalizeDirListing(body);
+    },
+    async pickFolder() {
+      const body = await request("/pick-folder", {
+        method: "POST",
+        body: {},
+        noTimeout: true
+      });
+      return body?.path ?? null;
+    },
+    openRunEvents
+  };
 }
-async function authed(path, opts = {}) {
-  const token = bridgeToken();
-  if (!token)
-    throw new Error("Not connected to the desktop app.");
-  let res;
-  try {
-    res = await send(path, opts, token);
-  } catch {
-    invalidateBridgePort();
-    await discoverBridge(true);
-    res = await send(path, opts, token);
-  }
-  if (res.status === 401) {
-    const fresh = await ensureBridgeToken();
-    res = await send(path, opts, fresh);
-  }
-  if (!res.ok)
-    throw new Error(`Agent bridge request failed (HTTP ${res.status}).`);
-  return res;
-}
-async function authedJson(path, opts = {}) {
-  const res = await authed(path, opts);
-  const text = await res.text();
-  return text ? JSON.parse(text) : null;
-}
-function bridgeDetect() {
-  return authedJson("/detect");
-}
-async function bridgeCursorModels(json) {
-  const body = await authedJson(`/cursor/models?format=${json ? "json" : "text"}`);
-  return body?.output ?? "";
-}
-async function bridgeStartRun(body) {
-  await authed("/runs", { method: "POST", body });
-}
-async function bridgeStopRun(runId) {
-  await authed(`/runs/${encodeURIComponent(runId)}/stop`, { method: "POST", body: {} });
-}
-async function bridgeMcpResult(id, result) {
-  await authed("/mcp/result", { method: "POST", body: { id, result } });
-}
-async function bridgeListDir(path) {
-  const body = await authedJson("/list-dir", {
-    method: "POST",
-    body: path !== undefined ? { path } : {}
-  });
-  return normalizeDirListing(body);
-}
-async function bridgePickFolder() {
-  const body = await authedJson("/pick-folder", {
-    method: "POST",
-    body: {},
-    noTimeout: true
-  });
-  return body?.path ?? null;
-}
-async function openRunEvents(runId, handlers) {
-  const controller = new AbortController;
-  const token = bridgeToken();
-  if (!token)
-    throw new Error("Not connected to the desktop app.");
-  const port = await requirePort();
-  const attach = async (bearer) => await fetch(`${bridgeOrigin(port)}/runs/${encodeURIComponent(runId)}/events`, {
-    headers: { Authorization: `Bearer ${bearer}`, Accept: "text/event-stream" },
-    signal: controller.signal
-  });
-  let res = await attach(token);
-  if (res.status === 401)
-    res = await attach(await ensureBridgeToken());
-  if (!res.ok || !res.body) {
-    controller.abort();
-    throw new Error(`Could not open the run stream (HTTP ${res.status}).`);
-  }
-  pump(res.body, handlers, controller.signal);
-  return { close: () => controller.abort() };
-}
+var local = createBridgeClient();
+var bridgeToken = local.token;
+var hasBridgeToken = local.hasToken;
+var clearBridgeToken = local.clearToken;
+var discoverBridge = local.discover;
+var invalidateBridgePort = local.invalidatePort;
+var bridgeHealth = local.health;
+var pairBridge = local.pair;
+var ensureBridgeToken = local.ensureToken;
+var bridgeDetect = local.detect;
+var bridgeCursorModels = local.cursorModels;
+var bridgeStartRun = local.startRun;
+var bridgeStopRun = local.stopRun;
+var bridgeMcpResult = local.mcpResult;
+var bridgeListDir = local.listDir;
+var bridgePickFolder = local.pickFolder;
+var openRunEvents = local.openRunEvents;
 async function pump(body, handlers, signal) {
   const reader = body.getReader();
   const decoder2 = new TextDecoder;
@@ -7276,7 +7329,7 @@ function createConnection(deviceId) {
       return "That computer declined this device.";
     return "That computer didn't answer in time.";
   }
-  function send2(frame) {
+  function send(frame) {
     if (socket?.readyState !== 1) {
       throw new Error("Not connected to that computer.");
     }
@@ -7294,7 +7347,7 @@ function createConnection(deviceId) {
       }
       pending.set(id, entry);
       try {
-        send2({ ...frame, id });
+        send({ ...frame, id });
       } catch (err) {
         pending.delete(id);
         if (entry.timer)
@@ -7328,7 +7381,7 @@ function createConnection(deviceId) {
         if (h && typeof h.deviceId === "string")
           host.set(h);
         try {
-          send2({ type: "approve?" });
+          send({ type: "approve?" });
         } catch {}
         break;
       }
@@ -7586,7 +7639,7 @@ function createConnection(deviceId) {
       await conn.ready();
       runs.set(args.runId, handlers);
       try {
-        send2({ type: "start", ...args });
+        send({ type: "start", ...args });
       } catch (err) {
         runs.delete(args.runId);
         throw err;
@@ -7594,12 +7647,12 @@ function createConnection(deviceId) {
     },
     stopRun(runId) {
       try {
-        send2({ type: "stop", runId });
+        send({ type: "stop", runId });
       } catch {}
     },
     mcpResult(id, result) {
       try {
-        send2({ type: "mcp-result", id, result });
+        send({ type: "mcp-result", id, result });
       } catch {}
     },
     close() {
@@ -9458,7 +9511,7 @@ class UnifiedAI extends Core {
     const isBinaryBody = options.body instanceof ArrayBuffer || options.body instanceof Uint8Array || typeof Blob !== "undefined" && options.body instanceof Blob;
     const upload = isMultipart ? await prepareUploadProgress(options.body, options.onUploadProgress) : undefined;
     const bodyInit = isMultipart ? options.body : isBinaryBody ? options.body : options.body !== undefined ? JSON.stringify(options.body) : undefined;
-    const send2 = (accessToken) => {
+    const send = (accessToken) => {
       upload?.beginAttempt();
       const init = {
         method: options.method ?? "GET",
@@ -9479,7 +9532,7 @@ class UnifiedAI extends Core {
         init.signal = options.signal;
       return this.options.fetch(url, init);
     };
-    const res = await this.executeWithRetry(send2, method, options);
+    const res = await this.executeWithRetry(send, method, options);
     if (res.ok)
       upload?.finish();
     if (!res.ok) {
@@ -9497,7 +9550,7 @@ class UnifiedAI extends Core {
     const url = this.buildUrl(path, options.query);
     const isMultipart = typeof FormData !== "undefined" && options.body instanceof FormData;
     const bodyInit = isMultipart ? options.body : options.body !== undefined ? JSON.stringify(options.body) : undefined;
-    const send2 = (accessToken) => {
+    const send = (accessToken) => {
       const init = {
         method: options.method ?? "GET",
         headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart)
@@ -9508,7 +9561,7 @@ class UnifiedAI extends Core {
         init.signal = options.signal;
       return this.options.fetch(url, init);
     };
-    const res = await this.executeWithRetry(send2, options.method ?? "GET", options);
+    const res = await this.executeWithRetry(send, options.method ?? "GET", options);
     if (!res.ok) {
       await this.throwHttpError("requestBinary", path, res);
     }
@@ -9535,7 +9588,7 @@ class UnifiedAI extends Core {
   async stream(path, options = {}) {
     const url = this.buildUrl(path, options.query);
     const bodyText = options.body !== undefined ? JSON.stringify(options.body) : undefined;
-    const send2 = (accessToken) => {
+    const send = (accessToken) => {
       const headers = this.buildHeaders(accessToken, bodyText !== undefined);
       headers.accept = "text/event-stream";
       const init = {
@@ -9548,7 +9601,7 @@ class UnifiedAI extends Core {
         init.signal = options.signal;
       return this.options.fetch(url, init);
     };
-    const res = await this.executeWithRetry(send2, options.method ?? "GET", options);
+    const res = await this.executeWithRetry(send, options.method ?? "GET", options);
     if (!res.ok) {
       await this.throwHttpError("stream", path, res);
     }
@@ -9562,7 +9615,7 @@ class UnifiedAI extends Core {
     }
     return res.body;
   }
-  async executeWithRetry(send2, method, options) {
+  async executeWithRetry(send, method, options) {
     const cfg = resolveRetryConfig(options.retry ?? this.options.retry);
     const idempotent = isIdempotent(method, options.idempotent);
     const listeners = [];
@@ -9574,7 +9627,7 @@ class UnifiedAI extends Core {
     let attempt = 0;
     let currentToken = await this.getInitialAccessToken();
     const runOnce = async () => {
-      let res = await send2(currentToken);
+      let res = await send(currentToken);
       if (res.status === 401) {
         try {
           await drainResponse(res);
@@ -9589,7 +9642,7 @@ class UnifiedAI extends Core {
           throw new UnifiedAIAuthError("auth_refresh_failed", err instanceof Error ? err.message : "refresh failed", undefined, undefined, undefined, err);
         }
         currentToken = freshToken;
-        res = await send2(freshToken);
+        res = await send(freshToken);
         if (res.status === 401) {
           const body = await readErrorBody(res);
           await this.onAuthFailure();
@@ -10614,6 +10667,7 @@ export {
   defaultEcosystemDiscoveryPath,
   defaultConfig,
   decodeSnapshot,
+  createBridgeClient,
   costsMore,
   connectRelayHost,
   connectDesktop,
@@ -10700,5 +10754,5 @@ export {
   Actions
 };
 
-//# debugId=626C3C8AEE6A1C0364756E2164756E21
+//# debugId=31FC1CDC86EFA90364756E2164756E21
 //# sourceMappingURL=index.js.map

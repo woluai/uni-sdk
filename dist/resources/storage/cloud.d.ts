@@ -4,6 +4,11 @@ export declare class CloudStorageBackend implements StorageBackend {
     private readonly client;
     readonly name = "cloud";
     constructor(client: Core);
+    /**
+     * `read`: a pure read that only travels as a POST. It is safe to repeat, so a
+     * 5xx (unified-api's 503 `query_timeout`) or a dropped connection gets one
+     * more try instead of surfacing at once, as it does for a write.
+     */
     private post;
     available(): boolean;
     ensureCollection(): Promise<void>;

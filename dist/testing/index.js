@@ -3798,8 +3798,12 @@ class CloudStorageBackend {
   constructor(client) {
     this.client = client;
   }
-  post(path, body, opts) {
+  post(path, body, opts, read = false) {
     const req = { method: "POST", body };
+    if (read) {
+      req.idempotent = true;
+      req.retry = { maxRetries: 1 };
+    }
     if (opts?.signal)
       req.signal = opts.signal;
     return this.client.request(`/api/v1/storage${path}`, req);
@@ -3822,16 +3826,16 @@ class CloudStorageBackend {
     });
   }
   async get(ns, collection, id, opts) {
-    const { record } = await this.post("/get", { ns, collection, id }, opts);
+    const { record } = await this.post("/get", { ns, collection, id }, opts, true);
     return record;
   }
   query(ns, collection, query, opts) {
-    return this.post("/query-v2", { ns, collection, query }, opts);
+    return this.post("/query-v2", { ns, collection, query }, opts, true);
   }
   async count(ns, collection, query, opts) {
     throwIfAborted(opts?.signal, `count on "${collection}"`);
     const { limit: _limit, after: _after, ...rest } = query;
-    const { count } = await this.post("/count-v2", { ns, collection, query: rest }, opts);
+    const { count } = await this.post("/count-v2", { ns, collection, query: rest }, opts, true);
     return count;
   }
   async delete(ns, collection, id) {
@@ -3839,7 +3843,7 @@ class CloudStorageBackend {
     return deleted;
   }
   async readBlob(ns, collection, id, opts) {
-    const { blobB64 } = await this.post("/read-blob", { ns, collection, id }, opts);
+    const { blobB64 } = await this.post("/read-blob", { ns, collection, id }, opts, true);
     return blobB64 ? base64ToBytes(blobB64) : null;
   }
   async listVersions(ns, collection, id) {
@@ -6690,5 +6694,5 @@ export {
   FakeSyncServer
 };
 
-//# debugId=2CD4CD52A41234E564756E2164756E21
+//# debugId=4223D29E77A7B48364756E2164756E21
 //# sourceMappingURL=index.js.map
