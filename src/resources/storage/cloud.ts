@@ -28,8 +28,22 @@ export class CloudStorageBackend implements StorageBackend {
 
   constructor(private readonly client: Core) {}
 
-  private post<T>(path: string, body: unknown, opts?: StorageCallOptions): Promise<T> {
+  /**
+   * `read`: a pure read that only travels as a POST. It is safe to repeat, so a
+   * 5xx (unified-api's 503 `query_timeout`) or a dropped connection gets one
+   * more try instead of surfacing at once, as it does for a write.
+   */
+  private post<T>(
+    path: string,
+    body: unknown,
+    opts?: StorageCallOptions,
+    read = false,
+  ): Promise<T> {
     const req: RequestOptions = { method: "POST", body };
+    if (read) {
+      req.idempotent = true;
+      req.retry = { maxRetries: 1 };
+    }
     // `exactOptionalPropertyTypes` rejects assigning a possibly-`undefined`
     // value to an optional property, hence the conditional form rather than
     // `req.signal = opts?.signal`.
@@ -69,6 +83,7 @@ export class CloudStorageBackend implements StorageBackend {
       "/get",
       { ns, collection, id },
       opts,
+      true,
     );
     return record;
   }
@@ -83,7 +98,7 @@ export class CloudStorageBackend implements StorageBackend {
     query: BackendQuery,
     opts?: StorageCallOptions,
   ): Promise<BackendPage> {
-    return this.post<BackendPage>("/query-v2", { ns, collection, query }, opts);
+    return this.post<BackendPage>("/query-v2", { ns, collection, query }, opts, true);
   }
 
   /**
@@ -105,6 +120,7 @@ export class CloudStorageBackend implements StorageBackend {
       "/count-v2",
       { ns, collection, query: rest },
       opts,
+      true,
     );
     return count;
   }
@@ -124,6 +140,7 @@ export class CloudStorageBackend implements StorageBackend {
       "/read-blob",
       { ns, collection, id },
       opts,
+      true,
     );
     return blobB64 ? base64ToBytes(blobB64) : null;
   }

@@ -812,3 +812,34 @@ test("CloudStorageBackend: aborting between pages stops the walk (does not fetch
   await expectAborted(tasks.query({ signal: controller.signal }));
   expect(queryCalls).toBe(1);
 });
+
+// ─── A read that fails once ─────────────────────────────────────────────────
+
+test("a storage read is tried once more after a 5xx; a write is not", async () => {
+  const seen: string[] = [];
+  const fakeFetch = (async (input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname;
+    seen.push(path);
+    // The first answer to each path is unified-api's statement-timeout 503.
+    return seen.filter((p) => p === path).length === 1
+      ? new Response(JSON.stringify({ code: "query_timeout", message: "timeout" }), { status: 503 })
+      : new Response(JSON.stringify({ records: [] }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const sdk = new UnifiedAI({
+    apiUrl: "https://example.test",
+    fetch: fakeFetch,
+    token: "t",
+    appId: "tasks",
+    retry: { initialDelayMs: 1 },
+  });
+  const backend = new CloudStorageBackend(sdk);
+  expect(await backend.query("tasks", "tasks", {})).toEqual({ records: [] });
+  await expect(
+    backend.put({ ns: "tasks", collection: "tasks", id: "t1", metadata: {}, versioned: false }),
+  ).rejects.toBeInstanceOf(UnifiedError);
+  expect(seen).toEqual([
+    "/api/v1/storage/query-v2",
+    "/api/v1/storage/query-v2",
+    "/api/v1/storage/put",
+  ]);
+});
