@@ -191,7 +191,9 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
   async put(value: T): Promise<StoredRef> {
     this.assertWritable();
     const backend = this.requireBackend();
-    await this.ensure(backend);
+    // Read the value before the first await: the caller may change it right after.
+    // ponytail: a shallow copy, so a nested object changed in that same tick is
+    // still read late. Deep-copy here if that ever bites.
     const id = this.idOf(value);
     const metadata: Record<string, unknown> = { ...(value as Record<string, unknown>) };
     let blob: Uint8Array | undefined;
@@ -213,6 +215,7 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
       versioned: this.versioned,
       ...(blob !== undefined && blobEncoding !== undefined ? { blob, blobEncoding } : {}),
     };
+    await this.ensure(backend);
     return backend.put(req);
   }
 
@@ -224,8 +227,9 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
       }
     }
     const backend = this.requireBackend();
+    const sent = { ...fields } as Record<string, unknown>; // as put(): before the await
     await this.ensure(backend);
-    return backend.patch(this.ns, this.name, id, fields as Record<string, unknown>);
+    return backend.patch(this.ns, this.name, id, sent);
   }
 
   async get(id: string, opts: StorageCallOptions = {}): Promise<T | null> {

@@ -33,7 +33,8 @@ const GZIP_MIN_CHARS = 8 * 1024;
 const GZIP_MAX_CHARS = 16 * 1024 * 1024;
 
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder();
+// ignoreBOM: a string blob that starts with U+FEFF keeps it.
+const utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 async function gzip(text: string): Promise<Uint8Array> {
   const packed = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
@@ -53,8 +54,21 @@ interface WriteLane {
   queue: Array<{ save: QueuedSave } | { run: () => Promise<void> }>;
 }
 
+/** The `/put-v2` body of one save. Written out when `put` is called, so a caller
+ * that goes on changing its object does not change a save still waiting. */
+function serialisePut({ blob, blobEncoding, ...record }: PutReq): string {
+  return JSON.stringify({
+    ...record,
+    ...(blob === undefined
+      ? {}
+      : blobEncoding === "utf8"
+        ? { blobText: utf8Decoder.decode(blob), blobEncoding }
+        : { blobB64: bytesToBase64(blob), blobEncoding }),
+  });
+}
+
 interface QueuedSave {
-  req: PutReq;
+  json: string;
   settle: Array<{ resolve: (ref: StoredRef) => void; reject: (err: unknown) => void }>;
 }
 
@@ -97,10 +111,10 @@ export class CloudStorageBackend implements StorageBackend {
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       // Taken after the wait, so it is the newest value put by then.
       lane.queue.shift();
-      const { req, settle } = next.save;
+      const { json, settle } = next.save;
       lane.sentAt = Date.now();
       try {
-        const ref = await this.send(req);
+        const ref = await this.send(json);
         for (const s of settle) s.resolve(ref);
       } catch (err) {
         for (const s of settle) s.reject(err);
@@ -164,19 +178,21 @@ export class CloudStorageBackend implements StorageBackend {
     return Promise.resolve();
   }
 
-  put(req: PutReq): Promise<StoredRef> {
+  async put(req: PutReq): Promise<StoredRef> {
+    // Before any await: this is the value as the caller has it now.
+    const json = serialisePut(req);
     // Every save of a versioned record is a version someone may want back.
     if (req.versioned) {
-      return this.inTurn(req.ns, req.collection, req.id, () => this.send(req));
+      return this.inTurn(req.ns, req.collection, req.id, () => this.send(json));
     }
     const lane = this.lane(req.ns, req.collection, req.id);
     return new Promise<StoredRef>((resolve, reject) => {
       const last = lane.queue.at(-1);
       if (last && "save" in last) {
-        last.save.req = req;
+        last.save.json = json;
         last.save.settle.push({ resolve, reject });
       } else {
-        lane.queue.push({ save: { req, settle: [{ resolve, reject }] } });
+        lane.queue.push({ save: { json, settle: [{ resolve, reject }] } });
       }
       void this.drain(lane);
     });
@@ -185,25 +201,15 @@ export class CloudStorageBackend implements StorageBackend {
   /** False once unified-api answered `/put-v2` with 404: it predates that route. */
   private putV2 = true;
 
-  private async send(req: PutReq): Promise<StoredRef> {
-    const { blob, blobEncoding, ...record } = req;
+  private async send(json: string): Promise<StoredRef> {
     if (this.putV2) {
-      const body = {
-        ...record,
-        ...(blob === undefined
-          ? {}
-          : blobEncoding === "utf8"
-            ? { blobText: utf8Decoder.decode(blob), blobEncoding }
-            : { blobB64: bytesToBase64(blob), blobEncoding }),
-      };
-      const json = JSON.stringify(body);
       try {
         if (
           json.length < GZIP_MIN_CHARS ||
           json.length > GZIP_MAX_CHARS ||
           typeof CompressionStream !== "function"
         ) {
-          return await this.post<StoredRef>("/put-v2", body);
+          return await this.post<StoredRef>("/put-v2", JSON.parse(json));
         }
         return await this.client.request<StoredRef>("/api/v1/storage/put-v2", {
           method: "POST",
@@ -216,9 +222,11 @@ export class CloudStorageBackend implements StorageBackend {
         this.putV2 = false;
       }
     }
+    const { blobText, blobB64, blobEncoding, ...record } = JSON.parse(json);
     return this.post<StoredRef>("/put", {
       ...record,
-      blobB64: blob ? bytesToBase64(blob) : null,
+      blobB64:
+        blobText === undefined ? (blobB64 ?? null) : bytesToBase64(utf8Encoder.encode(blobText)),
       blobEncoding: blobEncoding ?? null,
     });
   }
@@ -229,12 +237,14 @@ export class CloudStorageBackend implements StorageBackend {
     id: string,
     fields: Record<string, unknown>,
   ): Promise<StoredRef | null> {
-    return this.inTurn(ns, collection, id, () =>
-      this.post<StoredRef>("/patch", { ns, collection, id, patch: fields }),
-    ).catch((err) => {
-      if (notFound(err, "record_not_found")) return null;
-      throw err;
-    });
+    // A copy, for the same reason `put` writes its body out at once.
+    const body = JSON.parse(JSON.stringify({ ns, collection, id, patch: fields }));
+    return this.inTurn(ns, collection, id, () => this.post<StoredRef>("/patch", body)).catch(
+      (err) => {
+        if (notFound(err, "record_not_found")) return null;
+        throw err;
+      },
+    );
   }
 
   async get(
@@ -359,6 +369,9 @@ export class CloudStorageBackend implements StorageBackend {
   }
 
   revert(ns: string, collection: string, id: string, version: number): Promise<StoredRef> {
-    return this.post<StoredRef>("/revert", { ns, collection, id, version });
+    // In turn: a save still waiting would overwrite the restored version.
+    return this.inTurn(ns, collection, id, () =>
+      this.post<StoredRef>("/revert", { ns, collection, id, version }),
+    );
   }
 }
