@@ -202,6 +202,6 @@ export declare class UnifiedAI extends Core {
     protected onAuthFailure(): Promise<void>;
     protected resolveTrustedToken(): Promise<string>;
     protected buildUrl(path: string, query: RequestOptions["query"]): string;
-    protected buildHeaders(accessToken: string, hasBody: boolean): Record<string, string>;
+    protected buildHeaders(accessToken: string, hasBody: boolean, extra?: Record<string, string>): Record<string, string>;
 }
 //# sourceMappingURL=client.d.ts.map

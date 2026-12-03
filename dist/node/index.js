@@ -707,7 +707,8 @@ function createSSEStream(config) {
     const body = await client.stream(path, {
       method: "POST",
       body: { ...params, compression: params.compression ?? client.defaultCompression },
-      signal: controller.signal
+      signal: controller.signal,
+      ...config.headers && { headers: config.headers }
     });
     try {
       for await (const msg of parseSSE(body)) {
@@ -754,6 +755,8 @@ class ChatCompletions {
     };
     if (options.signal)
       req.signal = options.signal;
+    if (options.headers)
+      req.headers = options.headers;
     return this.client.request("/api/v1/chat/completions", req);
   }
   createStream(params, options) {
@@ -762,6 +765,7 @@ class ChatCompletions {
       path: "/api/v1/chat/completions",
       params,
       signal: options.signal,
+      headers: options.headers,
       doneSentinel: "[DONE]",
       interpret: (parsed) => {
         const obj = parsed;
@@ -1018,7 +1022,7 @@ class Agent {
           ...options.reasoningEffort !== undefined ? { reasoning_effort: options.reasoningEffort } : {},
           stream: true,
           stream_options: { include_usage: true }
-        }, { signal });
+        }, { signal, ...options.headers && { headers: options.headers } });
         turn = await consumeChatStream(stream, emit, () => {
           producedOutput = true;
         });
@@ -4508,11 +4512,83 @@ function throwIfAborted(signal, what, cause) {
 }
 
 // src/resources/storage/cloud.ts
+var SAVE_GAP_MS = 1000;
+var GZIP_MIN_CHARS = 8 * 1024;
+var GZIP_MAX_CHARS = 16 * 1024 * 1024;
+var utf8Encoder3 = new TextEncoder;
+var utf8Decoder3 = new TextDecoder;
+async function gzip(text) {
+  const packed = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(packed).arrayBuffer());
+}
+function notFound(err, code) {
+  if (!(err instanceof UnifiedError) || err.status !== 404)
+    return false;
+  return !code || err.body?.code === code;
+}
+
 class CloudStorageBackend {
   client;
   name = "cloud";
+  lanes = new Map;
   constructor(client) {
     this.client = client;
+  }
+  lane(ns, collection, id) {
+    const key = `${ns}\x00${collection}\x00${id}`;
+    let lane = this.lanes.get(key);
+    if (!lane) {
+      if (this.lanes.size >= 500) {
+        for (const [k, l] of this.lanes)
+          if (!l.busy)
+            this.lanes.delete(k);
+      }
+      lane = { sentAt: 0, busy: false, queue: [] };
+      this.lanes.set(key, lane);
+    }
+    return lane;
+  }
+  async drain(lane) {
+    if (lane.busy)
+      return;
+    lane.busy = true;
+    for (let next = lane.queue[0];next; next = lane.queue[0]) {
+      if ("run" in next) {
+        lane.queue.shift();
+        await next.run();
+        continue;
+      }
+      const wait = lane.sentAt + SAVE_GAP_MS - Date.now();
+      if (wait > 0)
+        await new Promise((r) => setTimeout(r, wait));
+      lane.queue.shift();
+      const { req, settle } = next.save;
+      lane.sentAt = Date.now();
+      try {
+        const ref = await this.send(req);
+        for (const s of settle)
+          s.resolve(ref);
+      } catch (err) {
+        for (const s of settle)
+          s.reject(err);
+      }
+    }
+    lane.busy = false;
+  }
+  inTurn(ns, collection, id, send) {
+    const lane = this.lane(ns, collection, id);
+    return new Promise((resolve, reject) => {
+      lane.queue.push({
+        run: async () => {
+          try {
+            resolve(await send());
+          } catch (err) {
+            reject(err);
+          }
+        }
+      });
+      this.drain(lane);
+    });
   }
   post(path, body, opts, read = false) {
     const req = { method: "POST", body };
@@ -4531,18 +4607,67 @@ class CloudStorageBackend {
     return Promise.resolve();
   }
   put(req) {
+    if (req.versioned) {
+      return this.inTurn(req.ns, req.collection, req.id, () => this.send(req));
+    }
+    const lane = this.lane(req.ns, req.collection, req.id);
+    return new Promise((resolve, reject) => {
+      const last = lane.queue.at(-1);
+      if (last && "save" in last) {
+        last.save.req = req;
+        last.save.settle.push({ resolve, reject });
+      } else {
+        lane.queue.push({ save: { req, settle: [{ resolve, reject }] } });
+      }
+      this.drain(lane);
+    });
+  }
+  putV2 = true;
+  async send(req) {
+    const { blob, blobEncoding, ...record } = req;
+    if (this.putV2) {
+      const body = {
+        ...record,
+        ...blob === undefined ? {} : blobEncoding === "utf8" ? { blobText: utf8Decoder3.decode(blob), blobEncoding } : { blobB64: bytesToBase64(blob), blobEncoding }
+      };
+      const json = JSON.stringify(body);
+      try {
+        if (json.length < GZIP_MIN_CHARS || json.length > GZIP_MAX_CHARS || typeof CompressionStream !== "function") {
+          return await this.post("/put-v2", body);
+        }
+        return await this.client.request("/api/v1/storage/put-v2", {
+          method: "POST",
+          body: await gzip(json),
+          contentType: "application/json",
+          headers: { "content-encoding": "gzip" }
+        });
+      } catch (err) {
+        if (!notFound(err))
+          throw err;
+        this.putV2 = false;
+      }
+    }
     return this.post("/put", {
-      ns: req.ns,
-      collection: req.collection,
-      id: req.id,
-      metadata: req.metadata,
-      versioned: req.versioned,
-      blobB64: req.blob ? bytesToBase64(req.blob) : null,
-      blobEncoding: req.blobEncoding ?? null
+      ...record,
+      blobB64: blob ? bytesToBase64(blob) : null,
+      blobEncoding: blobEncoding ?? null
+    });
+  }
+  async patch(ns, collection, id, fields) {
+    return this.inTurn(ns, collection, id, () => this.post("/patch", { ns, collection, id, patch: fields })).catch((err) => {
+      if (notFound(err, "record_not_found"))
+        return null;
+      throw err;
     });
   }
   async get(ns, collection, id, opts) {
-    const { record } = await this.post("/get", { ns, collection, id }, opts, true);
+    const { record, blobText, blobB64 } = await this.post("/get", { ns, collection, id, ...opts?.withBlob ? { includeBlob: true } : {} }, opts, true);
+    if (!record)
+      return null;
+    if (blobText !== undefined)
+      return { ...record, blob: utf8Encoder3.encode(blobText) };
+    if (blobB64 !== undefined)
+      return { ...record, blob: base64ToBytes(blobB64) };
     return record;
   }
   query(ns, collection, query, opts) {
@@ -4550,12 +4675,12 @@ class CloudStorageBackend {
   }
   async count(ns, collection, query, opts) {
     throwIfAborted(opts?.signal, `count on "${collection}"`);
-    const { limit: _limit, after: _after, ...rest } = query;
+    const { limit: _limit, after: _after, select: _select, ...rest } = query;
     const { count } = await this.post("/count-v2", { ns, collection, query: rest }, opts, true);
     return count;
   }
   async delete(ns, collection, id) {
-    const { deleted } = await this.post("/delete", { ns, collection, id });
+    const { deleted } = await this.inTurn(ns, collection, id, () => this.post("/delete", { ns, collection, id }));
     return deleted;
   }
   async readBlob(ns, collection, id, opts) {
@@ -4801,16 +4926,16 @@ function matchesWhere(metadata, clauses) {
       return false;
   return true;
 }
-var utf8Encoder3 = new TextEncoder;
-var utf8Decoder3 = new TextDecoder;
+var utf8Encoder4 = new TextEncoder;
+var utf8Decoder4 = new TextDecoder;
 function encodeCursor(cursor) {
-  return bytesToBase64Url(utf8Encoder3.encode(JSON.stringify(cursor)));
+  return bytesToBase64Url(utf8Encoder4.encode(JSON.stringify(cursor)));
 }
 function decodeCursor(token) {
   let parsed;
   try {
     const padded = token.replace(/-/g, "+").replace(/_/g, "/");
-    parsed = JSON.parse(utf8Decoder3.decode(base64ToBytes(padded)));
+    parsed = JSON.parse(utf8Decoder4.decode(base64ToBytes(padded)));
   } catch {
     throw storageError("invalid_input", "invalid pagination cursor");
   }
@@ -4842,6 +4967,7 @@ function stripNulls(value) {
   }
   return out;
 }
+var MAX_SELECT = 32;
 function toRecord(row) {
   return {
     id: row.id,
@@ -4906,6 +5032,16 @@ class MemoryBackend {
     }
     return Promise.resolve({ id: req.id, version, updatedAt: now });
   }
+  patch(ns, collection, id, fields) {
+    const row = this.objects.get(pkOf(ns, collection, id));
+    if (!row)
+      return Promise.resolve(null);
+    const set = Object.entries(fields).filter(([, v]) => v !== undefined);
+    const metadata = stripNulls({ ...row.metadata, ...Object.fromEntries(set) });
+    const next = { ...row, metadata, version: row.version + 1, updatedAt: Date.now() };
+    this.objects.set(pkOf(ns, collection, id), next);
+    return Promise.resolve({ id, version: next.version, updatedAt: next.updatedAt });
+  }
   get(ns, collection, id, opts) {
     throwIfAborted(opts?.signal, `get on "${collection}"`);
     const row = this.objects.get(pkOf(ns, collection, id));
@@ -4946,12 +5082,23 @@ class MemoryBackend {
         page = rows.filter((r) => r.id > cursor.i);
       }
     }
+    const select = q.select;
+    if (select && (select.length === 0 || select.length > MAX_SELECT)) {
+      return Promise.reject(storageError("invalid_input", `select takes 1 to ${MAX_SELECT} fields`));
+    }
+    const pick = (row) => {
+      const rec = toRecord(row);
+      if (!select)
+        return rec;
+      const metadata = Object.fromEntries(select.filter((f) => row.metadata[f] !== undefined).map((f) => [f, row.metadata[f]]));
+      return { ...rec, metadata };
+    };
     const limit = clampPage(q.limit);
     const hasMore = page.length > limit;
     const slice = hasMore ? page.slice(0, limit) : page;
     const last = slice[slice.length - 1];
     return Promise.resolve({
-      records: slice.map(toRecord),
+      records: slice.map(pick),
       ...hasMore && last ? { nextCursor: cursorForRow(field ? last.metadata[field] : undefined, last.id) } : {}
     });
   }
@@ -5018,12 +5165,12 @@ class MemoryBackend {
 }
 
 // src/resources/storage/storage.ts
-var utf8Encoder4 = new TextEncoder;
-var utf8Decoder4 = new TextDecoder;
+var utf8Encoder5 = new TextEncoder;
+var utf8Decoder5 = new TextDecoder;
 var MAX_SCAN_PAGES = 100;
 function encodeBlob(raw) {
   if (typeof raw === "string")
-    return { bytes: utf8Encoder4.encode(raw), encoding: "utf8" };
+    return { bytes: utf8Encoder5.encode(raw), encoding: "utf8" };
   if (raw instanceof Uint8Array)
     return { bytes: raw, encoding: "binary" };
   if (raw instanceof ArrayBuffer)
@@ -5032,7 +5179,7 @@ function encodeBlob(raw) {
 }
 function decodeBlob(bytes, encoding) {
   if (encoding === "utf8")
-    return utf8Decoder4.decode(bytes);
+    return utf8Decoder5.decode(bytes);
   if (encoding === "arraybuffer")
     return bytes.slice().buffer;
   return bytes;
@@ -5107,6 +5254,9 @@ class CollectionImpl {
       if (orderField === this.blobField) {
         throw storageError("invalid_input", `cannot order by blob field "${this.blobField}"`);
       }
+      if (q.select?.includes(this.blobField)) {
+        throw storageError("invalid_input", `cannot select blob field "${this.blobField}"`);
+      }
     }
     const out = {};
     const where = compileWhere(q.where);
@@ -5124,6 +5274,8 @@ class CollectionImpl {
       out.limit = q.limit;
     if (q.after !== undefined)
       out.after = q.after;
+    if (q.select)
+      out.select = [...q.select];
     return out;
   }
   async abortable(signal, what, run) {
@@ -5162,6 +5314,17 @@ class CollectionImpl {
     };
     return backend.put(req);
   }
+  async patch(id, fields) {
+    this.assertWritable();
+    for (const fixed of [this.schema.key, this.blobField]) {
+      if (fixed && fixed in fields) {
+        throw storageError("invalid_input", `cannot patch "${fixed}": use put()`);
+      }
+    }
+    const backend = this.requireBackend();
+    await this.ensure(backend);
+    return backend.patch(this.ns, this.name, id, fields);
+  }
   async get(id, opts = {}) {
     this.assertReadable();
     const signal = opts.signal;
@@ -5170,10 +5333,11 @@ class CollectionImpl {
     throwIfAborted(signal, what);
     await this.ensure(backend);
     const call = signal ? { signal } : undefined;
-    const rec = await this.abortable(signal, what, () => backend.get(this.ns, this.name, id, call));
+    const withBlob = this.blobField ? { ...call, withBlob: true } : call;
+    const rec = await this.abortable(signal, what, () => backend.get(this.ns, this.name, id, withBlob));
     if (!rec)
       return null;
-    const blob = this.blobField && rec.hasBlob ? await this.abortable(signal, what, () => backend.readBlob(this.ns, this.name, id, call)) : null;
+    const blob = this.blobField && rec.hasBlob && !rec.blob ? await this.abortable(signal, what, () => backend.readBlob(this.ns, this.name, id, call)) : rec.blob ?? null;
     return this.hydrate(rec, blob);
   }
   async query(q = {}) {
@@ -7251,7 +7415,10 @@ async function postRelayPresence(presence) {
   });
   if (!res)
     return { status: 0, answer: null };
-  return { status: res.status, answer: res.ok ? await res.json() : null };
+  return {
+    status: res.status,
+    answer: res.ok ? await res.json() : null
+  };
 }
 function relayWsUrl(path) {
   const url = new URL(`${relayWsBase()}/relay${path}`);
@@ -9367,6 +9534,13 @@ class UploadProgress {
 }
 
 // src/core/client.ts
+var RESERVED_HEADERS = new Set([
+  "authorization",
+  "content-type",
+  "accept",
+  "x-unified-app",
+  "x-unified-caller"
+]);
 var DEFAULT_API_URL = "https://api.unifiedai.app";
 function envVar(name) {
   if (typeof process === "undefined" || !process.env)
@@ -9515,7 +9689,7 @@ class UnifiedAI extends Core {
       upload?.beginAttempt();
       const init = {
         method: options.method ?? "GET",
-        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart && !isBinaryBody)
+        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart && !isBinaryBody, options.headers)
       };
       const wrapped = upload?.body();
       if (wrapped) {
@@ -9553,7 +9727,7 @@ class UnifiedAI extends Core {
     const send = (accessToken) => {
       const init = {
         method: options.method ?? "GET",
-        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart)
+        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart, options.headers)
       };
       if (bodyInit !== undefined)
         init.body = bodyInit;
@@ -9589,7 +9763,7 @@ class UnifiedAI extends Core {
     const url = this.buildUrl(path, options.query);
     const bodyText = options.body !== undefined ? JSON.stringify(options.body) : undefined;
     const send = (accessToken) => {
-      const headers = this.buildHeaders(accessToken, bodyText !== undefined);
+      const headers = this.buildHeaders(accessToken, bodyText !== undefined, options.headers);
       headers.accept = "text/event-stream";
       const init = {
         method: options.method ?? "GET",
@@ -9755,8 +9929,13 @@ class UnifiedAI extends Core {
       return full;
     return `${full}${full.includes("?") ? "&" : "?"}${qs}`;
   }
-  buildHeaders(accessToken, hasBody) {
+  buildHeaders(accessToken, hasBody, extra = {}) {
     const h = {};
+    for (const [name, value] of Object.entries(extra)) {
+      const key = name.toLowerCase();
+      if (!RESERVED_HEADERS.has(key))
+        h[key] = value;
+    }
     if (accessToken)
       h.authorization = `Bearer ${accessToken}`;
     if (hasBody)
@@ -10754,5 +10933,5 @@ export {
   Actions
 };
 
-//# debugId=31FC1CDC86EFA90364756E2164756E21
+//# debugId=C7CF4A47CAA3395164756E2164756E21
 //# sourceMappingURL=index.js.map

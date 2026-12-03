@@ -139,6 +139,17 @@ export interface Query<T> {
      */
     signal?: AbortSignal;
 }
+/**
+ * A {@link Query} that returns only some fields of each record. The rest never
+ * leaves the database, so listing a collection of large records by a few small
+ * fields costs about what those fields weigh. 1 to 32 fields; never the blob field.
+ *
+ * The results are partial records: saving one with `put()` would erase the other
+ * fields. Use {@link Collection.patch} to change a record you read this way.
+ */
+export type SelectQuery<T, K extends keyof T & string> = Query<T> & {
+    select: readonly K[];
+};
 /** One page of results plus the cursor to continue from, if any. */
 export interface Page<T> {
     items: T[];
@@ -164,6 +175,16 @@ export interface VersionMeta {
 export interface Collection<T> {
     /** Insert or replace by key. Bumps the version (and snapshots, when `versioned`). */
     put(value: T): Promise<StoredRef>;
+    /**
+     * Change some fields of a record and leave the rest, the blob included, as they
+     * are. `null` removes a field; `undefined` leaves it alone. Two devices patching
+     * different fields both keep their change, which a read followed by `put()` does
+     * not. Adds no entry to the version history. Returns `null` when there is no such
+     * record.
+     */
+    patch(id: string, fields: {
+        [K in keyof T]?: T[K] | null;
+    }): Promise<StoredRef | null>;
     /** Full record (including the blob field) by id, or `null` if absent. */
     get(id: string, opts?: StorageCallOptions): Promise<T | null>;
     /**
@@ -171,8 +192,10 @@ export interface Collection<T> {
      * Returns EVERY match, transparently following the server's keyset pages,
      * unless `limit` caps it. Use {@link page} when you want to drive paging.
      */
+    query<K extends keyof T & string>(q: SelectQuery<T, K>): Promise<Array<Pick<T, K>>>;
     query(q?: Query<T>): Promise<T[]>;
     /** One page of {@link query}, plus the cursor to continue from. */
+    page<K extends keyof T & string>(q: SelectQuery<T, K>): Promise<Page<Pick<T, K>>>;
     page(q?: Query<T>): Promise<Page<T>>;
     /** Count rows matching `where` (ignores `limit`/`orderBy`/`after`). */
     count(q?: Query<T>): Promise<number>;
@@ -210,6 +233,8 @@ export interface BackendRecord {
     updatedAt: number;
     hasBlob: boolean;
     blobEncoding?: BlobEncoding;
+    /** The blob, when `get` was asked for it and could send it along. */
+    blob?: Uint8Array;
 }
 /** A version-history entry as the backend returns it. */
 export interface BackendVersion {
@@ -260,6 +285,8 @@ export interface BackendQuery {
     /** Backend default is 100, clamped to 1000. */
     limit?: number;
     after?: string;
+    /** Return only these fields of each record. */
+    select?: string[];
 }
 /** One page of backend records plus the cursor to resume from. */
 export interface BackendPage {
@@ -289,7 +316,13 @@ export interface StorageBackend {
     /** Provision a collection (idempotent). May be a no-op for schemaless backends. */
     ensureCollection(ns: string, collection: string, schema: BackendSchema): Promise<void>;
     put(req: PutReq): Promise<StoredRef>;
-    get(ns: string, collection: string, id: string, opts?: StorageCallOptions): Promise<BackendRecord | null>;
+    /** Merge fields into a live record (null removes one); null when there is none. */
+    patch(ns: string, collection: string, id: string, fields: Record<string, unknown>): Promise<StoredRef | null>;
+    /** `withBlob` asks for the blob in the same trip. A backend may leave it out:
+     * the caller then reads it with `readBlob`. */
+    get(ns: string, collection: string, id: string, opts?: StorageCallOptions & {
+        withBlob?: boolean;
+    }): Promise<BackendRecord | null>;
     /** One keyset page. The facade loops on `nextCursor` for unbounded scans. */
     query(ns: string, collection: string, q: BackendQuery, opts?: StorageCallOptions): Promise<BackendPage>;
     /** Rows matching `q.where` (`limit`/`orderBy`/`after` are ignored). */

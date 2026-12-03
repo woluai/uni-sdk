@@ -3,7 +3,12 @@ import type { BackendPage, BackendQuery, BackendRecord, BackendVersion, PutReq, 
 export declare class CloudStorageBackend implements StorageBackend {
     private readonly client;
     readonly name = "cloud";
+    private readonly lanes;
     constructor(client: Core);
+    private lane;
+    private drain;
+    /** Run `send` after the record's writes called for so far, and before any later one. */
+    private inTurn;
     /**
      * `read`: a pure read that only travels as a POST. It is safe to repeat, so a
      * 5xx (unified-api's 503 `query_timeout`) or a dropped connection gets one
@@ -13,7 +18,13 @@ export declare class CloudStorageBackend implements StorageBackend {
     available(): boolean;
     ensureCollection(): Promise<void>;
     put(req: PutReq): Promise<StoredRef>;
-    get(ns: string, collection: string, id: string, opts?: StorageCallOptions): Promise<BackendRecord | null>;
+    /** False once unified-api answered `/put-v2` with 404: it predates that route. */
+    private putV2;
+    private send;
+    patch(ns: string, collection: string, id: string, fields: Record<string, unknown>): Promise<StoredRef | null>;
+    get(ns: string, collection: string, id: string, opts?: StorageCallOptions & {
+        withBlob?: boolean;
+    }): Promise<BackendRecord | null>;
     query(ns: string, collection: string, query: BackendQuery, opts?: StorageCallOptions): Promise<BackendPage>;
     /**
      * `/count-v2` shares `/query-v2`'s exact where-compilation, so every
