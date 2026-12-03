@@ -4516,7 +4516,7 @@ var SAVE_GAP_MS = 1000;
 var GZIP_MIN_CHARS = 8 * 1024;
 var GZIP_MAX_CHARS = 16 * 1024 * 1024;
 var utf8Encoder3 = new TextEncoder;
-var utf8Decoder3 = new TextDecoder;
+var utf8Decoder3 = new TextDecoder("utf-8", { ignoreBOM: true });
 async function gzip(text) {
   const packed = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
   return new Uint8Array(await new Response(packed).arrayBuffer());
@@ -4525,6 +4525,12 @@ function notFound(err, code) {
   if (!(err instanceof UnifiedError) || err.status !== 404)
     return false;
   return !code || err.body?.code === code;
+}
+function serialisePut({ blob, blobEncoding, ...record }) {
+  return JSON.stringify({
+    ...record,
+    ...blob === undefined ? {} : blobEncoding === "utf8" ? { blobText: utf8Decoder3.decode(blob), blobEncoding } : { blobB64: bytesToBase64(blob), blobEncoding }
+  });
 }
 
 class CloudStorageBackend {
@@ -4562,10 +4568,10 @@ class CloudStorageBackend {
       if (wait > 0)
         await new Promise((r) => setTimeout(r, wait));
       lane.queue.shift();
-      const { req, settle } = next.save;
+      const { json, settle } = next.save;
       lane.sentAt = Date.now();
       try {
-        const ref = await this.send(req);
+        const ref = await this.send(json);
         for (const s of settle)
           s.resolve(ref);
       } catch (err) {
@@ -4606,34 +4612,29 @@ class CloudStorageBackend {
   ensureCollection() {
     return Promise.resolve();
   }
-  put(req) {
+  async put(req) {
+    const json = serialisePut(req);
     if (req.versioned) {
-      return this.inTurn(req.ns, req.collection, req.id, () => this.send(req));
+      return this.inTurn(req.ns, req.collection, req.id, () => this.send(json));
     }
     const lane = this.lane(req.ns, req.collection, req.id);
     return new Promise((resolve, reject) => {
       const last = lane.queue.at(-1);
       if (last && "save" in last) {
-        last.save.req = req;
+        last.save.json = json;
         last.save.settle.push({ resolve, reject });
       } else {
-        lane.queue.push({ save: { req, settle: [{ resolve, reject }] } });
+        lane.queue.push({ save: { json, settle: [{ resolve, reject }] } });
       }
       this.drain(lane);
     });
   }
   putV2 = true;
-  async send(req) {
-    const { blob, blobEncoding, ...record } = req;
+  async send(json) {
     if (this.putV2) {
-      const body = {
-        ...record,
-        ...blob === undefined ? {} : blobEncoding === "utf8" ? { blobText: utf8Decoder3.decode(blob), blobEncoding } : { blobB64: bytesToBase64(blob), blobEncoding }
-      };
-      const json = JSON.stringify(body);
       try {
         if (json.length < GZIP_MIN_CHARS || json.length > GZIP_MAX_CHARS || typeof CompressionStream !== "function") {
-          return await this.post("/put-v2", body);
+          return await this.post("/put-v2", JSON.parse(json));
         }
         return await this.client.request("/api/v1/storage/put-v2", {
           method: "POST",
@@ -4647,14 +4648,16 @@ class CloudStorageBackend {
         this.putV2 = false;
       }
     }
+    const { blobText, blobB64, blobEncoding, ...record } = JSON.parse(json);
     return this.post("/put", {
       ...record,
-      blobB64: blob ? bytesToBase64(blob) : null,
+      blobB64: blobText === undefined ? blobB64 ?? null : bytesToBase64(utf8Encoder3.encode(blobText)),
       blobEncoding: blobEncoding ?? null
     });
   }
   async patch(ns, collection, id, fields) {
-    return this.inTurn(ns, collection, id, () => this.post("/patch", { ns, collection, id, patch: fields })).catch((err) => {
+    const body = JSON.parse(JSON.stringify({ ns, collection, id, patch: fields }));
+    return this.inTurn(ns, collection, id, () => this.post("/patch", body)).catch((err) => {
       if (notFound(err, "record_not_found"))
         return null;
       throw err;
@@ -4714,7 +4717,7 @@ class CloudStorageBackend {
     return blobB64 ? base64ToBytes(blobB64) : null;
   }
   revert(ns, collection, id, version) {
-    return this.post("/revert", { ns, collection, id, version });
+    return this.inTurn(ns, collection, id, () => this.post("/revert", { ns, collection, id, version }));
   }
 }
 
@@ -5290,7 +5293,6 @@ class CollectionImpl {
   async put(value) {
     this.assertWritable();
     const backend = this.requireBackend();
-    await this.ensure(backend);
     const id = this.idOf(value);
     const metadata = { ...value };
     let blob;
@@ -5312,6 +5314,7 @@ class CollectionImpl {
       versioned: this.versioned,
       ...blob !== undefined && blobEncoding !== undefined ? { blob, blobEncoding } : {}
     };
+    await this.ensure(backend);
     return backend.put(req);
   }
   async patch(id, fields) {
@@ -5322,8 +5325,9 @@ class CollectionImpl {
       }
     }
     const backend = this.requireBackend();
+    const sent = { ...fields };
     await this.ensure(backend);
-    return backend.patch(this.ns, this.name, id, fields);
+    return backend.patch(this.ns, this.name, id, sent);
   }
   async get(id, opts = {}) {
     this.assertReadable();
@@ -10933,5 +10937,5 @@ export {
   Actions
 };
 
-//# debugId=C7CF4A47CAA3395164756E2164756E21
+//# debugId=D4829E0AEBFE038364756E2164756E21
 //# sourceMappingURL=index.js.map
