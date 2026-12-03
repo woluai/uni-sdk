@@ -18,6 +18,12 @@
 
 ### Added
 
+- **`Collection.patch(id, fields)`** changes some fields of a stored record and
+  leaves the rest and the blob as they are; `null` removes a field. Two devices
+  patching different fields both keep their change.
+- **`select` on `query()` and `page()`** returns only the named fields of each
+  record, read out of the document by the database.
+
 - **Namespace sharing** (`sdk.storage.grants` / `sdk.sync.grants`) — any
   marketplace app can expose a namespaced storage/sync resource to other apps
   (`{ type: "app", appId }`) and authenticated agents (`{ type: "agent" }`)
@@ -87,6 +93,14 @@
   with `fsTools()` into `sdk.agent.run({ tools })`. Pluggable `SearchBackend`
   for SearXNG later. Intended for Node/CLI/node-service (browser CORS blocks
   DuckDuckGo unless you inject a custom backend).
+
+### Changed
+
+- `get()` on a collection with a blob field reads the record and its blob in one
+  request, and a save with a text blob sends it as text in a gzipped body (about a
+  fifth of the bytes). Both work as before against a gateway without the routes.
+- Writes to one record (`put`, `patch`, `delete`) go out one at a time, in the
+  order they were called. Saves of a versioned record used to go out side by side.
 
 ### Fixed
 

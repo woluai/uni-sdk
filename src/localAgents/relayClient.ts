@@ -184,7 +184,10 @@ export async function postRelayPresence(
     body: JSON.stringify(presence),
   });
   if (!res) return { status: 0, answer: null };
-  return { status: res.status, answer: res.ok ? ((await res.json()) as RelayPresenceAnswer) : null };
+  return {
+    status: res.status,
+    answer: res.ok ? ((await res.json()) as RelayPresenceAnswer) : null,
+  };
 }
 
 // ── WebSocket URL ───────────────────────────────────────────────────────────

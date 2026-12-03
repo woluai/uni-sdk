@@ -283,7 +283,8 @@ export function createBridgeClient(options?: BridgeClientOptions) {
     if (res.status === 403) throw new Error("The desktop app declined this connection.");
     if (!res.ok) throw new Error(`Pairing failed (HTTP ${res.status}).`);
     const body = (await res.json()) as { token?: unknown };
-    if (typeof body?.token !== "string" || !body.token) throw new Error("Pairing returned no token.");
+    if (typeof body?.token !== "string" || !body.token)
+      throw new Error("Pairing returned no token.");
     setToken(body.token);
     return body.token;
   }
@@ -368,7 +369,10 @@ export function createBridgeClient(options?: BridgeClientOptions) {
    * then `POST /runs` with the stream provably attached (agent-bridge.md: "Clients
    * must open the SSE stream before POST /runs").
    */
-  async function openRunEvents(runId: string, handlers: BridgeRunHandlers): Promise<BridgeEventStream> {
+  async function openRunEvents(
+    runId: string,
+    handlers: BridgeRunHandlers,
+  ): Promise<BridgeEventStream> {
     const controller = new AbortController();
     const bearer = token() ?? (options?.pair ? await ensureToken() : null);
     if (!bearer) throw new Error("Not connected to the desktop app.");
@@ -409,7 +413,9 @@ export function createBridgeClient(options?: BridgeClientOptions) {
     request,
     detect: (): Promise<BridgeDetectResult> => request<BridgeDetectResult>("/detect"),
     async cursorModels(json: boolean): Promise<string> {
-      const body = await request<{ output?: string }>(`/cursor/models?format=${json ? "json" : "text"}`);
+      const body = await request<{ output?: string }>(
+        `/cursor/models?format=${json ? "json" : "text"}`,
+      );
       return body?.output ?? "";
     },
     async startRun(body: BridgeStartBody): Promise<void> {

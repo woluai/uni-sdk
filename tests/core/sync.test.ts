@@ -338,7 +338,12 @@ describe("sdk.sync — listWorkspaces (discovery)", () => {
 describe("sdk.sync — head + filtered delta", () => {
   const seedChat = (server: FakeSyncServer) =>
     server.seed("w1", [
-      { ns: "chat", collection: "messages", id: "m1", metadata: { conversationId: "c1", content: "big" } },
+      {
+        ns: "chat",
+        collection: "messages",
+        id: "m1",
+        metadata: { conversationId: "c1", content: "big" },
+      },
       { ns: "notes", collection: "notes", id: "n1", metadata: { title: "x" } },
     ]);
 
@@ -349,7 +354,9 @@ describe("sdk.sync — head + filtered delta", () => {
     const cursor = await sdk.sync.head("w1");
     expect((await sdk.sync.delta("w1", { cursor })).records).toEqual([]);
 
-    server.applyOps("w1", [{ ns: "chat", collection: "conversations", id: "c2", patch: { title: "t" } }]);
+    server.applyOps("w1", [
+      { ns: "chat", collection: "conversations", id: "c2", patch: { title: "t" } },
+    ]);
     const page = await sdk.sync.delta("w1", { cursor });
     expect(page.records.map((r) => r.id)).toEqual(["c2"]);
     expect((await sdk.sync.delta("w1", { cursor: page.cursor })).records).toEqual([]);

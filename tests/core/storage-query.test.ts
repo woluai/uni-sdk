@@ -86,7 +86,13 @@ function fakeServer(): Collection<Task> {
         headers: { "content-type": "application/json" },
       });
     switch (path) {
-      case "/put":
+      case "/patch": {
+        const ref = await store.patch(b.ns, b.collection, b.id, b.patch);
+        return ref
+          ? ok(ref)
+          : new Response(JSON.stringify({ code: "record_not_found" }), { status: 404 });
+      }
+      case "/put-v2":
         return ok(
           await store.put({
             ns: b.ns,
@@ -359,6 +365,33 @@ for (const [label, make] of [
         "t1",
         "t3",
       ]);
+    });
+
+    test("select returns only the named fields, and pages by one it leaves out", async () => {
+      const c = await seeded(make);
+      expect(await c.query({ select: ["status", "owner"], orderBy: "rank" })).toEqual([
+        { status: "blocked", owner: "ada" },
+        { status: "todo", owner: "ada" },
+        { status: "todo" },
+        { status: "done", owner: "bob" },
+      ]);
+      const first = await c.page({ select: ["id"], orderBy: "rank", limit: 3 });
+      expect(first.items).toEqual([{ id: "t4" }, { id: "t1" }, { id: "t3" }]);
+      const after = first.nextCursor as string;
+      expect(await c.query({ select: ["id"], orderBy: "rank", after })).toEqual([{ id: "t2" }]);
+    });
+
+    test("patch changes the given fields, null removes one, and a missing record stays missing", async () => {
+      const c = await seeded(make);
+      await c.patch("t1", { status: "done", owner: null });
+      expect(await c.get("t1")).toEqual({
+        id: "t1",
+        status: "done",
+        rank: 2,
+        searchText: "write the quarterly report",
+      });
+      expect(await c.patch("nope", { status: "done" })).toBeNull();
+      expect(await c.get("nope")).toBeNull();
     });
 
     test("eq compares as text, so 10 matches a stored number 10", async () => {
@@ -651,6 +684,9 @@ class CountingBackend implements StorageBackend {
   put(...args: Parameters<StorageBackend["put"]>) {
     return this.inner.put(...args);
   }
+  patch(...args: Parameters<StorageBackend["patch"]>) {
+    return this.inner.patch(...args);
+  }
   get(...args: Parameters<StorageBackend["get"]>) {
     this.calls.push("get");
     return this.inner.get(...args);
@@ -840,6 +876,6 @@ test("a storage read is tried once more after a 5xx; a write is not", async () =
   expect(seen).toEqual([
     "/api/v1/storage/query-v2",
     "/api/v1/storage/query-v2",
-    "/api/v1/storage/put",
+    "/api/v1/storage/put-v2",
   ]);
 });

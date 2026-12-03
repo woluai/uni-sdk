@@ -8,7 +8,7 @@ interface Doc extends Record<string, unknown> {
   n: number;
 }
 
-/** A server that records every /put (with when it arrived) and every /delete. */
+/** A server that records every /put-v2 (with when it arrived) and every /delete. */
 function server(opts: { failFirst?: boolean; delayMs?: number } = {}) {
   const puts: Array<{ id: string; n: number; versioned: boolean; at: number }> = [];
   const order: string[] = [];
@@ -23,7 +23,7 @@ function server(opts: { failFirst?: boolean; delayMs?: number } = {}) {
       order.push("delete");
       return json({ deleted: true });
     }
-    if (path !== "/put") return json({});
+    if (path !== "/put-v2") return json({});
     puts.push({ id: b.id, n: b.metadata.n, versioned: b.versioned, at: Date.now() });
     order.push(`put:${b.metadata.n}`);
     if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));

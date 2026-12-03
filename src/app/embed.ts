@@ -87,7 +87,14 @@ window.addEventListener("message", (e: MessageEvent) => {
   // Only the host (our parent) drives this frame.
   if (e.source !== parent) return;
   const msg = e.data as
-    | { [key: string]: unknown; t?: string; id?: string; ok?: boolean; value?: unknown; error?: { code?: string; message?: string } }
+    | {
+        [key: string]: unknown;
+        t?: string;
+        id?: string;
+        ok?: boolean;
+        value?: unknown;
+        error?: { code?: string; message?: string };
+      }
     | undefined;
   if (!msg || msg[MSG] !== true) return;
 
@@ -116,7 +123,8 @@ function request<T>(verb: string, fields: Record<string, unknown>, timeout: numb
   const id = `c${++seq}`;
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      const message = verb === "call" ? `Host action "${fields.action}" timed out` : "Host fetch timed out";
+      const message =
+        verb === "call" ? `Host action "${fields.action}" timed out` : "Host fetch timed out";
       if (pending.delete(id)) reject(new EmbedError(message, "timeout"));
     }, timeout);
     pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
@@ -131,7 +139,10 @@ function request<T>(verb: string, fields: Record<string, unknown>, timeout: numb
 }
 
 /** Ask the host to run one of THIS app's declared, non-mutating actions. */
-export function call<T = unknown>(action: string, params: Record<string, unknown> = {}): Promise<T> {
+export function call<T = unknown>(
+  action: string,
+  params: Record<string, unknown> = {},
+): Promise<T> {
   return request<T>("call", { action, params }, 20_000);
 }
 
@@ -152,7 +163,10 @@ export interface EmbedFetchResponse {
 
 /** Fetch through the desktop host's declared-origin allowlist and user consent.
  *  HTTP errors resolve with their status; host refusals reject with EmbedError. */
-export function hostFetch(url: string, options: EmbedFetchOptions = {}): Promise<EmbedFetchResponse> {
+export function hostFetch(
+  url: string,
+  options: EmbedFetchOptions = {},
+): Promise<EmbedFetchResponse> {
   return request<EmbedFetchResponse>("fetch", { ...options, url }, 60_000);
 }
 

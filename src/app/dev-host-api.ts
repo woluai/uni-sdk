@@ -22,10 +22,10 @@
 //    so `runAgent` on a `claude-code/*` / `cursor/*` model behaves as it does
 //    when embedded. See the section at the bottom for the consent rules.
 
-import { UnifiedAI } from "../core/client";
 import { challengeFor, generateState, generateVerifier } from "../core/_internal/pkce";
 import { postTokenGrant } from "../core/_internal/token-endpoint";
 import type { TokenSet } from "../core/_internal/tokens";
+import { UnifiedAI } from "../core/client";
 import { UnifiedError } from "../core/errors";
 import type { HostModelEntry, ProjectContext } from "../host-api";
 import {

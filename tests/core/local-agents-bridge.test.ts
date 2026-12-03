@@ -608,15 +608,20 @@ describe("a second bridge client", () => {
       },
     });
     const other = createBridgeClient({ port: () => 51999, pair: async () => "other-token" });
-    responder = (c) => online(c) ?? (c.url.endsWith("/detect") ? { body: { deviceId: c.url } } : undefined);
+    responder = (c) =>
+      online(c) ?? (c.url.endsWith("/detect") ? { body: { deviceId: c.url } } : undefined);
 
     // Pairs on first use, through its own `pair`, at its own port, with no range probe.
     calls.length = 0;
-    expect(((await hosted.detect()) as { deviceId: string }).deviceId).toBe("http://127.0.0.1:51234/detect");
+    expect(((await hosted.detect()) as { deviceId: string }).deviceId).toBe(
+      "http://127.0.0.1:51234/detect",
+    );
     expect(pairedWith).toEqual(["http://127.0.0.1:51234"]);
     expect(calls.map((c) => c.url)).toEqual(["http://127.0.0.1:51234/detect"]);
     expect(calls[0]!.headers.Authorization).toBe("Bearer hosted-token");
-    expect(((await other.detect()) as { deviceId: string }).deviceId).toBe("http://127.0.0.1:51999/detect");
+    expect(((await other.detect()) as { deviceId: string }).deviceId).toBe(
+      "http://127.0.0.1:51999/detect",
+    );
 
     // Three clients, three tokens; nothing of the hosted ones reached localStorage.
     expect(hosted.token()).toBe("hosted-token");
@@ -645,7 +650,11 @@ describe("a second bridge client", () => {
     // The tunnel was reopened on another port: the old one is dead.
     port = 52000;
     responder = (c) =>
-      c.url.startsWith("http://127.0.0.1:52000/") ? (c.headers.Authorization === "Bearer token-1" ? { status: 401 } : { body: { ok: 1 } }) : undefined;
+      c.url.startsWith("http://127.0.0.1:52000/")
+        ? c.headers.Authorization === "Bearer token-1"
+          ? { status: 401 }
+          : { body: { ok: 1 } }
+        : undefined;
     expect(await hosted.request<{ ok: number }>("/detect")).toEqual({ ok: 1 });
     // Once to pair, once after the dead port, once for the re-pair: each a fresh ask.
     expect(asked).toEqual([true, true, true]);

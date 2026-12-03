@@ -126,7 +126,9 @@ uni-sdk stays domain-agnostic while the app gets full typing.
 interface Collection<T> {
   put(value: T): Promise<StoredRef>;            // insert or replace by key; bumps version if versioned
   get(id: string, opts?: StorageCallOptions): Promise<T | null>;  // full record incl. blob field
+  patch(id: string, fields): Promise<StoredRef | null>; // change some fields (null removes one); null when there is no record
   query(q?: Query<T>): Promise<T[]>;            // indexed scan; blob field omitted; follows cursor pages
+  query(q & { select: K[] }): Promise<Pick<T, K>[]>;    // the same scan, returning only those fields
   page(q?: Query<T>): Promise<Page<T>>;        // one keyset page + nextCursor
   count(q?: Query<T>): Promise<number>;
   delete(id: string): Promise<boolean>;

@@ -41,6 +41,9 @@ function stripNulls(value: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
+/** unified-api's cap on `select`. */
+const MAX_SELECT = 32;
+
 interface ObjRow {
   ns: string;
   collection: string;
@@ -141,6 +144,21 @@ export class MemoryBackend implements StorageBackend {
     return Promise.resolve({ id: req.id, version, updatedAt: now });
   }
 
+  patch(
+    ns: string,
+    collection: string,
+    id: string,
+    fields: Record<string, unknown>,
+  ): Promise<StoredRef | null> {
+    const row = this.objects.get(pkOf(ns, collection, id));
+    if (!row) return Promise.resolve(null);
+    const set = Object.entries(fields).filter(([, v]) => v !== undefined);
+    const metadata = stripNulls({ ...row.metadata, ...Object.fromEntries(set) });
+    const next = { ...row, metadata, version: row.version + 1, updatedAt: Date.now() };
+    this.objects.set(pkOf(ns, collection, id), next);
+    return Promise.resolve({ id, version: next.version, updatedAt: next.updatedAt });
+  }
+
   get(
     ns: string,
     collection: string,
@@ -204,12 +222,27 @@ export class MemoryBackend implements StorageBackend {
       }
     }
 
+    const select = q.select;
+    if (select && (select.length === 0 || select.length > MAX_SELECT)) {
+      return Promise.reject(
+        storageError("invalid_input", `select takes 1 to ${MAX_SELECT} fields`),
+      );
+    }
+    const pick = (row: ObjRow): BackendRecord => {
+      const rec = toRecord(row);
+      if (!select) return rec;
+      const metadata = Object.fromEntries(
+        select.filter((f) => row.metadata[f] !== undefined).map((f) => [f, row.metadata[f]]),
+      );
+      return { ...rec, metadata };
+    };
+
     const limit = clampPage(q.limit);
     const hasMore = page.length > limit;
     const slice = hasMore ? page.slice(0, limit) : page;
     const last = slice[slice.length - 1];
     return Promise.resolve({
-      records: slice.map(toRecord),
+      records: slice.map(pick),
       ...(hasMore && last
         ? { nextCursor: cursorForRow(field ? last.metadata[field] : undefined, last.id) }
         : {}),
