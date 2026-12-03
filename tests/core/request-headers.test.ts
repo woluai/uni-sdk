@@ -86,18 +86,19 @@ describe("per-call headers", () => {
       expect(Object.values(h).join()).not.toContain("evil");
       expect(h["x-unified-caller"]).toBeUndefined();
     }
-    expect(seen[1]!.accept).toBe("text/event-stream");
+    expect(seen[1]?.accept).toBe("text/event-stream");
 
     // With no token the fetch layer carries auth; a caller still cannot.
     const anon: Record<string, string>[] = [];
     const sdk2 = new UnifiedAI({
       apiUrl: "https://gateway.test",
       token: "",
-      fetch: (async (_u: unknown, init: RequestInit) => (
-        anon.push(init.headers as never), Response.json({})
-      )) as never,
+      fetch: (async (_u: unknown, init: RequestInit) => {
+        anon.push(init.headers as never);
+        return Response.json({});
+      }) as never,
     });
     await sdk2.request("/x", { headers: mine });
-    expect(anon[0]!.authorization).toBeUndefined();
+    expect(anon[0]?.authorization).toBeUndefined();
   });
 });
