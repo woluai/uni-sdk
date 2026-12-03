@@ -172,6 +172,8 @@ export interface ChatCompletionUsage {
 
 export interface ChatCreateOptions {
   signal?: AbortSignal;
+  /** Extra request headers; see `RequestOptions.headers`. */
+  headers?: Record<string, string>;
 }
 
 // ── Streaming event types (OpenAI chat.completion.chunk) ──────────────────────
@@ -231,6 +233,7 @@ export class ChatCompletions {
       body: { ...params, compression: params.compression ?? this.client.defaultCompression },
     };
     if (options.signal) req.signal = options.signal;
+    if (options.headers) req.headers = options.headers;
     return this.client.request<ChatCompletionResponse>("/api/v1/chat/completions", req);
   }
 
@@ -243,6 +246,7 @@ export class ChatCompletions {
       path: "/api/v1/chat/completions",
       params,
       signal: options.signal,
+      headers: options.headers,
       doneSentinel: "[DONE]",
       interpret: (parsed) => {
         const obj = parsed as { error?: { message?: string; type?: string } };

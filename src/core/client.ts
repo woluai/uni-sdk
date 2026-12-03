@@ -51,6 +51,15 @@ import {
 import type { Identity } from "./identity";
 import { Session } from "./session";
 
+/** Headers only the SDK sets: a per-call header can never carry or replace them. */
+const RESERVED_HEADERS = new Set([
+  "authorization",
+  "content-type",
+  "accept",
+  "x-unified-app",
+  "x-unified-caller",
+]);
+
 const DEFAULT_API_URL = "https://api.unifiedai.app";
 
 // Browser bundles don't have `process`. Read env vars defensively so importing
@@ -384,6 +393,7 @@ export class UnifiedAI extends Core {
         headers: this.buildHeaders(
           accessToken,
           bodyInit !== undefined && !isMultipart && !isBinaryBody,
+          options.headers,
         ),
       };
       const wrapped = upload?.body();
@@ -445,7 +455,11 @@ export class UnifiedAI extends Core {
     const send = (accessToken: string) => {
       const init: RequestInit = {
         method: options.method ?? "GET",
-        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart),
+        headers: this.buildHeaders(
+          accessToken,
+          bodyInit !== undefined && !isMultipart,
+          options.headers,
+        ),
       };
       if (bodyInit !== undefined) init.body = bodyInit;
       if (options.signal) init.signal = options.signal;
@@ -507,7 +521,7 @@ export class UnifiedAI extends Core {
     const url = this.buildUrl(path, options.query);
     const bodyText = options.body !== undefined ? JSON.stringify(options.body) : undefined;
     const send = (accessToken: string) => {
-      const headers = this.buildHeaders(accessToken, bodyText !== undefined);
+      const headers = this.buildHeaders(accessToken, bodyText !== undefined, options.headers);
       headers.accept = "text/event-stream";
       const init: RequestInit = {
         method: options.method ?? "GET",
@@ -817,8 +831,16 @@ export class UnifiedAI extends Core {
     return `${full}${full.includes("?") ? "&" : "?"}${qs}`;
   }
 
-  protected buildHeaders(accessToken: string, hasBody: boolean): Record<string, string> {
+  protected buildHeaders(
+    accessToken: string,
+    hasBody: boolean,
+    extra: Record<string, string> = {},
+  ): Record<string, string> {
     const h: Record<string, string> = {};
+    for (const [name, value] of Object.entries(extra)) {
+      const key = name.toLowerCase();
+      if (!RESERVED_HEADERS.has(key)) h[key] = value;
+    }
     // In trusted-token mode, an empty token means "let the fetch layer carry
     // auth" (e.g. cookies via credentials: include). Sending `Bearer ` with no
     // token would be rejected by most backends.
