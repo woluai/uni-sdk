@@ -93,9 +93,10 @@ describe("per-call headers", () => {
     const sdk2 = new UnifiedAI({
       apiUrl: "https://gateway.test",
       token: "",
-      fetch: (async (_u: unknown, init: RequestInit) => (
-        anon.push(init.headers as never), Response.json({})
-      )) as never,
+      fetch: (async (_u: unknown, init: RequestInit) => {
+        anon.push(init.headers as never);
+        return Response.json({});
+      }) as never,
     });
     await sdk2.request("/x", { headers: mine });
     expect(anon[0]!.authorization).toBeUndefined();
