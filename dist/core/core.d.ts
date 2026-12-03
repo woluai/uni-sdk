@@ -142,6 +142,12 @@ export interface RequestOptions {
     query?: Record<string, string | number | boolean | undefined>;
     signal?: AbortSignal;
     /**
+     * Extra request headers for this call, e.g. a host's own trace id. Names are
+     * case-insensitive. The SDK's headers (authorization, content-type, accept,
+     * x-unified-app, x-unified-caller) cannot be set this way; they are dropped.
+     */
+    headers?: Record<string, string>;
+    /**
      * Allowlist of acceptable response Content-Type values for `requestBinary`.
      * Matches by exact MIME (e.g. "video/mp4") or by `<type>/` prefix (e.g.
      * "audio/" matches any audio/* subtype). When set, a 200 with a

@@ -95,6 +95,8 @@ export interface RunAgentOptions {
     maxTokens?: number;
     /** Cancellation. When aborted mid-run the loop stops and returns `canceled: true`. */
     signal?: AbortSignal;
+    /** Extra headers for every step's model request; see `RequestOptions.headers`. */
+    headers?: Record<string, string>;
     /** Progress sink — text/thinking deltas, tool calls, tool results, usage. */
     onEvent?: (event: AgentEvent) => void;
     /**
