@@ -18,6 +18,9 @@
 
 ### Added
 
+- `headers` on `RequestOptions`, `chat.completions.create` options and
+  `agent.run`: extra request headers for one call (a host's trace id, say). They
+  go on every step of a run and cannot replace the SDK's own headers.
 - **Namespace sharing** (`sdk.storage.grants` / `sdk.sync.grants`) — any
   marketplace app can expose a namespaced storage/sync resource to other apps
   (`{ type: "app", appId }`) and authenticated agents (`{ type: "agent" }`)
