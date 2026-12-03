@@ -6870,9 +6870,9 @@ function createLocalSharingRuntime(opts = {}) {
   };
 }
 export {
-  createLocalSharingRuntime,
-  FakeSyncServer
+  FakeSyncServer,
+  createLocalSharingRuntime
 };
 
-//# debugId=6DF7DC1EC439551D64756E2164756E21
+//# debugId=6920947BBB90B3FE64756E2164756E21
 //# sourceMappingURL=index.js.map

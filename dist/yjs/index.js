@@ -132,9 +132,9 @@ async function bindYDoc(doc, ydoc, opts = {}) {
   };
 }
 export {
-  bindYDoc,
-  REMOTE_ORIGIN
+  REMOTE_ORIGIN,
+  bindYDoc
 };
 
-//# debugId=F045EDF6B146198E64756E2164756E21
+//# debugId=ECBDE86C62DE877464756E2164756E21
 //# sourceMappingURL=index.js.map
