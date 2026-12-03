@@ -358,7 +358,7 @@ export class Agent {
             stream: true,
             stream_options: { include_usage: true },
           },
-          { signal },
+          { signal, ...(options.headers && { headers: options.headers }) },
         );
         turn = await consumeChatStream(stream, emit, () => {
           producedOutput = true;

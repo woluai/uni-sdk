@@ -30,6 +30,8 @@ export interface SSEStreamConfig<TEvent, TStream extends UnifiedStream<TEvent>> 
   params: { compression?: boolean };
   /** Caller-supplied abort signal, linked to the stream's own controller. */
   signal?: AbortSignal | undefined;
+  /** Extra request headers; see `RequestOptions.headers`. */
+  headers?: Record<string, string> | undefined;
   /**
    * Raw `data:` payload that cleanly terminates the stream before JSON
    * parsing (chat.completions' `[DONE]`). Frames that fail to JSON-parse are
@@ -76,6 +78,7 @@ export function createSSEStream<TEvent, TStream extends UnifiedStream<TEvent>>(
       method: "POST",
       body: { ...params, compression: params.compression ?? client.defaultCompression },
       signal: controller.signal,
+      ...(config.headers && { headers: config.headers }),
     });
     try {
       for await (const msg of parseSSE(body)) {
