@@ -30,6 +30,7 @@ import type {
   Page,
   PutReq,
   Query,
+  SelectQuery,
   StorageBackend,
   StorageCallOptions,
   StorageRecord,
@@ -134,7 +135,7 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
     return declared ?? "text";
   }
 
-  private toBackendQuery(q: Query<T>): BackendQuery {
+  private toBackendQuery(q: Query<T> & { select?: readonly string[] }): BackendQuery {
     const orderField = typeof q.orderBy === "string" ? q.orderBy : q.orderBy?.field;
     // The blob field is stored out-of-line and is absent from the queryable
     // metadata, so filtering/ordering by it can never match. Fail loud instead
@@ -145,6 +146,9 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
       }
       if (orderField === this.blobField) {
         throw storageError("invalid_input", `cannot order by blob field "${this.blobField}"`);
+      }
+      if (q.select?.includes(this.blobField)) {
+        throw storageError("invalid_input", `cannot select blob field "${this.blobField}"`);
       }
     }
     const out: BackendQuery = {};
@@ -160,6 +164,7 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
     }
     if (q.limit !== undefined) out.limit = q.limit;
     if (q.after !== undefined) out.after = q.after;
+    if (q.select) out.select = [...q.select];
     return out;
   }
 
@@ -186,7 +191,9 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
   async put(value: T): Promise<StoredRef> {
     this.assertWritable();
     const backend = this.requireBackend();
-    await this.ensure(backend);
+    // Read the value before the first await: the caller may change it right after.
+    // ponytail: a shallow copy, so a nested object changed in that same tick is
+    // still read late. Deep-copy here if that ever bites.
     const id = this.idOf(value);
     const metadata: Record<string, unknown> = { ...(value as Record<string, unknown>) };
     let blob: Uint8Array | undefined;
@@ -208,7 +215,21 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
       versioned: this.versioned,
       ...(blob !== undefined && blobEncoding !== undefined ? { blob, blobEncoding } : {}),
     };
+    await this.ensure(backend);
     return backend.put(req);
+  }
+
+  async patch(id: string, fields: { [K in keyof T]?: T[K] | null }): Promise<StoredRef | null> {
+    this.assertWritable();
+    for (const fixed of [this.schema.key, this.blobField]) {
+      if (fixed && fixed in fields) {
+        throw storageError("invalid_input", `cannot patch "${fixed}": use put()`);
+      }
+    }
+    const backend = this.requireBackend();
+    const sent = { ...fields } as Record<string, unknown>; // as put(): before the await
+    await this.ensure(backend);
+    return backend.patch(this.ns, this.name, id, sent);
   }
 
   async get(id: string, opts: StorageCallOptions = {}): Promise<T | null> {
@@ -219,15 +240,20 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
     throwIfAborted(signal, what);
     await this.ensure(backend);
     const call = signal ? { signal } : undefined;
-    const rec = await this.abortable(signal, what, () => backend.get(this.ns, this.name, id, call));
+    const withBlob = this.blobField ? { ...call, withBlob: true } : call;
+    const rec = await this.abortable(signal, what, () =>
+      backend.get(this.ns, this.name, id, withBlob),
+    );
     if (!rec) return null;
     const blob =
-      this.blobField && rec.hasBlob
+      this.blobField && rec.hasBlob && !rec.blob
         ? await this.abortable(signal, what, () => backend.readBlob(this.ns, this.name, id, call))
-        : null;
+        : (rec.blob ?? null);
     return this.hydrate(rec, blob);
   }
 
+  query<K extends keyof T & string>(q: SelectQuery<T, K>): Promise<Array<Pick<T, K>>>;
+  query(q?: Query<T>): Promise<T[]>;
   async query(q: Query<T> = {}): Promise<T[]> {
     this.assertReadable();
     const signal = q.signal;
@@ -282,6 +308,8 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
     return out.map((r) => ({ ...r.metadata }) as T);
   }
 
+  page<K extends keyof T & string>(q: SelectQuery<T, K>): Promise<Page<Pick<T, K>>>;
+  page(q?: Query<T>): Promise<Page<T>>;
   async page(q: Query<T> = {}): Promise<Page<T>> {
     this.assertReadable();
     const signal = q.signal;

@@ -26,6 +26,7 @@ export type {
   PredicateOps,
   PutReq,
   Query,
+  SelectQuery,
   SortOrder,
   StorageBackend,
   StorageCallOptions,

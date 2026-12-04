@@ -1,3 +1,172 @@
+// src/core/_internal/base64.ts
+function nodeBuffer() {
+  return globalThis.Buffer;
+}
+function bytesToBase64(bytes) {
+  const B = nodeBuffer();
+  if (B !== undefined)
+    return B.from(bytes).toString("base64");
+  if (typeof btoa === "function") {
+    let bin = "";
+    const CHUNK = 4096;
+    for (let i = 0;i < bytes.length; i += CHUNK) {
+      const slice = bytes.subarray(i, i + CHUNK);
+      bin += String.fromCharCode(...slice);
+    }
+    return btoa(bin);
+  }
+  throw new Error("no base64 encoder available (neither Buffer nor btoa)");
+}
+function bytesToBase64Url(bytes) {
+  return bytesToBase64(bytes).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+function base64ToBytes(b64) {
+  const cleaned = b64.replace(/\s+/g, "");
+  const B = nodeBuffer();
+  if (B !== undefined)
+    return new Uint8Array(B.from(cleaned, "base64"));
+  if (typeof atob === "function") {
+    const bin = atob(cleaned);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0;i < bin.length; i++)
+      out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  throw new Error("no base64 decoder available (neither Buffer nor atob)");
+}
+
+// src/core/_internal/pkce.ts
+var ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
+function randomString(len) {
+  const bytes = new Uint8Array(len);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (let i = 0;i < len; i++) {
+    const b = bytes[i] ?? 0;
+    out += ALPHABET[b % ALPHABET.length];
+  }
+  return out;
+}
+function generateVerifier() {
+  return randomString(64);
+}
+function generateState() {
+  return randomString(32);
+}
+async function challengeFor(verifier) {
+  const data = new TextEncoder().encode(verifier);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return bytesToBase64Url(new Uint8Array(digest));
+}
+
+// src/core/_internal/http-errors.ts
+var MAX_ERROR_BODY_CHARS = 400;
+function clip(s) {
+  return s.length > MAX_ERROR_BODY_CHARS ? s.slice(0, MAX_ERROR_BODY_CHARS) : s;
+}
+function formatBody(body) {
+  if (body === undefined || body === null)
+    return "<empty body>";
+  if (typeof body === "string")
+    return clip(body);
+  try {
+    return clip(JSON.stringify(body));
+  } catch {
+    return "<unserializable body>";
+  }
+}
+function extractServerMessage(body) {
+  if (typeof body === "string") {
+    const trimmed = body.trim();
+    return trimmed ? clip(trimmed) : undefined;
+  }
+  if (!body || typeof body !== "object")
+    return;
+  const obj = body;
+  if (typeof obj.message === "string" && obj.message)
+    return clip(obj.message);
+  const err = obj.error;
+  if (typeof err === "string" && err)
+    return clip(err);
+  if (err && typeof err === "object") {
+    const m = err.message;
+    if (typeof m === "string" && m)
+      return clip(m);
+  }
+  const detail = obj.detail;
+  if (typeof detail === "string" && detail)
+    return clip(detail);
+  if (Array.isArray(detail) && detail.length > 0) {
+    const msgs = detail.map((d) => d && typeof d === "object" ? d.msg : undefined).filter((m) => typeof m === "string" && m.length > 0);
+    if (msgs.length > 0)
+      return clip(msgs.join("; "));
+  }
+  const errors = obj.errors;
+  if (Array.isArray(errors) && errors.length > 0) {
+    const msgs = errors.map((e) => e && typeof e === "object" ? e.message : undefined).filter((m) => typeof m === "string" && m.length > 0);
+    if (msgs.length > 0)
+      return clip(msgs.join("; "));
+  }
+  return;
+}
+function httpErrorMessage(verb, path, status, body) {
+  const base = `${verb} to ${path} returned ${status}`;
+  const server = extractServerMessage(body);
+  return server ? `${base}: ${server}` : base;
+}
+async function drainResponse(res) {
+  try {
+    await res.text();
+  } catch {}
+}
+async function readErrorBody(res) {
+  let text;
+  try {
+    text = await res.text();
+  } catch {
+    return;
+  }
+  if (!text)
+    return;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+// src/core/_internal/tokens.ts
+function isTokenSet(value) {
+  if (!value || typeof value !== "object")
+    return false;
+  const v = value;
+  return typeof v.access_token === "string" && typeof v.refresh_token === "string" && typeof v.expires_at === "number" && typeof v.user_id === "string" && typeof v.client_id === "string";
+}
+
+// src/core/_internal/token-endpoint.ts
+async function postTokenGrant(args) {
+  const { tokenUrl, body, fetch: fetch2, makeError } = args;
+  let res;
+  try {
+    res = await fetch2(tokenUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    });
+  } catch {
+    throw makeError(`token endpoint ${tokenUrl} unreachable`);
+  }
+  if (!res.ok) {
+    await drainResponse(res);
+    throw makeError(`token endpoint returned ${res.status}`, res.status);
+  }
+  const parsed = await res.json();
+  if (!isTokenSet(parsed)) {
+    throw makeError("token endpoint returned malformed payload");
+  }
+  return parsed;
+}
+
 // src/resources/_internal/poll.ts
 function defaultAbortError() {
   const err = new Error("Aborted");
@@ -1187,43 +1356,6 @@ function fsTools(ns) {
     }
   ];
 }
-// src/core/_internal/base64.ts
-function nodeBuffer() {
-  return globalThis.Buffer;
-}
-function bytesToBase64(bytes) {
-  const B = nodeBuffer();
-  if (B !== undefined)
-    return B.from(bytes).toString("base64");
-  if (typeof btoa === "function") {
-    let bin = "";
-    const CHUNK = 4096;
-    for (let i = 0;i < bytes.length; i += CHUNK) {
-      const slice = bytes.subarray(i, i + CHUNK);
-      bin += String.fromCharCode(...slice);
-    }
-    return btoa(bin);
-  }
-  throw new Error("no base64 encoder available (neither Buffer nor btoa)");
-}
-function bytesToBase64Url(bytes) {
-  return bytesToBase64(bytes).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
-}
-function base64ToBytes(b64) {
-  const cleaned = b64.replace(/\s+/g, "");
-  const B = nodeBuffer();
-  if (B !== undefined)
-    return new Uint8Array(B.from(cleaned, "base64"));
-  if (typeof atob === "function") {
-    const bin = atob(cleaned);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0;i < bin.length; i++)
-      out[i] = bin.charCodeAt(i);
-    return out;
-  }
-  throw new Error("no base64 decoder available (neither Buffer nor atob)");
-}
-
 // src/resources/artifacts.ts
 function encodePreview(p) {
   const c = p.content;
@@ -3165,11 +3297,89 @@ function throwIfAborted(signal, what, cause) {
 }
 
 // src/resources/storage/cloud.ts
+var SAVE_GAP_MS = 1000;
+var GZIP_MIN_CHARS = 8 * 1024;
+var GZIP_MAX_CHARS = 16 * 1024 * 1024;
+var utf8Encoder3 = new TextEncoder;
+var utf8Decoder3 = new TextDecoder("utf-8", { ignoreBOM: true });
+async function gzip(text) {
+  const packed = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(packed).arrayBuffer());
+}
+function notFound(err, code) {
+  if (!(err instanceof UnifiedError) || err.status !== 404)
+    return false;
+  return !code || err.body?.code === code;
+}
+function serialisePut({ blob, blobEncoding, ...record }) {
+  return JSON.stringify({
+    ...record,
+    ...blob === undefined ? {} : blobEncoding === "utf8" ? { blobText: utf8Decoder3.decode(blob), blobEncoding } : { blobB64: bytesToBase64(blob), blobEncoding }
+  });
+}
+
 class CloudStorageBackend {
   client;
   name = "cloud";
+  lanes = new Map;
   constructor(client) {
     this.client = client;
+  }
+  lane(ns, collection, id) {
+    const key = `${ns}\x00${collection}\x00${id}`;
+    let lane = this.lanes.get(key);
+    if (!lane) {
+      if (this.lanes.size >= 500) {
+        for (const [k, l] of this.lanes)
+          if (!l.busy)
+            this.lanes.delete(k);
+      }
+      lane = { sentAt: 0, busy: false, queue: [] };
+      this.lanes.set(key, lane);
+    }
+    return lane;
+  }
+  async drain(lane) {
+    if (lane.busy)
+      return;
+    lane.busy = true;
+    for (let next = lane.queue[0];next; next = lane.queue[0]) {
+      if ("run" in next) {
+        lane.queue.shift();
+        await next.run();
+        continue;
+      }
+      const wait = lane.sentAt + SAVE_GAP_MS - Date.now();
+      if (wait > 0)
+        await new Promise((r) => setTimeout(r, wait));
+      lane.queue.shift();
+      const { json, settle } = next.save;
+      lane.sentAt = Date.now();
+      try {
+        const ref = await this.send(json);
+        for (const s of settle)
+          s.resolve(ref);
+      } catch (err) {
+        for (const s of settle)
+          s.reject(err);
+      }
+    }
+    lane.busy = false;
+  }
+  inTurn(ns, collection, id, send) {
+    const lane = this.lane(ns, collection, id);
+    return new Promise((resolve, reject) => {
+      lane.queue.push({
+        run: async () => {
+          try {
+            resolve(await send());
+          } catch (err) {
+            reject(err);
+          }
+        }
+      });
+      this.drain(lane);
+    });
   }
   post(path, body, opts, read = false) {
     const req = { method: "POST", body };
@@ -3187,19 +3397,65 @@ class CloudStorageBackend {
   ensureCollection() {
     return Promise.resolve();
   }
-  put(req) {
+  async put(req) {
+    const json = serialisePut(req);
+    if (req.versioned) {
+      return this.inTurn(req.ns, req.collection, req.id, () => this.send(json));
+    }
+    const lane = this.lane(req.ns, req.collection, req.id);
+    return new Promise((resolve, reject) => {
+      const last = lane.queue.at(-1);
+      if (last && "save" in last) {
+        last.save.json = json;
+        last.save.settle.push({ resolve, reject });
+      } else {
+        lane.queue.push({ save: { json, settle: [{ resolve, reject }] } });
+      }
+      this.drain(lane);
+    });
+  }
+  putV2 = true;
+  async send(json) {
+    if (this.putV2) {
+      try {
+        if (json.length < GZIP_MIN_CHARS || json.length > GZIP_MAX_CHARS || typeof CompressionStream !== "function") {
+          return await this.post("/put-v2", JSON.parse(json));
+        }
+        return await this.client.request("/api/v1/storage/put-v2", {
+          method: "POST",
+          body: await gzip(json),
+          contentType: "application/json",
+          headers: { "content-encoding": "gzip" }
+        });
+      } catch (err) {
+        if (!notFound(err))
+          throw err;
+        this.putV2 = false;
+      }
+    }
+    const { blobText, blobB64, blobEncoding, ...record } = JSON.parse(json);
     return this.post("/put", {
-      ns: req.ns,
-      collection: req.collection,
-      id: req.id,
-      metadata: req.metadata,
-      versioned: req.versioned,
-      blobB64: req.blob ? bytesToBase64(req.blob) : null,
-      blobEncoding: req.blobEncoding ?? null
+      ...record,
+      blobB64: blobText === undefined ? blobB64 ?? null : bytesToBase64(utf8Encoder3.encode(blobText)),
+      blobEncoding: blobEncoding ?? null
+    });
+  }
+  async patch(ns, collection, id, fields) {
+    const body = JSON.parse(JSON.stringify({ ns, collection, id, patch: fields }));
+    return this.inTurn(ns, collection, id, () => this.post("/patch", body)).catch((err) => {
+      if (notFound(err, "record_not_found"))
+        return null;
+      throw err;
     });
   }
   async get(ns, collection, id, opts) {
-    const { record } = await this.post("/get", { ns, collection, id }, opts, true);
+    const { record, blobText, blobB64 } = await this.post("/get", { ns, collection, id, ...opts?.withBlob ? { includeBlob: true } : {} }, opts, true);
+    if (!record)
+      return null;
+    if (blobText !== undefined)
+      return { ...record, blob: utf8Encoder3.encode(blobText) };
+    if (blobB64 !== undefined)
+      return { ...record, blob: base64ToBytes(blobB64) };
     return record;
   }
   query(ns, collection, query, opts) {
@@ -3207,12 +3463,12 @@ class CloudStorageBackend {
   }
   async count(ns, collection, query, opts) {
     throwIfAborted(opts?.signal, `count on "${collection}"`);
-    const { limit: _limit, after: _after, ...rest } = query;
+    const { limit: _limit, after: _after, select: _select, ...rest } = query;
     const { count } = await this.post("/count-v2", { ns, collection, query: rest }, opts, true);
     return count;
   }
   async delete(ns, collection, id) {
-    const { deleted } = await this.post("/delete", { ns, collection, id });
+    const { deleted } = await this.inTurn(ns, collection, id, () => this.post("/delete", { ns, collection, id }));
     return deleted;
   }
   async readBlob(ns, collection, id, opts) {
@@ -3246,7 +3502,7 @@ class CloudStorageBackend {
     return blobB64 ? base64ToBytes(blobB64) : null;
   }
   revert(ns, collection, id, version) {
-    return this.post("/revert", { ns, collection, id, version });
+    return this.inTurn(ns, collection, id, () => this.post("/revert", { ns, collection, id, version }));
   }
 }
 
@@ -3458,16 +3714,16 @@ function matchesWhere(metadata, clauses) {
       return false;
   return true;
 }
-var utf8Encoder3 = new TextEncoder;
-var utf8Decoder3 = new TextDecoder;
+var utf8Encoder4 = new TextEncoder;
+var utf8Decoder4 = new TextDecoder;
 function encodeCursor(cursor) {
-  return bytesToBase64Url(utf8Encoder3.encode(JSON.stringify(cursor)));
+  return bytesToBase64Url(utf8Encoder4.encode(JSON.stringify(cursor)));
 }
 function decodeCursor(token) {
   let parsed;
   try {
     const padded = token.replace(/-/g, "+").replace(/_/g, "/");
-    parsed = JSON.parse(utf8Decoder3.decode(base64ToBytes(padded)));
+    parsed = JSON.parse(utf8Decoder4.decode(base64ToBytes(padded)));
   } catch {
     throw storageError("invalid_input", "invalid pagination cursor");
   }
@@ -3499,6 +3755,7 @@ function stripNulls(value) {
   }
   return out;
 }
+var MAX_SELECT = 32;
 function toRecord(row) {
   return {
     id: row.id,
@@ -3563,6 +3820,16 @@ class MemoryBackend {
     }
     return Promise.resolve({ id: req.id, version, updatedAt: now });
   }
+  patch(ns, collection, id, fields) {
+    const row = this.objects.get(pkOf(ns, collection, id));
+    if (!row)
+      return Promise.resolve(null);
+    const set = Object.entries(fields).filter(([, v]) => v !== undefined);
+    const metadata = stripNulls({ ...row.metadata, ...Object.fromEntries(set) });
+    const next = { ...row, metadata, version: row.version + 1, updatedAt: Date.now() };
+    this.objects.set(pkOf(ns, collection, id), next);
+    return Promise.resolve({ id, version: next.version, updatedAt: next.updatedAt });
+  }
   get(ns, collection, id, opts) {
     throwIfAborted(opts?.signal, `get on "${collection}"`);
     const row = this.objects.get(pkOf(ns, collection, id));
@@ -3603,12 +3870,23 @@ class MemoryBackend {
         page = rows.filter((r) => r.id > cursor.i);
       }
     }
+    const select = q.select;
+    if (select && (select.length === 0 || select.length > MAX_SELECT)) {
+      return Promise.reject(storageError("invalid_input", `select takes 1 to ${MAX_SELECT} fields`));
+    }
+    const pick = (row) => {
+      const rec = toRecord(row);
+      if (!select)
+        return rec;
+      const metadata = Object.fromEntries(select.filter((f) => row.metadata[f] !== undefined).map((f) => [f, row.metadata[f]]));
+      return { ...rec, metadata };
+    };
     const limit = clampPage(q.limit);
     const hasMore = page.length > limit;
     const slice = hasMore ? page.slice(0, limit) : page;
     const last = slice[slice.length - 1];
     return Promise.resolve({
-      records: slice.map(toRecord),
+      records: slice.map(pick),
       ...hasMore && last ? { nextCursor: cursorForRow(field ? last.metadata[field] : undefined, last.id) } : {}
     });
   }
@@ -3675,12 +3953,12 @@ class MemoryBackend {
 }
 
 // src/resources/storage/storage.ts
-var utf8Encoder4 = new TextEncoder;
-var utf8Decoder4 = new TextDecoder;
+var utf8Encoder5 = new TextEncoder;
+var utf8Decoder5 = new TextDecoder;
 var MAX_SCAN_PAGES = 100;
 function encodeBlob(raw) {
   if (typeof raw === "string")
-    return { bytes: utf8Encoder4.encode(raw), encoding: "utf8" };
+    return { bytes: utf8Encoder5.encode(raw), encoding: "utf8" };
   if (raw instanceof Uint8Array)
     return { bytes: raw, encoding: "binary" };
   if (raw instanceof ArrayBuffer)
@@ -3689,7 +3967,7 @@ function encodeBlob(raw) {
 }
 function decodeBlob(bytes, encoding) {
   if (encoding === "utf8")
-    return utf8Decoder4.decode(bytes);
+    return utf8Decoder5.decode(bytes);
   if (encoding === "arraybuffer")
     return bytes.slice().buffer;
   return bytes;
@@ -3764,6 +4042,9 @@ class CollectionImpl {
       if (orderField === this.blobField) {
         throw storageError("invalid_input", `cannot order by blob field "${this.blobField}"`);
       }
+      if (q.select?.includes(this.blobField)) {
+        throw storageError("invalid_input", `cannot select blob field "${this.blobField}"`);
+      }
     }
     const out = {};
     const where = compileWhere(q.where);
@@ -3781,6 +4062,8 @@ class CollectionImpl {
       out.limit = q.limit;
     if (q.after !== undefined)
       out.after = q.after;
+    if (q.select)
+      out.select = [...q.select];
     return out;
   }
   async abortable(signal, what, run) {
@@ -3795,7 +4078,6 @@ class CollectionImpl {
   async put(value) {
     this.assertWritable();
     const backend = this.requireBackend();
-    await this.ensure(backend);
     const id = this.idOf(value);
     const metadata = { ...value };
     let blob;
@@ -3817,7 +4099,20 @@ class CollectionImpl {
       versioned: this.versioned,
       ...blob !== undefined && blobEncoding !== undefined ? { blob, blobEncoding } : {}
     };
+    await this.ensure(backend);
     return backend.put(req);
+  }
+  async patch(id, fields) {
+    this.assertWritable();
+    for (const fixed of [this.schema.key, this.blobField]) {
+      if (fixed && fixed in fields) {
+        throw storageError("invalid_input", `cannot patch "${fixed}": use put()`);
+      }
+    }
+    const backend = this.requireBackend();
+    const sent = { ...fields };
+    await this.ensure(backend);
+    return backend.patch(this.ns, this.name, id, sent);
   }
   async get(id, opts = {}) {
     this.assertReadable();
@@ -3827,10 +4122,11 @@ class CollectionImpl {
     throwIfAborted(signal, what);
     await this.ensure(backend);
     const call = signal ? { signal } : undefined;
-    const rec = await this.abortable(signal, what, () => backend.get(this.ns, this.name, id, call));
+    const withBlob = this.blobField ? { ...call, withBlob: true } : call;
+    const rec = await this.abortable(signal, what, () => backend.get(this.ns, this.name, id, withBlob));
     if (!rec)
       return null;
-    const blob = this.blobField && rec.hasBlob ? await this.abortable(signal, what, () => backend.readBlob(this.ns, this.name, id, call)) : null;
+    const blob = this.blobField && rec.hasBlob && !rec.blob ? await this.abortable(signal, what, () => backend.readBlob(this.ns, this.name, id, call)) : rec.blob ?? null;
     return this.hydrate(rec, blob);
   }
   async query(q = {}) {
@@ -5417,82 +5713,6 @@ function cacheKey(method, path, body, query) {
   return `${fnv1a(canonical)}|${canonical.length}`;
 }
 
-// src/core/_internal/http-errors.ts
-var MAX_ERROR_BODY_CHARS = 400;
-function clip(s) {
-  return s.length > MAX_ERROR_BODY_CHARS ? s.slice(0, MAX_ERROR_BODY_CHARS) : s;
-}
-function formatBody(body) {
-  if (body === undefined || body === null)
-    return "<empty body>";
-  if (typeof body === "string")
-    return clip(body);
-  try {
-    return clip(JSON.stringify(body));
-  } catch {
-    return "<unserializable body>";
-  }
-}
-function extractServerMessage(body) {
-  if (typeof body === "string") {
-    const trimmed = body.trim();
-    return trimmed ? clip(trimmed) : undefined;
-  }
-  if (!body || typeof body !== "object")
-    return;
-  const obj = body;
-  if (typeof obj.message === "string" && obj.message)
-    return clip(obj.message);
-  const err = obj.error;
-  if (typeof err === "string" && err)
-    return clip(err);
-  if (err && typeof err === "object") {
-    const m = err.message;
-    if (typeof m === "string" && m)
-      return clip(m);
-  }
-  const detail = obj.detail;
-  if (typeof detail === "string" && detail)
-    return clip(detail);
-  if (Array.isArray(detail) && detail.length > 0) {
-    const msgs = detail.map((d) => d && typeof d === "object" ? d.msg : undefined).filter((m) => typeof m === "string" && m.length > 0);
-    if (msgs.length > 0)
-      return clip(msgs.join("; "));
-  }
-  const errors = obj.errors;
-  if (Array.isArray(errors) && errors.length > 0) {
-    const msgs = errors.map((e) => e && typeof e === "object" ? e.message : undefined).filter((m) => typeof m === "string" && m.length > 0);
-    if (msgs.length > 0)
-      return clip(msgs.join("; "));
-  }
-  return;
-}
-function httpErrorMessage(verb, path, status, body) {
-  const base = `${verb} to ${path} returned ${status}`;
-  const server = extractServerMessage(body);
-  return server ? `${base}: ${server}` : base;
-}
-async function drainResponse(res) {
-  try {
-    await res.text();
-  } catch {}
-}
-async function readErrorBody(res) {
-  let text;
-  try {
-    text = await res.text();
-  } catch {
-    return;
-  }
-  if (!text)
-    return;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return text;
-  }
-}
-
 // src/core/_internal/upload-progress.ts
 var PROGRESS_BLOB_MAX_BYTES = 100 * 1024 * 1024;
 function estimateFormDataBytes(form) {
@@ -6118,62 +6338,6 @@ class UnifiedAI extends Core {
       h["x-unified-caller"] = "agent";
     return h;
   }
-}
-
-// src/core/_internal/pkce.ts
-var ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
-function randomString(len) {
-  const bytes = new Uint8Array(len);
-  crypto.getRandomValues(bytes);
-  let out = "";
-  for (let i = 0;i < len; i++) {
-    const b = bytes[i] ?? 0;
-    out += ALPHABET[b % ALPHABET.length];
-  }
-  return out;
-}
-function generateVerifier() {
-  return randomString(64);
-}
-function generateState() {
-  return randomString(32);
-}
-async function challengeFor(verifier) {
-  const data = new TextEncoder().encode(verifier);
-  const digest = await crypto.subtle.digest("SHA-256", data);
-  return bytesToBase64Url(new Uint8Array(digest));
-}
-
-// src/core/_internal/tokens.ts
-function isTokenSet(value) {
-  if (!value || typeof value !== "object")
-    return false;
-  const v = value;
-  return typeof v.access_token === "string" && typeof v.refresh_token === "string" && typeof v.expires_at === "number" && typeof v.user_id === "string" && typeof v.client_id === "string";
-}
-
-// src/core/_internal/token-endpoint.ts
-async function postTokenGrant(args) {
-  const { tokenUrl, body, fetch: fetch2, makeError } = args;
-  let res;
-  try {
-    res = await fetch2(tokenUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body)
-    });
-  } catch {
-    throw makeError(`token endpoint ${tokenUrl} unreachable`);
-  }
-  if (!res.ok) {
-    await drainResponse(res);
-    throw makeError(`token endpoint returned ${res.status}`, res.status);
-  }
-  const parsed = await res.json();
-  if (!isTokenSet(parsed)) {
-    throw makeError("token endpoint returned malformed payload");
-  }
-  return parsed;
 }
 
 // src/localAgents/dirListing.ts
@@ -8744,35 +8908,35 @@ function readLocalFolderFiles() {
   return Promise.reject(new Error("@unified/host-api: readLocalFolderFiles unavailable in standalone dev"));
 }
 export {
-  runAgent,
-  registerActions,
-  refreshLocalDevices,
-  refreshDesktop,
-  readLocalFolderFiles,
-  pickWorkspaceFolder2 as pickWorkspaceFolder,
-  pickLocalFolder,
-  openArtifact,
-  onThemeChange,
-  onProjectChange,
-  onDesktopStatusChange,
-  listModels,
-  listLocalDevices,
-  listHostDir,
-  isLocalAgentModel2 as isLocalAgentModel,
-  isDesktopPaired,
-  hasRunAgent,
-  getUsage,
-  getTheme,
-  getSdk,
-  getProviderLogo,
-  getDesktopStatus,
-  getCurrentProject,
-  fsTools,
-  disconnectDesktop2 as disconnectDesktop,
-  devToken,
+  checkDesktopAvailable2 as checkDesktopAvailable,
   connectDesktop2 as connectDesktop,
-  checkDesktopAvailable2 as checkDesktopAvailable
+  devToken,
+  disconnectDesktop2 as disconnectDesktop,
+  fsTools,
+  getCurrentProject,
+  getDesktopStatus,
+  getProviderLogo,
+  getSdk,
+  getTheme,
+  getUsage,
+  hasRunAgent,
+  isDesktopPaired,
+  isLocalAgentModel2 as isLocalAgentModel,
+  listHostDir,
+  listLocalDevices,
+  listModels,
+  onDesktopStatusChange,
+  onProjectChange,
+  onThemeChange,
+  openArtifact,
+  pickLocalFolder,
+  pickWorkspaceFolder2 as pickWorkspaceFolder,
+  readLocalFolderFiles,
+  refreshDesktop,
+  refreshLocalDevices,
+  registerActions,
+  runAgent
 };
 
-//# debugId=384822DF240787D464756E2164756E21
+//# debugId=EC76116582E0E34664756E2164756E21
 //# sourceMappingURL=dev-host-api.js.map

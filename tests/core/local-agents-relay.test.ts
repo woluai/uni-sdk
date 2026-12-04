@@ -65,9 +65,8 @@ const realWs = (globalThis as { WebSocket?: unknown }).WebSocket;
 
 const { UnifiedAI } = await import("../../src/core/client");
 const { configureLocalAgents } = await import("../../src/localAgents/config");
-const { closeAllRelayHosts, connectRelayHost, knockRelayHost, postRelayPresence, relayStatus } = await import(
-  "../../src/localAgents/relayClient"
-);
+const { closeAllRelayHosts, connectRelayHost, knockRelayHost, postRelayPresence, relayStatus } =
+  await import("../../src/localAgents/relayClient");
 
 /** The socket is opened after an awaited token fetch; let that microtask land. */
 async function flush(times = 4) {

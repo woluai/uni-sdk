@@ -18,6 +18,7 @@ export declare class MemoryBackend implements StorageBackend {
     available(): boolean;
     ensureCollection(): Promise<void>;
     put(req: PutReq): Promise<StoredRef>;
+    patch(ns: string, collection: string, id: string, fields: Record<string, unknown>): Promise<StoredRef | null>;
     get(ns: string, collection: string, id: string, opts?: StorageCallOptions): Promise<BackendRecord | null>;
     private matching;
     query(ns: string, collection: string, q: BackendQuery, opts?: StorageCallOptions): Promise<BackendPage>;

@@ -21,7 +21,10 @@ async function startFakeUnifiedApi(): Promise<FakeUnifiedApi> {
       object: "list",
       data: [
         {
-          id: "gpt-x", type: "text", object: "model", owned_by: "acme",
+          id: "gpt-x",
+          type: "text",
+          object: "model",
+          owned_by: "acme",
           reasoning_options: [{ type: "effort", values: ["low", "high", "max"] }],
         },
         { id: "img-y", type: "image", object: "model", owned_by: "acme", created: 1700000000 },
