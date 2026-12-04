@@ -23,7 +23,9 @@
   patching different fields both keep their change.
 - **`select` on `query()` and `page()`** returns only the named fields of each
   record, read out of the document by the database.
-
+- `headers` on `RequestOptions`, `chat.completions.create` options and
+  `agent.run`: extra request headers for one call (a host's trace id, say). They
+  go on every step of a run and cannot replace the SDK's own headers.
 - **Namespace sharing** (`sdk.storage.grants` / `sdk.sync.grants`) — any
   marketplace app can expose a namespaced storage/sync resource to other apps
   (`{ type: "app", appId }`) and authenticated agents (`{ type: "agent" }`)
