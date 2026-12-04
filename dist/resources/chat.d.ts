@@ -165,6 +165,8 @@ export interface ChatCompletionUsage {
 }
 export interface ChatCreateOptions {
     signal?: AbortSignal;
+    /** Extra request headers; see `RequestOptions.headers`. */
+    headers?: Record<string, string>;
 }
 export interface ChatCompletionChunk {
     id: string;

@@ -639,7 +639,8 @@ function createSSEStream(config) {
     const body = await client.stream(path, {
       method: "POST",
       body: { ...params, compression: params.compression ?? client.defaultCompression },
-      signal: controller.signal
+      signal: controller.signal,
+      ...config.headers && { headers: config.headers }
     });
     try {
       for await (const msg of parseSSE(body)) {
@@ -686,6 +687,8 @@ class ChatCompletions {
     };
     if (options.signal)
       req.signal = options.signal;
+    if (options.headers)
+      req.headers = options.headers;
     return this.client.request("/api/v1/chat/completions", req);
   }
   createStream(params, options) {
@@ -694,6 +697,7 @@ class ChatCompletions {
       path: "/api/v1/chat/completions",
       params,
       signal: options.signal,
+      headers: options.headers,
       doneSentinel: "[DONE]",
       interpret: (parsed) => {
         const obj = parsed;
@@ -950,7 +954,7 @@ class Agent {
           ...options.reasoningEffort !== undefined ? { reasoning_effort: options.reasoningEffort } : {},
           stream: true,
           stream_options: { include_usage: true }
-        }, { signal });
+        }, { signal, ...options.headers && { headers: options.headers } });
         turn = await consumeChatStream(stream, emit, () => {
           producedOutput = true;
         });
@@ -5701,6 +5705,13 @@ class Session {
 }
 
 // src/core/client.ts
+var RESERVED_HEADERS = new Set([
+  "authorization",
+  "content-type",
+  "accept",
+  "x-unified-app",
+  "x-unified-caller"
+]);
 var DEFAULT_API_URL = "https://api.unifiedai.app";
 function envVar(name) {
   if (typeof process === "undefined" || !process.env)
@@ -5849,7 +5860,7 @@ class UnifiedAI extends Core {
       upload?.beginAttempt();
       const init = {
         method: options.method ?? "GET",
-        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart && !isBinaryBody)
+        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart && !isBinaryBody, options.headers)
       };
       const wrapped = upload?.body();
       if (wrapped) {
@@ -5887,7 +5898,7 @@ class UnifiedAI extends Core {
     const send = (accessToken) => {
       const init = {
         method: options.method ?? "GET",
-        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart)
+        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart, options.headers)
       };
       if (bodyInit !== undefined)
         init.body = bodyInit;
@@ -5923,7 +5934,7 @@ class UnifiedAI extends Core {
     const url = this.buildUrl(path, options.query);
     const bodyText = options.body !== undefined ? JSON.stringify(options.body) : undefined;
     const send = (accessToken) => {
-      const headers = this.buildHeaders(accessToken, bodyText !== undefined);
+      const headers = this.buildHeaders(accessToken, bodyText !== undefined, options.headers);
       headers.accept = "text/event-stream";
       const init = {
         method: options.method ?? "GET",
@@ -6089,8 +6100,13 @@ class UnifiedAI extends Core {
       return full;
     return `${full}${full.includes("?") ? "&" : "?"}${qs}`;
   }
-  buildHeaders(accessToken, hasBody) {
+  buildHeaders(accessToken, hasBody, extra = {}) {
     const h = {};
+    for (const [name, value] of Object.entries(extra)) {
+      const key = name.toLowerCase();
+      if (!RESERVED_HEADERS.has(key))
+        h[key] = value;
+    }
     if (accessToken)
       h.authorization = `Bearer ${accessToken}`;
     if (hasBody)
@@ -8758,5 +8774,5 @@ export {
   checkDesktopAvailable2 as checkDesktopAvailable
 };
 
-//# debugId=70C0A33FB8F55E7264756E2164756E21
+//# debugId=384822DF240787D464756E2164756E21
 //# sourceMappingURL=dev-host-api.js.map
