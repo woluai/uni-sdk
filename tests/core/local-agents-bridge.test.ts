@@ -660,4 +660,34 @@ describe("a second bridge client", () => {
     expect(asked).toEqual([true, true, true]);
     expect(hosted.token()).toBe("token-2");
   });
+
+  test("the run stream, which a run opens first, recovers from a dead port the same way", async () => {
+    const { createBridgeClient } = await import("../../src/localAgents/bridgeClient");
+    let port = 51000;
+    let minted = 0;
+    const asked: boolean[] = [];
+    const hosted = createBridgeClient({
+      port: (fresh) => {
+        asked.push(fresh);
+        return port;
+      },
+      pair: async () => `token-${++minted}`,
+    });
+    const handlers = { onLine: () => {}, onExit: () => {} };
+    const stream = () => new Response(new ReadableStream(), { status: 200 });
+    responder = (c) => (c.url.startsWith("http://127.0.0.1:51000/") ? stream() : undefined);
+    (await hosted.openRunEvents("run-1", handlers)).close();
+    // Its machine stopped and came back on another port, with a new agent host that knows no token.
+    port = 52000;
+    responder = (c) =>
+      c.url.startsWith("http://127.0.0.1:52000/")
+        ? c.headers.Authorization === "Bearer token-1"
+          ? { status: 401 }
+          : stream()
+        : undefined;
+    (await hosted.openRunEvents("run-2", handlers)).close();
+    expect(calls.at(-1)?.url).toBe("http://127.0.0.1:52000/runs/run-2/events");
+    expect(calls.at(-1)?.headers.Authorization).toBe("Bearer token-2");
+    expect(asked).toEqual([true, true, true]);
+  });
 });

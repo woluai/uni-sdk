@@ -106,6 +106,11 @@
 
 ### Fixed
 
+- A bridge client's run stream (`openRunEvents`) recovers from a dead port as
+  its requests already did: on a network failure it asks for the port again and
+  retries once. A run opens that stream first, so a desktop that restarted on
+  another port, or a forwarded port whose machine stopped, failed every run
+  with "Load failed".
 - GitHub installs (`github:greedyafinc/uni-sdk#…`) resolve `.`, `./app`,
   `./logos`, and the other documented subpaths on a default `bun install`.
   `dist/` JS and `.d.ts` are committed; `prepare` skips the rebuild inside
