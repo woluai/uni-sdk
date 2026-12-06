@@ -193,6 +193,9 @@ export class UnifiedAI extends Core {
    * canonical, self-contained snapshot of an app's work (design/doc/sheet) that
    * chat, other apps, and external agents can consume. Versions are whole
    * snapshots; `resolveRef` reads an `artifact://<id>@<v>` reference.
+   *
+   * @deprecated The server routes (`/api/v1/artifacts`) are removed; every call
+   * fails. Use `sdk.projects` links and `sdk.references.resolve` instead.
    */
   get artifacts(): Artifacts {
     return (this.#artifacts ??= new Artifacts(this));
@@ -203,6 +206,9 @@ export class UnifiedAI extends Core {
    * events (the server stamps taint origin + applied/proposed status from the
    * credential), sync since a cursor, and lexically query. Standalone-app parity
    * with the desktop shell's memory.
+   *
+   * @deprecated The server ledger (`/api/v1/memory/events`) is removed; every call
+   * fails. Memory lives in app-namespaced storage (`sdk.storage`).
    */
   get memory(): Memory {
     return (this.#memory ??= new Memory(this));
