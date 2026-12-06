@@ -103,6 +103,11 @@
   fifth of the bytes). Both work as before against a gateway without the routes.
 - Writes to one record (`put`, `patch`, `delete`) go out one at a time, in the
   order they were called. Saves of a versioned record used to go out side by side.
+- **Relay WebSocket auth** (`d2f8588`) — the client requests a short-lived hub
+  ticket from unified-api and opens the Cloudflare relay URL with it, instead of
+  upgrading through unified-api with a bearer subprotocol. One ticket covers
+  host-wake (4404) retries while it is still valid; near-expiry and refused
+  handshakes fetch a fresh ticket. Open sockets send a literal `ping` every 25 s.
 
 ### Fixed
 
