@@ -84,6 +84,9 @@ class FakeWorld {
     this.calls.push({ url, method: init?.method ?? "GET" });
 
     if (url.includes("/relay/hosts")) return this.json(this.hosts);
+    if (url.endsWith("/relay/ticket")) {
+      return this.json({ url: "wss://hub.test/connect", ticket: "e30.sig" });
+    }
     if (url.endsWith("/health")) {
       if (!this.bridgeUp || url !== HEALTH) throw new Error(`connection refused: ${url}`);
       return this.json(SERVICE_BODY);
@@ -414,7 +417,7 @@ describe("per-call source overrides", () => {
     });
     started.catch(() => {});
     await flush();
-    expect(FakeSocket.last?.url).toStartWith("ws://api.test/api/v1/relay/connect/dev-1");
+    expect(FakeSocket.last?.url).toStartWith("wss://hub.test/connect?ticket=");
     expect(world.calls.filter((c) => c.url.endsWith("/runs"))).toHaveLength(1);
   });
 });
