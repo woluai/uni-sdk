@@ -7377,6 +7377,8 @@ function dispatchFrame(frame, handlers) {
 var REQUEST_TIMEOUT_MS2 = 30000;
 var WAKE_TIMEOUT_MS = 1e4;
 var WAKE_RETRY_MS = 500;
+var PING_INTERVAL_MS = 25000;
+var TICKET_REFRESH_MARGIN_MS = 5000;
 var BACKOFF_MIN_MS2 = 500;
 var BACKOFF_MAX_MS2 = 15000;
 async function listRelayHosts() {
@@ -7435,6 +7437,52 @@ function relayWsUrl(path) {
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.toString();
 }
+
+class RelayTicketError extends Error {
+  fatal;
+  constructor(message, fatal) {
+    super(message);
+    this.fatal = fatal;
+  }
+}
+function ticketExpiry(ticket) {
+  try {
+    const b64 = (ticket.split(".")[0] ?? "").replace(/-/g, "+").replace(/_/g, "/");
+    const x = JSON.parse(atob(b64)).x;
+    return typeof x === "number" ? x : 0;
+  } catch {
+    return 0;
+  }
+}
+async function fetchRelayTicket(hostDeviceId) {
+  const res = await relayFetch("/ticket", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      hostDeviceId,
+      deviceId: clientDeviceId(),
+      deviceName: clientDeviceName()
+    })
+  });
+  if (!res)
+    throw new RelayTicketError("Not signed in.", true);
+  if (res.status === 503) {
+    throw new RelayTicketError("The relay hub isn't available right now.", true);
+  }
+  if (res.status === 401)
+    throw new RelayTicketError("Relay sign-in was refused.", true);
+  if (!res.ok)
+    throw new RelayTicketError(`Relay ticket failed (HTTP ${res.status}).`, false);
+  const body = await res.json();
+  if (typeof body.url !== "string" || typeof body.ticket !== "string") {
+    throw new RelayTicketError("Relay ticket response was malformed.", false);
+  }
+  return {
+    url: body.url.replace(/^http/, "ws"),
+    ticket: body.ticket,
+    expiresAt: ticketExpiry(body.ticket)
+  };
+}
 async function bearerSubprotocol() {
   const token = await unifiedToken();
   return token ? `unified-bearer.${token}` : null;
@@ -7489,6 +7537,13 @@ function createConnection(deviceId) {
   let closedByUs = false;
   let opening = false;
   let wakeUntil = 0;
+  let ticket = null;
+  let pingTimer = null;
+  function stopPing() {
+    if (pingTimer)
+      clearInterval(pingTimer);
+    pingTimer = null;
+  }
   function settleReady() {
     if (approval.get() !== "approved" || !connected.get())
       return;
@@ -7665,36 +7720,46 @@ function createConnection(deviceId) {
       return;
     if (knock && !knock.online)
       return reportOffline();
-    const proto = await bearerSubprotocol();
-    if (closedByUs)
-      return;
-    if (!proto) {
-      lastError.set("Not signed in.");
-      failReady("Not signed in.");
-      return;
+    if (!ticket || ticket.expiresAt - Date.now() < TICKET_REFRESH_MARGIN_MS) {
+      try {
+        ticket = await fetchRelayTicket(deviceId);
+      } catch (err) {
+        if (closedByUs)
+          return;
+        const message = err instanceof Error ? err.message : String(err);
+        lastError.set(message);
+        if (err instanceof RelayTicketError && err.fatal)
+          failReady(message);
+        else
+          scheduleRetry();
+        return;
+      }
+      if (closedByUs)
+        return;
     }
     let ws;
     try {
-      const hints = new URLSearchParams({
-        deviceId: clientDeviceId(),
-        deviceName: clientDeviceName()
-      });
-      ws = new WebSocket(`${relayWsUrl(`/connect/${encodeURIComponent(deviceId)}`)}?${hints}`, [
-        proto
-      ]);
+      ws = new WebSocket(`${ticket.url}?ticket=${encodeURIComponent(ticket.ticket)}`);
     } catch (err) {
       lastError.set(err instanceof Error ? err.message : String(err));
       scheduleRetry();
       return;
     }
+    let opened = false;
     socket = ws;
     ws.onopen = () => {
+      opened = true;
+      stopPing();
+      pingTimer = setInterval(() => {
+        if (ws.readyState === 1)
+          ws.send("ping");
+      }, PING_INTERVAL_MS);
       connected.set(true);
       backoff = BACKOFF_MIN_MS2;
       lastError.set(null);
     };
     ws.onmessage = (event) => {
-      if (typeof event.data !== "string")
+      if (typeof event.data !== "string" || event.data === "pong")
         return;
       let frame;
       try {
@@ -7706,6 +7771,9 @@ function createConnection(deviceId) {
     };
     ws.onclose = (event) => {
       connected.set(false);
+      stopPing();
+      if (!opened && event.code < 4000)
+        ticket = null;
       if (socket === ws)
         socket = null;
       endAllRuns("socket closed");
@@ -7839,6 +7907,7 @@ function createConnection(deviceId) {
         retryTimer = null;
       }
       endAllRuns("disconnected");
+      stopPing();
       socket?.close();
       socket = null;
       connected.set(false);
@@ -10930,5 +10999,5 @@ export {
   webTools
 };
 
-//# debugId=EA66BC1270C44A3764756E2164756E21
+//# debugId=A0F92D2116AF2FC364756E2164756E21
 //# sourceMappingURL=index.js.map
