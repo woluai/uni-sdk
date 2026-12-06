@@ -16,6 +16,13 @@
 - **Calendar removed.** `sdk.calendar` and calendar-specific date, recurrence,
   and sync-adapter exports are no longer available.
 
+### Deprecated
+
+- **`sdk.artifacts` and `sdk.memory`.** unified-api no longer serves
+  `/api/v1/artifacts` or `/api/v1/memory/events`, so every call fails. Use
+  `sdk.projects` links with `sdk.references.resolve`, and `sdk.storage` for
+  memory. Both will be removed in a later release.
+
 ### Added
 
 - **`Collection.patch(id, fields)`** changes some fields of a stored record and
