@@ -7198,12 +7198,18 @@ function createBridgeClient(options) {
     const bearer = token() ?? (options?.pair ? await ensureToken() : null);
     if (!bearer)
       throw new Error("Not connected to the desktop app.");
-    const port = await requirePort();
-    const attach = async (b) => await fetch(`${bridgeOrigin(port)}/runs/${encodeURIComponent(runId)}/events`, {
+    const attach = async (b) => await fetch(`${bridgeOrigin(await requirePort())}/runs/${encodeURIComponent(runId)}/events`, {
       headers: { Authorization: `Bearer ${b}`, Accept: "text/event-stream" },
       signal: controller.signal
     });
-    let res = await attach(bearer);
+    let res;
+    try {
+      res = await attach(bearer);
+    } catch {
+      invalidatePort();
+      await discover(true);
+      res = await attach(bearer);
+    }
     if (res.status === 401)
       res = await attach(await ensureToken());
     if (!res.ok || !res.body) {
@@ -10924,5 +10930,5 @@ export {
   webTools
 };
 
-//# debugId=8D2969C9A308694C64756E2164756E21
+//# debugId=EA66BC1270C44A3764756E2164756E21
 //# sourceMappingURL=index.js.map

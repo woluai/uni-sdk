@@ -88,6 +88,7 @@ function encodePreview(p: PreviewInput): { previewB64: string; previewMime?: str
   };
 }
 
+/** @deprecated `/api/v1/artifacts` is removed server-side; use `sdk.projects` links and `sdk.references.resolve`. */
 export class Artifacts {
   constructor(private readonly client: Core) {}
 

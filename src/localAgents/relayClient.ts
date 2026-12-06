@@ -68,6 +68,10 @@ const REQUEST_TIMEOUT_MS = 30_000;
  */
 const WAKE_TIMEOUT_MS = 10_000;
 const WAKE_RETRY_MS = 500;
+/** The hub sends no pings; the client keeps the socket warm with a literal "ping". */
+const PING_INTERVAL_MS = 25_000;
+/** A ticket this close to expiry is replaced rather than reused. */
+const TICKET_REFRESH_MARGIN_MS = 5_000;
 /** Reconnect backoff, doubling to the ceiling. */
 const BACKOFF_MIN_MS = 500;
 const BACKOFF_MAX_MS = 15_000;
@@ -204,6 +208,69 @@ export function relayWsUrl(path: string): string {
   return url.toString();
 }
 
+interface RelayTicket {
+  url: string;
+  ticket: string;
+  /** Epoch ms; 0 when the ticket's expiry could not be read (never reused). */
+  expiresAt: number;
+}
+
+/** A refused ticket request; `fatal` means retrying on a timer cannot help. */
+class RelayTicketError extends Error {
+  constructor(
+    message: string,
+    readonly fatal: boolean,
+  ) {
+    super(message);
+  }
+}
+
+/** Tickets are `<base64url JSON {x: expiry ms}>.<sig>`; only the expiry is read here. */
+function ticketExpiry(ticket: string): number {
+  try {
+    const b64 = (ticket.split(".")[0] ?? "").replace(/-/g, "+").replace(/_/g, "/");
+    const x = (JSON.parse(atob(b64)) as { x?: unknown }).x;
+    return typeof x === "number" ? x : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * One-use-ish credential for the hub's WebSocket. The WebSocket is served by
+ * the Cloudflare hub, not unified-api, so unified-api mints a short-lived
+ * ticket (POST /relay/ticket, normal auth) and the hub URL to present it to.
+ */
+async function fetchRelayTicket(hostDeviceId: string): Promise<RelayTicket> {
+  // Display hints only — the trust anchor is the ticket. Without them the host's
+  // approval card can only show an opaque id, and a consent prompt the user
+  // cannot recognize is one they will click through.
+  const res = await relayFetch("/ticket", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      hostDeviceId,
+      deviceId: clientDeviceId(),
+      deviceName: clientDeviceName(),
+    }),
+  });
+  if (!res) throw new RelayTicketError("Not signed in.", true);
+  if (res.status === 503) {
+    throw new RelayTicketError("The relay hub isn't available right now.", true);
+  }
+  if (res.status === 401) throw new RelayTicketError("Relay sign-in was refused.", true);
+  if (!res.ok) throw new RelayTicketError(`Relay ticket failed (HTTP ${res.status}).`, false);
+  const body = (await res.json()) as { url?: unknown; ticket?: unknown };
+  if (typeof body.url !== "string" || typeof body.ticket !== "string") {
+    throw new RelayTicketError("Relay ticket response was malformed.", false);
+  }
+  return {
+    url: body.url.replace(/^http/, "ws"),
+    ticket: body.ticket,
+    expiresAt: ticketExpiry(body.ticket),
+  };
+}
+
 /**
  * Browsers cannot set headers on a WebSocket handshake, so the token rides the
  * subprotocol (agent-relay.md § WS auth). The server echoes the selected
@@ -319,6 +386,14 @@ function createConnection(deviceId: string): RelayConnection {
   let opening = false;
   /** While set and in the future, a 4404 means the knocked host hasn't opened yet. */
   let wakeUntil = 0;
+  /** Reused across 4404 wake retries; dropped near expiry or after a refused open. */
+  let ticket: RelayTicket | null = null;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+
+  function stopPing(): void {
+    if (pingTimer) clearInterval(pingTimer);
+    pingTimer = null;
+  }
 
   function settleReady(): void {
     if (approval.get() !== "approved" || !connected.get()) return;
@@ -505,42 +580,45 @@ function createConnection(deviceId: string): RelayConnection {
     const knock = await knockRelayHost(deviceId);
     if (closedByUs) return;
     if (knock && !knock.online) return reportOffline();
-    // The unified-api bearer may be short-lived, so it is fetched per
-    // connection attempt rather than captured once.
-    const proto = await bearerSubprotocol();
-    if (closedByUs) return;
-    if (!proto) {
-      lastError.set("Not signed in.");
-      failReady("Not signed in.");
-      return;
+    // Tickets live 60 s, so one is fetched per attempt only when the cached
+    // one is spent; a 4404 wake retry arrives well inside that.
+    if (!ticket || ticket.expiresAt - Date.now() < TICKET_REFRESH_MARGIN_MS) {
+      try {
+        ticket = await fetchRelayTicket(deviceId);
+      } catch (err) {
+        if (closedByUs) return;
+        const message = err instanceof Error ? err.message : String(err);
+        lastError.set(message);
+        if (err instanceof RelayTicketError && err.fatal) failReady(message);
+        else scheduleRetry();
+        return;
+      }
+      if (closedByUs) return;
     }
     let ws: WebSocket;
     try {
-      // Display hints only — the trust anchor is the credential on the upgrade.
-      // Without them the host's approval card can only show an opaque id, and a
-      // consent prompt the user cannot recognize is one they will click through.
-      const hints = new URLSearchParams({
-        deviceId: clientDeviceId(),
-        deviceName: clientDeviceName(),
-      });
-      ws = new WebSocket(`${relayWsUrl(`/connect/${encodeURIComponent(deviceId)}`)}?${hints}`, [
-        proto,
-      ]);
+      ws = new WebSocket(`${ticket.url}?ticket=${encodeURIComponent(ticket.ticket)}`);
     } catch (err) {
       lastError.set(err instanceof Error ? err.message : String(err));
       scheduleRetry();
       return;
     }
+    let opened = false;
     socket = ws;
 
     ws.onopen = () => {
+      opened = true;
+      stopPing();
+      pingTimer = setInterval(() => {
+        if (ws.readyState === 1 /* OPEN */) ws.send("ping");
+      }, PING_INTERVAL_MS);
       connected.set(true);
       backoff = BACKOFF_MIN_MS;
       lastError.set(null);
     };
     // A socket that opens is not attached yet: 4404 arrives after the upgrade.
     ws.onmessage = (event: MessageEvent) => {
-      if (typeof event.data !== "string") return;
+      if (typeof event.data !== "string" || event.data === "pong") return;
       let frame: Record<string, unknown>;
       try {
         frame = JSON.parse(event.data) as Record<string, unknown>;
@@ -551,6 +629,9 @@ function createConnection(deviceId: string): RelayConnection {
     };
     ws.onclose = (event: CloseEvent) => {
       connected.set(false);
+      stopPing();
+      // A handshake the hub refused (1006 and friends) means the ticket is bad.
+      if (!opened && event.code < 4000) ticket = null;
       if (socket === ws) socket = null;
       endAllRuns("socket closed");
       // 4403 (not your device) is a terminal answer, not a transient failure.
@@ -703,6 +784,7 @@ function createConnection(deviceId: string): RelayConnection {
         retryTimer = null;
       }
       endAllRuns("disconnected");
+      stopPing();
       socket?.close();
       socket = null;
       connected.set(false);

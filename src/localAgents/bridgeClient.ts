@@ -376,15 +376,24 @@ export function createBridgeClient(options?: BridgeClientOptions) {
     const controller = new AbortController();
     const bearer = token() ?? (options?.pair ? await ensureToken() : null);
     if (!bearer) throw new Error("Not connected to the desktop app.");
-    const port = await requirePort();
 
     const attach = async (b: string): Promise<Response> =>
-      await fetch(`${bridgeOrigin(port)}/runs/${encodeURIComponent(runId)}/events`, {
+      await fetch(`${bridgeOrigin(await requirePort())}/runs/${encodeURIComponent(runId)}/events`, {
         headers: { Authorization: `Bearer ${b}`, Accept: "text/event-stream" },
         signal: controller.signal,
       });
 
-    let res = await attach(bearer);
+    let res: Response;
+    try {
+      res = await attach(bearer);
+    } catch {
+      // As in `authed`: the cached port may be stale (the desktop restarted on another
+      // port, or a forwarded port's machine stopped). A run opens this stream first, so
+      // without this every run fails until something else refreshes the port.
+      invalidatePort();
+      await discover(true);
+      res = await attach(bearer);
+    }
     if (res.status === 401) res = await attach(await ensureToken());
     if (!res.ok || !res.body) {
       controller.abort();

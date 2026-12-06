@@ -25,6 +25,8 @@ class FakeSocket {
   static readonly OPEN = 1;
   readyState = 0;
   sent: Array<Record<string, unknown>> = [];
+  /** Literal (non-JSON) text frames, i.e. the client's keepalive "ping". */
+  texts: string[] = [];
   onopen: (() => void) | null = null;
   onmessage: ((e: { data: string }) => void) | null = null;
   onclose: ((e: { code: number }) => void) | null = null;
@@ -37,6 +39,7 @@ class FakeSocket {
     FakeSocket.last = this;
   }
   send(data: string) {
+    if (data === "ping") return void this.texts.push(data);
     this.sent.push(JSON.parse(data) as Record<string, unknown>);
   }
   close() {
@@ -89,14 +92,37 @@ async function attached(deviceId = "dev-1") {
 
 const realFetch = globalThis.fetch;
 let knocks: string[] = [];
+let tickets: Array<{ body: Record<string, unknown>; auth: string | null }> = [];
+let ticketN = 0;
+let ticketTtlMs = 60_000;
+let ticketAnswer: (() => Response) | null = null;
+/** A hub ticket the way the server mints it: base64url JSON (x = expiry ms) + "." + sig. */
+function mintTicket(): string {
+  const payload = Buffer.from(JSON.stringify({ x: Date.now() + ticketTtlMs, n: ++ticketN }));
+  return `${payload.toString("base64url")}.sig`;
+}
 let knockAnswer: () => Response = () => Response.json({ online: true, socket: true });
 
 beforeEach(() => {
   closeAllRelayHosts();
   FakeSocket.last = null;
   knocks = [];
+  tickets = [];
+  ticketN = 0;
+  ticketTtlMs = 60_000;
+  ticketAnswer = null;
   knockAnswer = () => Response.json({ online: true, socket: true });
-  globalThis.fetch = (async (url: string) => {
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith("/relay/ticket")) {
+      tickets.push({
+        body: JSON.parse(String(init?.body)),
+        auth: new Headers(init?.headers).get("Authorization"),
+      });
+      return (
+        ticketAnswer?.() ??
+        Response.json({ url: "wss://hub.test/connect/dev", ticket: mintTicket() })
+      );
+    }
     knocks.push(String(url));
     return knockAnswer();
   }) as unknown as typeof fetch;
@@ -499,5 +525,94 @@ describe("on-demand sockets", () => {
     expect(await postRelayPresence({ deviceId: "dev-1" })).toEqual({ status: 403, answer: null });
     expect(await knockRelayHost("dev-1")).toBeNull();
     expect(await relayStatus()).toBeNull();
+  });
+});
+
+describe("hub ticket", () => {
+  test("fetches a ticket, then opens the hub URL with it and no subprotocol", async () => {
+    connectRelayHost("dev-1");
+    await flush();
+    expect(tickets.length).toBe(1);
+    expect(tickets[0]?.auth).toBe("Bearer unified-token");
+    expect(tickets[0]?.body.hostDeviceId).toBe("dev-1");
+    expect(typeof tickets[0]?.body.deviceId).toBe("string");
+    expect(typeof tickets[0]?.body.deviceName).toBe("string");
+    const ws = FakeSocket.last!;
+    expect(ws.url).toStartWith("wss://hub.test/connect/dev?ticket=");
+    expect(ws.protocols).toBeUndefined();
+  });
+
+  test("one ticket serves every 4404 wake retry", async () => {
+    knockAnswer = () => Response.json({ online: true, socket: false });
+    connectRelayHost("dev-1");
+    await flush();
+    const first = FakeSocket.last!;
+    first.serverClose(4404);
+    await new Promise((r) => setTimeout(r, 520));
+    await flush();
+    const second = FakeSocket.last!;
+    expect(second).not.toBe(first);
+    expect(second.url).toBe(first.url);
+    expect(tickets.length).toBe(1);
+  });
+
+  test("a ticket within 5 s of expiry is replaced before reconnecting", async () => {
+    knockAnswer = () => Response.json({ online: true, socket: false });
+    ticketTtlMs = 4_000;
+    connectRelayHost("dev-1");
+    await flush();
+    const first = FakeSocket.last!;
+    first.serverClose(4404);
+    await new Promise((r) => setTimeout(r, 520));
+    await flush();
+    expect(tickets.length).toBe(2);
+    expect(FakeSocket.last!.url).not.toBe(first.url);
+  });
+
+  test("a handshake the hub refuses drops the ticket", async () => {
+    knockAnswer = () => Response.json({ online: true, socket: true });
+    const conn = connectRelayHost("dev-1");
+    await flush();
+    FakeSocket.last!.serverClose(1006); // never opened
+    const ready = conn.ready(2_000).catch(() => {});
+    await flush();
+    expect(tickets.length).toBe(2);
+    conn.close();
+    await ready;
+  });
+
+  test("503 says the hub is unavailable and opens no socket", async () => {
+    ticketAnswer = () => Response.json({ message: "no hub" }, { status: 503 });
+    const conn = connectRelayHost("dev-1");
+    await expect(conn.ready(500)).rejects.toThrow(/hub isn't available/i);
+    expect(FakeSocket.last).toBeNull();
+    expect(conn.lastError.get()).toMatch(/hub isn't available/i);
+  });
+
+  test("401 fails with a sign-in message and opens no socket", async () => {
+    ticketAnswer = () => new Response("no", { status: 401 });
+    const conn = connectRelayHost("dev-1");
+    await expect(conn.ready(500)).rejects.toThrow(/sign-in was refused/i);
+    expect(FakeSocket.last).toBeNull();
+  });
+
+  test("sends a literal ping every 25 s while open and ignores pong", async () => {
+    const realSetInterval = globalThis.setInterval;
+    const timers: Array<{ fn: () => void; ms: number }> = [];
+    globalThis.setInterval = ((fn: () => void, ms: number) => {
+      timers.push({ fn, ms });
+      return timers.length as unknown as ReturnType<typeof setInterval>;
+    }) as unknown as typeof setInterval;
+    try {
+      const { ws } = await attached();
+      expect(timers.map((t) => t.ms)).toEqual([25_000]);
+      expect(ws.texts).toEqual([]);
+      timers[0]?.fn();
+      timers[0]?.fn();
+      expect(ws.texts).toEqual(["ping", "ping"]);
+      expect(() => ws.onmessage?.({ data: "pong" })).not.toThrow();
+    } finally {
+      globalThis.setInterval = realSetInterval;
+    }
   });
 });

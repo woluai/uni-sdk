@@ -16,6 +16,13 @@
 - **Calendar removed.** `sdk.calendar` and calendar-specific date, recurrence,
   and sync-adapter exports are no longer available.
 
+### Deprecated
+
+- **`sdk.artifacts` and `sdk.memory`.** unified-api no longer serves
+  `/api/v1/artifacts` or `/api/v1/memory/events`, so every call fails. Use
+  `sdk.projects` links with `sdk.references.resolve`, and `sdk.storage` for
+  memory. Both will be removed in a later release.
+
 ### Added
 
 - **`Collection.patch(id, fields)`** changes some fields of a stored record and
@@ -103,9 +110,19 @@
   fifth of the bytes). Both work as before against a gateway without the routes.
 - Writes to one record (`put`, `patch`, `delete`) go out one at a time, in the
   order they were called. Saves of a versioned record used to go out side by side.
+- **Relay WebSocket auth** (`d2f8588`) — the client requests a short-lived hub
+  ticket from unified-api and opens the Cloudflare relay URL with it, instead of
+  upgrading through unified-api with a bearer subprotocol. One ticket covers
+  host-wake (4404) retries while it is still valid; near-expiry and refused
+  handshakes fetch a fresh ticket. Open sockets send a literal `ping` every 25 s.
 
 ### Fixed
 
+- A bridge client's run stream (`openRunEvents`) recovers from a dead port as
+  its requests already did: on a network failure it asks for the port again and
+  retries once. A run opens that stream first, so a desktop that restarted on
+  another port, or a forwarded port whose machine stopped, failed every run
+  with "Load failed".
 - GitHub installs (`github:greedyafinc/uni-sdk#…`) resolve `.`, `./app`,
   `./logos`, and the other documented subpaths on a default `bun install`.
   `dist/` JS and `.d.ts` are committed; `prepare` skips the rebuild inside
