@@ -36,6 +36,7 @@ export interface MemoryHit {
     event: MemoryEvent;
     score: number | null;
 }
+/** @deprecated `/api/v1/memory/events` is removed server-side; memory lives in `sdk.storage`. */
 export declare class Memory {
     private readonly client;
     constructor(client: Core);

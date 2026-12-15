@@ -113,6 +113,14 @@ export class MemoryBackend implements StorageBackend {
     const metadata = stripNulls(req.metadata);
     const pk = pkOf(req.ns, req.collection, req.id);
     const existing = this.objects.get(pk);
+    if (req.expectVersion !== undefined && (existing?.version ?? 0) !== req.expectVersion) {
+      return Promise.reject(
+        storageError(
+          "conflict",
+          `"${req.id}" is at version ${existing?.version ?? 0}, not ${req.expectVersion}`,
+        ),
+      );
+    }
     const version = (existing?.version ?? 0) + 1;
     const createdAt = existing?.createdAt ?? now;
     const row: ObjRow = {

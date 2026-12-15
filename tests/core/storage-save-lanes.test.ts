@@ -11,7 +11,13 @@ interface Doc extends Record<string, unknown> {
 
 /** A server that records every /put-v2 (with when it arrived) and every /delete. */
 function server(opts: { failFirst?: boolean; delayMs?: number } = {}) {
-  const puts: Array<{ id: string; n: number; versioned: boolean; at: number }> = [];
+  const puts: Array<{
+    id: string;
+    n: number;
+    versioned: boolean;
+    at: number;
+    expectVersion?: number;
+  }> = [];
   const order: string[] = [];
   let version = 0;
   let failed = false;
@@ -25,8 +31,17 @@ function server(opts: { failFirst?: boolean; delayMs?: number } = {}) {
       return json({ deleted: true });
     }
     if (path !== "/put-v2") return json({});
-    puts.push({ id: b.id, n: b.metadata.n, versioned: b.versioned, at: Date.now() });
+    puts.push({
+      id: b.id,
+      n: b.metadata.n,
+      versioned: b.versioned,
+      at: Date.now(),
+      expectVersion: b.expectVersion,
+    });
     order.push(`put:${b.metadata.n}`);
+    if (b.expectVersion !== undefined && b.expectVersion !== version) {
+      return json({ error: "version_conflict", code: "version_conflict" }, 409);
+    }
     if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
     if (opts.failFirst && !failed) {
       failed = true;
@@ -93,6 +108,21 @@ describe("cloud storage saves, one record", () => {
     const s = server();
     await Promise.all([1, 2, 3].map((n) => s.versions.put({ id: "v", n })));
     expect(s.puts.map((p) => p.n)).toEqual([1, 2, 3]);
+  });
+
+  test("a conditional save is sent as written, and a stale one rejects with conflict", async () => {
+    const s = server();
+    const [first, second] = await Promise.allSettled([
+      s.docs.put({ id: "d", n: 1 }, { expectVersion: 0 }),
+      s.docs.put({ id: "d", n: 2 }, { expectVersion: 0 }),
+    ]);
+    expect(first).toMatchObject({ status: "fulfilled", value: { version: 1 } });
+    expect(second).toMatchObject({ status: "rejected", reason: { code: "conflict" } });
+    expect(s.puts.map((p) => [p.n, p.expectVersion])).toEqual([
+      [1, 0],
+      [2, 0],
+    ]);
+    expect((await s.docs.put({ id: "d", n: 3 }, { expectVersion: 1 })).version).toBe(2);
   });
 
   test("a delete waits for a save that is still queued", async () => {

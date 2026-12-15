@@ -24,6 +24,7 @@ export type {
   Page,
   Predicate,
   PredicateOps,
+  PutOptions,
   PutReq,
   Query,
   SelectQuery,

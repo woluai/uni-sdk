@@ -28,6 +28,7 @@ import type {
   NamespaceOptions,
   OrderType,
   Page,
+  PutOptions,
   PutReq,
   Query,
   SelectQuery,
@@ -188,8 +189,18 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
     }
   }
 
-  async put(value: T): Promise<StoredRef> {
+  async put(value: T, opts: PutOptions = {}): Promise<StoredRef> {
     this.assertWritable();
+    const { expectVersion } = opts;
+    if (
+      expectVersion !== undefined &&
+      !(Number.isSafeInteger(expectVersion) && expectVersion >= 0)
+    ) {
+      throw storageError(
+        "invalid_input",
+        `expectVersion must be a whole number of 0 or more, not ${expectVersion}`,
+      );
+    }
     const backend = this.requireBackend();
     // Read the value before the first await: the caller may change it right after.
     // ponytail: a shallow copy, so a nested object changed in that same tick is
@@ -213,6 +224,7 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
       id,
       metadata,
       versioned: this.versioned,
+      ...(expectVersion === undefined ? {} : { expectVersion }),
       ...(blob !== undefined && blobEncoding !== undefined ? { blob, blobEncoding } : {}),
     };
     await this.ensure(backend);
