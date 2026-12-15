@@ -175,6 +175,17 @@ export interface Page<T> {
   nextCursor?: string;
 }
 
+/** Options for `put`. */
+export interface PutOptions {
+  /**
+   * Write only if the record is still at this version, as `put` or `versions()`
+   * reported it; 0 means it must not exist yet. Otherwise the put changes nothing
+   * and rejects with code `conflict`. The check and the write are one step on the
+   * server, so of two writers who read the same version only the first lands.
+   */
+  expectVersion?: number;
+}
+
 /** Result of a write — the stable id, the new version number, and the write time. */
 export interface StoredRef {
   id: string;
@@ -195,7 +206,7 @@ export interface VersionMeta {
  */
 export interface Collection<T> {
   /** Insert or replace by key. Bumps the version (and snapshots, when `versioned`). */
-  put(value: T): Promise<StoredRef>;
+  put(value: T, opts?: PutOptions): Promise<StoredRef>;
   /**
    * Change some fields of a record and leave the rest, the blob included, as they
    * are. `null` removes a field; `undefined` leaves it alone. Two devices patching
@@ -275,6 +286,8 @@ export interface PutReq {
   id: string;
   metadata: Record<string, unknown>;
   versioned: boolean;
+  /** Write only if the live record is at this version (0: there is none). */
+  expectVersion?: number;
   /** The blob field's bytes, when the schema declares one and the value is set. */
   blob?: Uint8Array;
   blobEncoding?: BlobEncoding;

@@ -12,7 +12,7 @@
 import { base64ToBytes, bytesToBase64 } from "../../core/_internal/base64";
 import type { Core, RequestOptions } from "../../core/core";
 import { UnifiedError } from "../../core/errors";
-import { throwIfAborted } from "./errors";
+import { storageError, throwIfAborted } from "./errors";
 import type {
   BackendPage,
   BackendQuery,
@@ -181,9 +181,19 @@ export class CloudStorageBackend implements StorageBackend {
   async put(req: PutReq): Promise<StoredRef> {
     // Before any await: this is the value as the caller has it now.
     const json = serialisePut(req);
-    // Every save of a versioned record is a version someone may want back.
-    if (req.versioned) {
-      return this.inTurn(req.ns, req.collection, req.id, () => this.send(json));
+    // Every save of a versioned record is a version someone may want back, and a
+    // conditional save must reach the server as written, never stand in for another.
+    if (req.versioned || req.expectVersion !== undefined) {
+      return this.inTurn(req.ns, req.collection, req.id, () => this.send(json)).catch((err) => {
+        if (
+          err instanceof UnifiedError &&
+          err.status === 409 &&
+          (err as { body?: { code?: unknown } }).body?.code === "version_conflict"
+        ) {
+          throw storageError("conflict", err.message);
+        }
+        throw err;
+      });
     }
     const lane = this.lane(req.ns, req.collection, req.id);
     return new Promise<StoredRef>((resolve, reject) => {

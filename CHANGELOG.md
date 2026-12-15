@@ -25,6 +25,11 @@
 
 ### Added
 
+- **`put(value, { expectVersion })`** writes only if the record is still at the
+  version the caller read (0: it must not exist yet); otherwise it changes
+  nothing and rejects with code `conflict`. The check and the write are one step
+  on the server (unified-db 20261214120000), so of two writers who read the same
+  version only the first lands.
 - **`Collection.patch(id, fields)`** changes some fields of a stored record and
   leaves the rest and the blob as they are; `null` removes a field. Two devices
   patching different fields both keep their change.

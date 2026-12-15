@@ -3898,8 +3898,13 @@ class CloudStorageBackend {
   }
   async put(req) {
     const json = serialisePut(req);
-    if (req.versioned) {
-      return this.inTurn(req.ns, req.collection, req.id, () => this.send(json));
+    if (req.versioned || req.expectVersion !== undefined) {
+      return this.inTurn(req.ns, req.collection, req.id, () => this.send(json)).catch((err) => {
+        if (err instanceof UnifiedError && err.status === 409 && err.body?.code === "version_conflict") {
+          throw storageError("conflict", err.message);
+        }
+        throw err;
+      });
     }
     const lane = this.lane(req.ns, req.collection, req.id);
     return new Promise((resolve, reject) => {
@@ -4276,6 +4281,9 @@ class MemoryBackend {
     const metadata = stripNulls(req.metadata);
     const pk = pkOf(req.ns, req.collection, req.id);
     const existing = this.objects.get(pk);
+    if (req.expectVersion !== undefined && (existing?.version ?? 0) !== req.expectVersion) {
+      return Promise.reject(storageError("conflict", `"${req.id}" is at version ${existing?.version ?? 0}, not ${req.expectVersion}`));
+    }
     const version = (existing?.version ?? 0) + 1;
     const createdAt = existing?.createdAt ?? now;
     const row = {
@@ -4563,8 +4571,12 @@ class CollectionImpl {
       throw err;
     }
   }
-  async put(value) {
+  async put(value, opts = {}) {
     this.assertWritable();
+    const { expectVersion } = opts;
+    if (expectVersion !== undefined && !(Number.isSafeInteger(expectVersion) && expectVersion >= 0)) {
+      throw storageError("invalid_input", `expectVersion must be a whole number of 0 or more, not ${expectVersion}`);
+    }
     const backend = this.requireBackend();
     const id = this.idOf(value);
     const metadata = { ...value };
@@ -4585,6 +4597,7 @@ class CollectionImpl {
       id,
       metadata,
       versioned: this.versioned,
+      ...expectVersion === undefined ? {} : { expectVersion },
       ...blob !== undefined && blobEncoding !== undefined ? { blob, blobEncoding } : {}
     };
     await this.ensure(backend);
@@ -6870,9 +6883,9 @@ function createLocalSharingRuntime(opts = {}) {
   };
 }
 export {
-  FakeSyncServer,
-  createLocalSharingRuntime
+  createLocalSharingRuntime,
+  FakeSyncServer
 };
 
-//# debugId=6920947BBB90B3FE64756E2164756E21
+//# debugId=3946CD104AEF0CE364756E2164756E21
 //# sourceMappingURL=index.js.map

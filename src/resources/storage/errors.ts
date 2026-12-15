@@ -1,9 +1,9 @@
 import { UnifiedError, subsystemError } from "../../core/errors";
 
 /**
- * Error codes raised by the storage subsystem. `conflict` (optimistic-write
- * race) and `quota_exceeded` are reserved for later phases — Phase 1 is
- * single-writer and has no quota policy, so they are not emitted yet.
+ * Error codes raised by the storage subsystem. `conflict`: a put with
+ * `expectVersion` found the record at another version. `quota_exceeded` is
+ * reserved for a later phase with a quota policy.
  */
 export type StorageErrorCode =
   | "storage_unavailable"
@@ -11,6 +11,7 @@ export type StorageErrorCode =
   | "storage_not_granted"
   | "not_found"
   | "invalid_input"
+  | "conflict"
   // The caller's `signal` fired — before, during, or between requests.
   | "aborted";
 

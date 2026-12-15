@@ -57,6 +57,7 @@ export interface ListArtifactsOptions {
     kind?: string;
     signal?: AbortSignal;
 }
+/** @deprecated `/api/v1/artifacts` is removed server-side; use `sdk.projects` links and `sdk.references.resolve`. */
 export declare class Artifacts {
     private readonly client;
     constructor(client: Core);

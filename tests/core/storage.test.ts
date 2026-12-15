@@ -19,6 +19,27 @@ function client(appId = "design-app") {
 }
 
 describe("sdk.storage", () => {
+  test("put with expectVersion lands only on the version it names", async () => {
+    const pages = client("pages")
+      .storage.namespace()
+      .collection<{ id: string; t: string }>("pages", { key: "id", versioned: true });
+    expect((await pages.put({ id: "p", t: "a" }, { expectVersion: 0 })).version).toBe(1);
+    await expect(pages.put({ id: "p", t: "x" }, { expectVersion: 0 })).rejects.toMatchObject({
+      code: "conflict",
+    });
+    expect((await pages.put({ id: "p", t: "b" }, { expectVersion: 1 })).version).toBe(2);
+    await expect(pages.put({ id: "p", t: "x" }, { expectVersion: 1 })).rejects.toMatchObject({
+      code: "conflict",
+    });
+    await expect(pages.put({ id: "q", t: "x" }, { expectVersion: 2 })).rejects.toMatchObject({
+      code: "conflict",
+    });
+    await expect(pages.put({ id: "p", t: "x" }, { expectVersion: -1 })).rejects.toMatchObject({
+      code: "invalid_input",
+    });
+    expect(await pages.get("p")).toEqual({ id: "p", t: "b" });
+    expect(await pages.get("q")).toBeNull();
+  });
   test("available() reflects a wired backend", () => {
     expect(client().storage.available()).toBe(true);
     // No injected backend + no token (not server-capable) → unavailable.

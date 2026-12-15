@@ -4614,8 +4614,13 @@ class CloudStorageBackend {
   }
   async put(req) {
     const json = serialisePut(req);
-    if (req.versioned) {
-      return this.inTurn(req.ns, req.collection, req.id, () => this.send(json));
+    if (req.versioned || req.expectVersion !== undefined) {
+      return this.inTurn(req.ns, req.collection, req.id, () => this.send(json)).catch((err) => {
+        if (err instanceof UnifiedError && err.status === 409 && err.body?.code === "version_conflict") {
+          throw storageError("conflict", err.message);
+        }
+        throw err;
+      });
     }
     const lane = this.lane(req.ns, req.collection, req.id);
     return new Promise((resolve, reject) => {
@@ -5003,6 +5008,9 @@ class MemoryBackend {
     const metadata = stripNulls(req.metadata);
     const pk = pkOf(req.ns, req.collection, req.id);
     const existing = this.objects.get(pk);
+    if (req.expectVersion !== undefined && (existing?.version ?? 0) !== req.expectVersion) {
+      return Promise.reject(storageError("conflict", `"${req.id}" is at version ${existing?.version ?? 0}, not ${req.expectVersion}`));
+    }
     const version = (existing?.version ?? 0) + 1;
     const createdAt = existing?.createdAt ?? now;
     const row = {
@@ -5290,8 +5298,12 @@ class CollectionImpl {
       throw err;
     }
   }
-  async put(value) {
+  async put(value, opts = {}) {
     this.assertWritable();
+    const { expectVersion } = opts;
+    if (expectVersion !== undefined && !(Number.isSafeInteger(expectVersion) && expectVersion >= 0)) {
+      throw storageError("invalid_input", `expectVersion must be a whole number of 0 or more, not ${expectVersion}`);
+    }
     const backend = this.requireBackend();
     const id = this.idOf(value);
     const metadata = { ...value };
@@ -5312,6 +5324,7 @@ class CollectionImpl {
       id,
       metadata,
       versioned: this.versioned,
+      ...expectVersion === undefined ? {} : { expectVersion },
       ...blob !== undefined && blobEncoding !== undefined ? { blob, blobEncoding } : {}
     };
     await this.ensure(backend);
@@ -7377,6 +7390,8 @@ function dispatchFrame(frame, handlers) {
 var REQUEST_TIMEOUT_MS2 = 30000;
 var WAKE_TIMEOUT_MS = 1e4;
 var WAKE_RETRY_MS = 500;
+var PING_INTERVAL_MS = 25000;
+var TICKET_REFRESH_MARGIN_MS = 5000;
 var BACKOFF_MIN_MS2 = 500;
 var BACKOFF_MAX_MS2 = 15000;
 async function listRelayHosts() {
@@ -7435,6 +7450,52 @@ function relayWsUrl(path) {
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.toString();
 }
+
+class RelayTicketError extends Error {
+  fatal;
+  constructor(message, fatal) {
+    super(message);
+    this.fatal = fatal;
+  }
+}
+function ticketExpiry(ticket) {
+  try {
+    const b64 = (ticket.split(".")[0] ?? "").replace(/-/g, "+").replace(/_/g, "/");
+    const x = JSON.parse(atob(b64)).x;
+    return typeof x === "number" ? x : 0;
+  } catch {
+    return 0;
+  }
+}
+async function fetchRelayTicket(hostDeviceId) {
+  const res = await relayFetch("/ticket", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      hostDeviceId,
+      deviceId: clientDeviceId(),
+      deviceName: clientDeviceName()
+    })
+  });
+  if (!res)
+    throw new RelayTicketError("Not signed in.", true);
+  if (res.status === 503) {
+    throw new RelayTicketError("The relay hub isn't available right now.", true);
+  }
+  if (res.status === 401)
+    throw new RelayTicketError("Relay sign-in was refused.", true);
+  if (!res.ok)
+    throw new RelayTicketError(`Relay ticket failed (HTTP ${res.status}).`, false);
+  const body = await res.json();
+  if (typeof body.url !== "string" || typeof body.ticket !== "string") {
+    throw new RelayTicketError("Relay ticket response was malformed.", false);
+  }
+  return {
+    url: body.url.replace(/^http/, "ws"),
+    ticket: body.ticket,
+    expiresAt: ticketExpiry(body.ticket)
+  };
+}
 async function bearerSubprotocol() {
   const token = await unifiedToken();
   return token ? `unified-bearer.${token}` : null;
@@ -7489,6 +7550,13 @@ function createConnection(deviceId) {
   let closedByUs = false;
   let opening = false;
   let wakeUntil = 0;
+  let ticket = null;
+  let pingTimer = null;
+  function stopPing() {
+    if (pingTimer)
+      clearInterval(pingTimer);
+    pingTimer = null;
+  }
   function settleReady() {
     if (approval.get() !== "approved" || !connected.get())
       return;
@@ -7665,36 +7733,46 @@ function createConnection(deviceId) {
       return;
     if (knock && !knock.online)
       return reportOffline();
-    const proto = await bearerSubprotocol();
-    if (closedByUs)
-      return;
-    if (!proto) {
-      lastError.set("Not signed in.");
-      failReady("Not signed in.");
-      return;
+    if (!ticket || ticket.expiresAt - Date.now() < TICKET_REFRESH_MARGIN_MS) {
+      try {
+        ticket = await fetchRelayTicket(deviceId);
+      } catch (err) {
+        if (closedByUs)
+          return;
+        const message = err instanceof Error ? err.message : String(err);
+        lastError.set(message);
+        if (err instanceof RelayTicketError && err.fatal)
+          failReady(message);
+        else
+          scheduleRetry();
+        return;
+      }
+      if (closedByUs)
+        return;
     }
     let ws;
     try {
-      const hints = new URLSearchParams({
-        deviceId: clientDeviceId(),
-        deviceName: clientDeviceName()
-      });
-      ws = new WebSocket(`${relayWsUrl(`/connect/${encodeURIComponent(deviceId)}`)}?${hints}`, [
-        proto
-      ]);
+      ws = new WebSocket(`${ticket.url}?ticket=${encodeURIComponent(ticket.ticket)}`);
     } catch (err) {
       lastError.set(err instanceof Error ? err.message : String(err));
       scheduleRetry();
       return;
     }
+    let opened = false;
     socket = ws;
     ws.onopen = () => {
+      opened = true;
+      stopPing();
+      pingTimer = setInterval(() => {
+        if (ws.readyState === 1)
+          ws.send("ping");
+      }, PING_INTERVAL_MS);
       connected.set(true);
       backoff = BACKOFF_MIN_MS2;
       lastError.set(null);
     };
     ws.onmessage = (event) => {
-      if (typeof event.data !== "string")
+      if (typeof event.data !== "string" || event.data === "pong")
         return;
       let frame;
       try {
@@ -7706,6 +7784,9 @@ function createConnection(deviceId) {
     };
     ws.onclose = (event) => {
       connected.set(false);
+      stopPing();
+      if (!opened && event.code < 4000)
+        ticket = null;
       if (socket === ws)
         socket = null;
       endAllRuns("socket closed");
@@ -7839,6 +7920,7 @@ function createConnection(deviceId) {
         retryTimer = null;
       }
       endAllRuns("disconnected");
+      stopPing();
       socket?.close();
       socket = null;
       connected.set(false);
@@ -10125,6 +10207,19 @@ function createDefaultKeychain() {
   };
 }
 
+class InMemoryKeychain {
+  store = new Map;
+  async get(clientId) {
+    return this.store.get(clientId) ?? null;
+  }
+  async set(clientId, tokens2) {
+    this.store.set(clientId, tokens2);
+  }
+  async clear(clientId) {
+    this.store.delete(clientId);
+  }
+}
+
 // src/node/_internal/loopback.ts
 import { createServer } from "node:http";
 var DEFAULT_SIGN_IN_TIMEOUT_MS = 5 * 60 * 1000;
@@ -10749,186 +10844,186 @@ async function discoverLocalEcosystem(opts = {}) {
   }
 }
 export {
-  Actions,
-  Agent,
-  Artifacts,
-  Audio,
-  AuthenticationError,
-  BRIDGE_PORTS,
-  BadRequestError,
-  CLAUDE_CODE_MODEL_PREFIX,
-  CURSOR_MODEL_PREFIX,
-  Chat,
-  ChatCompletions,
-  CloudFsBackend,
-  CloudStorageBackend,
-  Core,
-  Decisions,
-  DeprecatedModelError,
-  Embeddings,
-  Files,
-  ForbiddenError,
-  Fs,
-  Helpers,
-  Images,
-  Memory,
-  MemoryBackend,
-  MemoryGrantStore,
-  MessageStream,
-  Messages,
-  Models,
-  NamespaceSharing,
-  NotFoundError,
-  OPEN_ARTIFACT_ACTION,
-  OPEN_ARTIFACT_PARAMS_SCHEMA,
-  OPEN_ARTIFACT_SPEC,
-  PLAN_FREE_ID,
-  PlanRequiredError,
-  Projects,
-  RateLimitError,
-  References,
-  Responses,
-  ServerError,
-  Session,
-  Storage,
-  StreamInterruptedError,
-  Sync,
-  SyncDoc,
-  UnifiedAI2 as UnifiedAI,
-  UnifiedAIAuthError,
-  UnifiedAIError,
-  UnifiedError,
-  UnifiedStream,
-  Usage,
-  UsageLimitError,
-  Users,
-  Videos,
-  WorkspaceSync,
-  _resetLocalAgentState,
-  aggregateUsageHistory,
-  artifactRefFromHit,
-  artifactRefFromLink,
-  bearerSubprotocol,
-  bridgeCursorModels,
-  bridgeDetect,
-  bridgeHealth,
-  bridgeListDir,
-  bridgeMcpResult,
-  bridgeOrigin,
-  bridgePickFolder,
-  bridgeStartRun,
-  bridgeStopRun,
-  bridgeToken,
-  buildHttpError,
-  calculateUsagePace,
-  checkDesktopAvailable,
-  claudeCodeModelName,
-  clearBridgeToken,
-  clientDeviceId,
-  clientDeviceName,
-  closeAllRelayHosts,
-  closeRelayHost,
-  confident,
-  configureLocalAgents,
-  connectDesktop,
-  connectRelayHost,
-  costsMore,
-  createBridgeClient,
-  decodeSnapshot,
-  defaultConfig,
-  defaultEcosystemDiscoveryPath,
-  defaultPairName,
-  defaultTiming,
-  detectAgents,
-  disconnectDesktop,
-  discoverBridge,
-  discoverLocalEcosystem,
-  dispatchFrame,
-  dispatchPrompt,
-  encodeSnapshot2 as encodeSnapshot,
-  extractServerMessage,
-  fallbackDispatch,
-  firstByHint,
-  formatBody,
-  formatTimeUntil,
-  formatTokenCount,
-  formatUsd,
-  fsError,
-  fsTools,
-  gate,
-  getLocalAgentStatus,
-  hasBridgeToken,
-  httpErrorCodeFromStatus,
-  httpErrorMessage,
-  invalidateBridgePort,
-  invalidateCursorModels,
-  isCloudPlan,
-  isDesktopConnected,
-  isEpochMismatch,
-  isLocalAgentModel,
-  isPlanRequiredBody,
-  isResolvableArtifactRef,
-  knockRelayHost,
-  laneForModel,
-  listLocalAgentDevices,
-  listLocalAgentDir,
-  listLocalModels,
-  listRelayHosts,
-  localAgentsConfig,
-  namespaceAccess,
-  normalizeDirListing,
-  normalizeNs,
-  normalizePrefix,
-  normalizeRelPath,
-  notGrantedError,
-  onLocalAgentStatusChange,
-  openRunEvents,
-  pairBridge,
-  parseDispatch,
-  parsePlan,
-  parseSSE,
-  parseTestReport,
-  pickWorker,
-  pickWorkspaceFolder,
-  placeholderLocalModel,
-  planPrompt,
-  planRequiredError,
-  postRelayPresence,
-  profileById,
-  refreshLocalAgentDevices,
-  refreshLocalAgents,
-  refreshRelayHosts,
-  relayStatus,
-  relayWsUrl,
-  resolveLocalAgentSource,
-  resolveSourceFor,
-  roleFor,
-  runBrowserPkce,
-  runLocalAgent,
-  sequenceById,
-  setLocalAgentSource,
-  signInWithBrowser,
-  stepPrompt,
-  storageAbortError,
-  storageError,
-  storageTools,
-  summarizeUsage,
-  syncError,
-  syncTools,
-  testPrompt,
-  toChatAudioPart,
-  toChatFilePart,
-  toChatImagePart,
-  toChatVideoPart,
-  toMessagesDocumentPart,
-  toMessagesImagePart,
-  toOpenArtifactParams,
-  toResponsesAudioPart,
-  toResponsesFilePart,
-  toResponsesImagePart,
+  webTools,
   toResponsesVideoPart,
-  webTools
+  toResponsesImagePart,
+  toResponsesFilePart,
+  toResponsesAudioPart,
+  toOpenArtifactParams,
+  toMessagesImagePart,
+  toMessagesDocumentPart,
+  toChatVideoPart,
+  toChatImagePart,
+  toChatFilePart,
+  toChatAudioPart,
+  testPrompt,
+  syncTools,
+  syncError,
+  summarizeUsage,
+  storageTools,
+  storageError,
+  storageAbortError,
+  stepPrompt,
+  signInWithBrowser,
+  setLocalAgentSource,
+  sequenceById,
+  runLocalAgent,
+  runBrowserPkce,
+  roleFor,
+  resolveSourceFor,
+  resolveLocalAgentSource,
+  relayWsUrl,
+  relayStatus,
+  refreshRelayHosts,
+  refreshLocalAgents,
+  refreshLocalAgentDevices,
+  profileById,
+  postRelayPresence,
+  planRequiredError,
+  planPrompt,
+  placeholderLocalModel,
+  pickWorkspaceFolder,
+  pickWorker,
+  parseTestReport,
+  parseSSE,
+  parsePlan,
+  parseDispatch,
+  pairBridge,
+  openRunEvents,
+  onLocalAgentStatusChange,
+  notGrantedError,
+  normalizeRelPath,
+  normalizePrefix,
+  normalizeNs,
+  normalizeDirListing,
+  namespaceAccess,
+  localAgentsConfig,
+  listRelayHosts,
+  listLocalModels,
+  listLocalAgentDir,
+  listLocalAgentDevices,
+  laneForModel,
+  knockRelayHost,
+  isResolvableArtifactRef,
+  isPlanRequiredBody,
+  isLocalAgentModel,
+  isEpochMismatch,
+  isDesktopConnected,
+  isCloudPlan,
+  invalidateCursorModels,
+  invalidateBridgePort,
+  httpErrorMessage,
+  httpErrorCodeFromStatus,
+  hasBridgeToken,
+  getLocalAgentStatus,
+  gate,
+  fsTools,
+  fsError,
+  formatUsd,
+  formatTokenCount,
+  formatTimeUntil,
+  formatBody,
+  firstByHint,
+  fallbackDispatch,
+  extractServerMessage,
+  encodeSnapshot2 as encodeSnapshot,
+  dispatchPrompt,
+  dispatchFrame,
+  discoverLocalEcosystem,
+  discoverBridge,
+  disconnectDesktop,
+  detectAgents,
+  defaultTiming,
+  defaultPairName,
+  defaultEcosystemDiscoveryPath,
+  defaultConfig,
+  decodeSnapshot,
+  createBridgeClient,
+  costsMore,
+  connectRelayHost,
+  connectDesktop,
+  configureLocalAgents,
+  confident,
+  closeRelayHost,
+  closeAllRelayHosts,
+  clientDeviceName,
+  clientDeviceId,
+  clearBridgeToken,
+  claudeCodeModelName,
+  checkDesktopAvailable,
+  calculateUsagePace,
+  buildHttpError,
+  bridgeToken,
+  bridgeStopRun,
+  bridgeStartRun,
+  bridgePickFolder,
+  bridgeOrigin,
+  bridgeMcpResult,
+  bridgeListDir,
+  bridgeHealth,
+  bridgeDetect,
+  bridgeCursorModels,
+  bearerSubprotocol,
+  artifactRefFromLink,
+  artifactRefFromHit,
+  aggregateUsageHistory,
+  _resetLocalAgentState,
+  WorkspaceSync,
+  Videos,
+  Users,
+  UsageLimitError,
+  Usage,
+  UnifiedStream,
+  UnifiedError,
+  UnifiedAIError,
+  UnifiedAIAuthError,
+  UnifiedAI2 as UnifiedAI,
+  SyncDoc,
+  Sync,
+  StreamInterruptedError,
+  Storage,
+  Session,
+  ServerError,
+  Responses,
+  References,
+  RateLimitError,
+  Projects,
+  PlanRequiredError,
+  PLAN_FREE_ID,
+  OPEN_ARTIFACT_SPEC,
+  OPEN_ARTIFACT_PARAMS_SCHEMA,
+  OPEN_ARTIFACT_ACTION,
+  NotFoundError,
+  NamespaceSharing,
+  Models,
+  Messages,
+  MessageStream,
+  MemoryGrantStore,
+  MemoryBackend,
+  Memory,
+  Images,
+  Helpers,
+  Fs,
+  ForbiddenError,
+  Files,
+  Embeddings,
+  DeprecatedModelError,
+  Decisions,
+  Core,
+  CloudStorageBackend,
+  CloudFsBackend,
+  ChatCompletions,
+  Chat,
+  CURSOR_MODEL_PREFIX,
+  CLAUDE_CODE_MODEL_PREFIX,
+  BadRequestError,
+  BRIDGE_PORTS,
+  AuthenticationError,
+  Audio,
+  Artifacts,
+  Agent,
+  Actions
 };
 
-//# debugId=EA66BC1270C44A3764756E2164756E21
+//# debugId=72C7357C74879D0F64756E2164756E21
 //# sourceMappingURL=index.js.map
