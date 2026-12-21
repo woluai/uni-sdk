@@ -127,6 +127,9 @@
   (`localhost.`) or an IPv6 address carrying a private IPv4 one
   (`[::ffff:127.0.0.1]`, NAT64, 6to4) passed the host check, so an agent could
   read local services or cloud metadata. All of `fe80::/10` is now blocked too.
+- `sdk.agent.run` merges a tool call's streamed arguments in one pass. It parsed
+  the whole text again for every delta, so a large `write_file` got slower the
+  longer it streamed. The merged text and the parsed input are unchanged.
 - A bridge client's run stream (`openRunEvents`) recovers from a dead port as
   its requests already did: on a network failure it asks for the port again and
   retries once. A run opens that stream first, so a desktop that restarted on

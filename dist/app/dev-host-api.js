@@ -896,18 +896,168 @@ class Chat {
   }
 }
 
-// src/resources/agent/agent.ts
-function errorDetail(err) {
-  const out = {};
-  if (err instanceof UnifiedError) {
-    out.errorCode = err.code;
-    if (err.status !== undefined)
-      out.errorStatus = err.status;
+// src/resources/agent/tool-arguments.ts
+var QUOTE = 34;
+var BACKSLASH = 92;
+var OPEN_BRACKET = 91;
+var CLOSE_BRACKET = 93;
+var OPEN_BRACE = 123;
+var CLOSE_BRACE = 125;
+function isJsonSpace(code) {
+  return code === 32 || code === 10 || code === 13 || code === 9;
+}
+function dropTrailingCommas(text) {
+  return text.replace(/,\s*([}\]])/g, "$1");
+}
+function parses(text) {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
   }
-  if (err instanceof RateLimitError && err.retryAfter !== undefined) {
-    out.errorRetryAfter = err.retryAfter;
+}
+var MIN_PREFIX = 10;
+
+class JsonScan {
+  kind = "blank";
+  depth = 0;
+  inString = false;
+  escaped = false;
+  closed = false;
+  closedLength = 0;
+  onlySpaceAfter = true;
+  wordParses = false;
+  get readable() {
+    if (this.kind === "word")
+      return this.wordParses;
+    if (!this.closed)
+      return false;
+    if (this.onlySpaceAfter)
+      return true;
+    return this.kind === "container" && this.closedLength >= MIN_PREFIX;
   }
-  return out;
+  append(text, from, added) {
+    let i = 0;
+    if (this.kind === "blank") {
+      while (i < added.length && isJsonSpace(added.charCodeAt(i)))
+        i++;
+      if (i === added.length)
+        return;
+      this.start(added.charCodeAt(i));
+    }
+    if (this.kind === "unreadable")
+      return;
+    if (this.kind === "word") {
+      if (/[^\w+\-.\s]/.test(added))
+        this.kind = "unreadable";
+      else
+        this.wordParses = parses(text);
+      return;
+    }
+    for (;i < added.length; i++) {
+      const code = added.charCodeAt(i);
+      if (this.closed) {
+        if (isJsonSpace(code))
+          continue;
+        this.onlySpaceAfter = false;
+        return;
+      }
+      if (this.inString) {
+        if (this.escaped)
+          this.escaped = false;
+        else if (code === BACKSLASH)
+          this.escaped = true;
+        else if (code === QUOTE) {
+          this.inString = false;
+          if (this.kind === "string" && !this.close(text, from + i + 1))
+            return;
+        }
+      } else if (code === QUOTE)
+        this.inString = true;
+      else if (code === OPEN_BRACE || code === OPEN_BRACKET)
+        this.depth++;
+      else if (code === CLOSE_BRACE || code === CLOSE_BRACKET) {
+        this.depth--;
+        if (this.depth === 0 && !this.close(text, from + i + 1))
+          return;
+      }
+    }
+  }
+  start(code) {
+    if (code === OPEN_BRACE || code === OPEN_BRACKET)
+      this.kind = "container";
+    else if (code === QUOTE)
+      this.kind = "string";
+    else if (/[-\dtfn]/.test(String.fromCharCode(code)))
+      this.kind = "word";
+    else
+      this.kind = "unreadable";
+  }
+  close(text, end) {
+    const value = dropTrailingCommas(text.slice(0, end));
+    this.closed = parses(value);
+    this.closedLength = value.length;
+    if (!this.closed)
+      this.kind = "unreadable";
+    return this.closed;
+  }
+}
+function scanJson(text) {
+  const scan = new JsonScan;
+  scan.append(text, 0, text);
+  return scan;
+}
+
+class ToolArgumentsStream {
+  text = "";
+  scan = new JsonScan;
+  merge(incoming) {
+    if (incoming == null)
+      return;
+    if (typeof incoming === "object") {
+      const json = JSON.stringify(incoming);
+      if (json === "{}" || json === "[]") {
+        if (!this.text)
+          this.replace(json);
+      } else if (!this.text || this.text === "{}" || !this.scan.readable || json.length >= this.text.length) {
+        this.replace(json);
+      }
+      return;
+    }
+    if (typeof incoming !== "string" || incoming === "")
+      return;
+    if (!this.text) {
+      this.replace(incoming);
+      return;
+    }
+    if (this.text === "{}") {
+      const trimmed = incoming.trimStart();
+      if (trimmed.startsWith("{") || trimmed.startsWith("["))
+        this.replace(incoming);
+      else
+        this.append(incoming);
+      return;
+    }
+    const incomingScan = scanJson(incoming);
+    if (incomingScan.readable) {
+      if (!this.scan.readable || incoming.length >= this.text.length) {
+        this.replace(incoming, incomingScan);
+      }
+      return;
+    }
+    if (!this.scan.readable)
+      this.append(incoming);
+  }
+  replace(text, scan = scanJson(text)) {
+    this.text = text;
+    this.scan = scan;
+  }
+  append(added) {
+    const from = this.text.length;
+    this.text += added;
+    this.scan.append(this.text, from, added);
+  }
 }
 function parseToolArguments(raw) {
   if (!raw?.trim())
@@ -941,19 +1091,40 @@ function parseJsonLenient(raw) {
   try {
     return JSON.parse(raw);
   } catch {}
-  const noTrailing = raw.replace(/,\s*([}\]])/g, "$1");
+  const noTrailing = dropTrailingCommas(raw);
   try {
     return JSON.parse(noTrailing);
   } catch {}
-  for (let i = noTrailing.length - 1;i > 8; i--) {
-    const ch = noTrailing[i];
-    if (ch !== "}" && ch !== "]")
-      continue;
-    try {
-      return JSON.parse(noTrailing.slice(0, i + 1));
-    } catch {}
+  const end = firstValueEnd(noTrailing);
+  if (end < MIN_PREFIX)
+    return;
+  try {
+    return JSON.parse(noTrailing.slice(0, end));
+  } catch {
+    return;
   }
-  return;
+}
+function firstValueEnd(text) {
+  let depth = 0;
+  let inString = false;
+  for (let i = 0;i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (inString) {
+      if (code === BACKSLASH)
+        i++;
+      else if (code === QUOTE)
+        inString = false;
+    } else if (code === OPEN_BRACE || code === OPEN_BRACKET)
+      depth++;
+    else if (code === CLOSE_BRACE || code === CLOSE_BRACKET) {
+      if (--depth <= 0)
+        return i + 1;
+    } else if (code === QUOTE)
+      inString = true;
+    if (depth === 0 && !isJsonSpace(code))
+      return -1;
+  }
+  return -1;
 }
 function richestJsonObject(text) {
   let best;
@@ -983,38 +1154,19 @@ function richestJsonObject(text) {
   }
   return best;
 }
-function mergeToolCallArguments(current, incoming) {
-  if (incoming == null)
-    return current;
-  if (typeof incoming === "object") {
-    const json = JSON.stringify(incoming);
-    if (json === "{}" || json === "[]")
-      return current || json;
-    if (!current || current === "{}" || parseJsonLenient(current) === undefined || json.length >= current.length) {
-      return json;
-    }
-    return current;
+
+// src/resources/agent/agent.ts
+function errorDetail(err) {
+  const out = {};
+  if (err instanceof UnifiedError) {
+    out.errorCode = err.code;
+    if (err.status !== undefined)
+      out.errorStatus = err.status;
   }
-  if (typeof incoming !== "string" || incoming === "")
-    return current;
-  if (!current)
-    return incoming;
-  if (current === "{}") {
-    const trimmed = incoming.trimStart();
-    if (trimmed.startsWith("{") || trimmed.startsWith("["))
-      return incoming;
-    return current + incoming;
+  if (err instanceof RateLimitError && err.retryAfter !== undefined) {
+    out.errorRetryAfter = err.retryAfter;
   }
-  const incomingParsed = parseJsonLenient(incoming);
-  const currentParsed = parseJsonLenient(current);
-  if (incomingParsed !== undefined) {
-    if (currentParsed === undefined || incoming.length >= current.length)
-      return incoming;
-    return current;
-  }
-  if (currentParsed !== undefined)
-    return current;
-  return current + incoming;
+  return out;
 }
 async function consumeChatStream(stream, emit, onText) {
   let assistantText = "";
@@ -1041,14 +1193,13 @@ async function consumeChatStream(stream, emit, onText) {
       if (Array.isArray(delta.tool_calls)) {
         for (const tc of delta.tool_calls) {
           const index = typeof tc.index === "number" ? tc.index : 0;
-          const acc = toolAcc.get(index) ?? { arguments: "" };
+          const acc = toolAcc.get(index) ?? { arguments: new ToolArgumentsStream };
           if (tc.id)
             acc.id = tc.id;
           if (tc.function?.name)
             acc.name = tc.function.name;
           const fnArgs = tc.function?.arguments;
-          if (fnArgs !== undefined)
-            acc.arguments = mergeToolCallArguments(acc.arguments, fnArgs);
+          acc.arguments.merge(fnArgs);
           if (typeof tc.thought_signature === "string")
             acc.thoughtSignature = tc.thought_signature;
           toolAcc.set(index, acc);
@@ -1059,8 +1210,8 @@ async function consumeChatStream(stream, emit, onText) {
         for (const acc of toolAcc.values())
           if (acc.name) {
             name = acc.name;
-            chars = acc.arguments.length;
-            args = acc.arguments;
+            chars = acc.arguments.text.length;
+            args = acc.arguments.text;
           }
         if (name)
           emit({ type: "tool_partial", name, chars, args });
@@ -1074,7 +1225,7 @@ async function consumeChatStream(stream, emit, onText) {
   const toolCalls = [...toolAcc.entries()].sort((a, b) => a[0] - b[0]).map(([index, acc]) => ({
     id: acc.id || `call_${index}`,
     name: acc.name || "",
-    arguments: acc.arguments,
+    arguments: acc.arguments.text,
     ...acc.thoughtSignature ? { thoughtSignature: acc.thoughtSignature } : {}
   })).filter((tc) => tc.name);
   return { assistantText, toolCalls, finishReason, usage, model };
@@ -9002,5 +9153,5 @@ export {
   runAgent
 };
 
-//# debugId=DE99DB1E7E1B323864756E2164756E21
+//# debugId=38421FF3A1FA4A7264756E2164756E21
 //# sourceMappingURL=dev-host-api.js.map
