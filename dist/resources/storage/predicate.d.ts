@@ -1,4 +1,4 @@
-import type { BackendWhere, OrderType, Predicate, SortOrder } from "./types.js";
+import type { BackendWhere, OrderType, Predicate } from "./types.js";
 /** The one metadata field `match` (full-text) may target — the only field the
  * server derives its generated tsvector column from. */
 export declare const SEARCH_TEXT_FIELD = "searchText";
@@ -43,5 +43,4 @@ export declare function decodeCursor(token: string): Cursor;
 export declare function cursorForRow(orderValue: unknown, id: string): string;
 /** Clamp a requested page size the way the server does. */
 export declare function clampPage(raw: number | undefined): number;
-export type { SortOrder };
 //# sourceMappingURL=predicate.d.ts.map

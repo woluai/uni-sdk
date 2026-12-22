@@ -1,4 +1,4 @@
-import type { McpCallResult, McpToolDef } from "./_internal/toolServer.js";
+import { type McpCallResult, type McpToolDef } from "./_internal/toolServer.js";
 import type { LocalAgentDirListing } from "./dirListing.js";
 import { type RelayHost } from "./relayClient.js";
 export type Lane = "claude-code" | "cursor";

@@ -12,7 +12,7 @@ export declare class MemoryBackend implements StorageBackend {
     /** Local grant table shared with any SDK that injects this same backend. */
     readonly grants: MemoryGrantStore;
     private readonly objects;
-    private readonly blobs;
+    /** Record key → version → snapshot. */
     private readonly versions;
     constructor(opts?: MemoryBackendOptions);
     available(): boolean;

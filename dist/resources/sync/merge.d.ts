@@ -1,7 +1,7 @@
 /**
- * Shallow-merge `patch` over `base`. A JSON `null` value REMOVES that key (the
- * documented delete-a-field convention); any other value overwrites. `base` is
- * not mutated.
+ * The metadata a write leaves behind. `replace` swaps it wholesale; otherwise
+ * `patch` is shallow-merged over `current`, where a JSON `null` value REMOVES
+ * that key (the documented delete-a-field convention). `current` is not mutated.
  */
-export declare function mergePatch(base: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown>;
+export declare function nextMetadata(current: Record<string, unknown> | undefined, replace: Record<string, unknown> | undefined, patch: Record<string, unknown> | undefined): Record<string, unknown>;
 //# sourceMappingURL=merge.d.ts.map

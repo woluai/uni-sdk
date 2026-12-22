@@ -68,8 +68,6 @@ export declare function splitVariant(id: string): {
 };
 /** Which configured family an id belongs to (by token match), or null. */
 export declare function familyOf(id: string, families?: readonly string[]): string | null;
-/** `cursor-grok-4.6-xhigh-fast` → `cursor-grok-4.6`; `kimi-k2.7-code` stays. */
-export declare function baseModelId(id: string): string;
 /**
  * Reduce a full roster to one entry per family in CURSOR_FAMILIES order (plus
  * `auto`, kept first when present): latest version, canonical variant.

@@ -27,11 +27,7 @@ function isIdempotent(method, explicit) {
   return IDEMPOTENT_METHODS.has(method.toUpperCase());
 }
 function isRetryableStatus(status) {
-  if (status === 408 || status === 429)
-    return true;
-  if (status >= 500 && status < 600)
-    return true;
-  return false;
+  return status === 408 || status === 429 || status >= 500 && status < 600;
 }
 function parseRetryAfterValue(v) {
   if (!v)
@@ -72,19 +68,13 @@ function delay(ms, signal) {
       resolve();
       return;
     }
-    let onAbort;
-    const t = setTimeout(() => {
-      if (signal && onAbort)
-        signal.removeEventListener("abort", onAbort);
+    const done = () => {
+      clearTimeout(t);
+      signal?.removeEventListener("abort", done);
       resolve();
-    }, ms);
-    if (signal) {
-      onAbort = () => {
-        clearTimeout(t);
-        resolve();
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
+    };
+    const t = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
   });
 }
 function isNetworkErrorRetryable(err) {
@@ -175,9 +165,8 @@ class DeprecatedModelError extends UnifiedAIError {
     this.name = "DeprecatedModelError";
   }
 }
-function parseRetryAfter(headers) {
-  const ms = parseRetryAfterValue(headers?.["retry-after"]);
-  return ms === undefined ? undefined : Math.ceil(ms / 1000);
+function fields(body) {
+  return body && typeof body === "object" ? body : {};
 }
 
 class RateLimitError extends UnifiedAIError {
@@ -185,7 +174,8 @@ class RateLimitError extends UnifiedAIError {
   constructor(message, status, body, headers) {
     super("rate_limited", message, status, body, headers);
     this.name = "RateLimitError";
-    this.retryAfter = parseRetryAfter(headers);
+    const ms = parseRetryAfterValue(headers?.["retry-after"]);
+    this.retryAfter = ms === undefined ? undefined : Math.ceil(ms / 1000);
   }
 }
 
@@ -211,9 +201,9 @@ class PlanRequiredError extends UnifiedAIError {
   constructor(message, status, body, headers) {
     super("plan_required", message, status, body, headers);
     this.name = "PlanRequiredError";
-    const parsed = parsePlanRequiredFields(body);
-    this.requiredPlan = parsed.requiredPlan;
-    this.currentPlanId = parsed.currentPlanId;
+    const { required_plan: plan, current_plan_id: planId } = fields(body);
+    this.requiredPlan = typeof plan === "string" && plan ? plan : "Pro";
+    this.currentPlanId = typeof planId === "number" && Number.isFinite(planId) ? planId : undefined;
   }
 }
 
@@ -223,64 +213,24 @@ class ServerError extends UnifiedAIError {
     this.name = "ServerError";
   }
 }
-function parsePlanRequiredFields(body) {
-  let requiredPlan = "Pro";
-  let currentPlanId;
-  if (body && typeof body === "object") {
-    const obj = body;
-    if (typeof obj.required_plan === "string" && obj.required_plan) {
-      requiredPlan = obj.required_plan;
-    }
-    if (typeof obj.current_plan_id === "number" && Number.isFinite(obj.current_plan_id)) {
-      currentPlanId = obj.current_plan_id;
-    }
-  }
-  return { requiredPlan, currentPlanId };
-}
 function isPlanRequiredBody(body) {
-  if (!body || typeof body !== "object")
-    return false;
-  return body.code === "plan_required";
+  return fields(body).code === "plan_required";
 }
 var NOT_GRANTED_CODES = new Set(["storage_not_granted", "sync_not_granted", "fs_not_granted"]);
-function notGrantedCodeFromBody(body) {
-  if (!body || typeof body !== "object")
-    return;
-  const code = body.code;
-  if (typeof code === "string" && NOT_GRANTED_CODES.has(code)) {
-    return code;
-  }
-  return;
-}
 function parseUsageFields(body) {
-  let periodCost;
-  let limit;
-  let resetAt;
-  if (body && typeof body === "object") {
-    const obj = body;
-    if (typeof obj.period_cost === "number")
-      periodCost = obj.period_cost;
-    if (typeof obj.limit === "number")
-      limit = obj.limit;
-    if (typeof obj.reset_at === "string")
-      resetAt = obj.reset_at;
-    const msg = typeof obj.message === "string" ? obj.message : undefined;
-    if (msg && (periodCost === undefined || limit === undefined)) {
-      const m = msg.match(/Window\s+cost:\s*\$([0-9]+(?:\.[0-9]+)?)\s*\/\s*\$([0-9]+(?:\.[0-9]+)?)/i);
-      if (m) {
-        if (periodCost === undefined)
-          periodCost = Number(m[1]);
-        if (limit === undefined)
-          limit = Number(m[2]);
-      }
-    }
+  const obj = fields(body);
+  let periodCost = typeof obj.period_cost === "number" ? obj.period_cost : undefined;
+  let limit = typeof obj.limit === "number" ? obj.limit : undefined;
+  const resetAt = typeof obj.reset_at === "string" ? obj.reset_at : undefined;
+  const m = typeof obj.message === "string" ? obj.message.match(/Window\s+cost:\s*\$([0-9]+(?:\.[0-9]+)?)\s*\/\s*\$([0-9]+(?:\.[0-9]+)?)/i) : null;
+  if (m) {
+    periodCost ??= Number(m[1]);
+    limit ??= Number(m[2]);
   }
   return { periodCost, limit, resetAt };
 }
 function isUsageLimitBody(body) {
-  if (!body || typeof body !== "object")
-    return false;
-  const obj = body;
+  const obj = fields(body);
   if (obj.code === "usage_limit_exceeded")
     return true;
   if (typeof obj.period_cost === "number" && typeof obj.limit === "number")
@@ -289,11 +239,6 @@ function isUsageLimitBody(body) {
     return true;
   }
   return false;
-}
-function isDeprecatedModelBody(body) {
-  if (!body || typeof body !== "object")
-    return false;
-  return body.code === "model_deprecated";
 }
 function httpErrorCodeFromStatus(status) {
   if (status === 400)
@@ -320,15 +265,15 @@ function planRequiredError(currentPlanId = 0, requiredPlan = "Pro") {
   return new PlanRequiredError(body.message, 403, body);
 }
 function buildHttpError(message, status, body, headers) {
-  if (isDeprecatedModelBody(body)) {
+  const { code } = fields(body);
+  if (code === "model_deprecated") {
     return new DeprecatedModelError(message, status, body, headers);
   }
   if (isPlanRequiredBody(body)) {
     return new PlanRequiredError(message, status, body, headers);
   }
-  const notGranted = notGrantedCodeFromBody(body);
-  if (notGranted) {
-    return new ForbiddenError(message, status, body, headers, notGranted);
+  if (typeof code === "string" && NOT_GRANTED_CODES.has(code)) {
+    return new ForbiddenError(message, status, body, headers, code);
   }
   if (status === 400)
     return new BadRequestError(message, status, body, headers);
@@ -548,20 +493,18 @@ async function* parseSSE(body) {
       const { value, done } = await reader.read();
       if (done) {
         buffer += decoder.decode();
-        const tail = flush(buffer);
+        const tail = parseFrame(buffer);
         if (tail)
           yield tail;
         return;
       }
       buffer += decoder.decode(value, { stream: true });
-      let sep = findFrameBoundary(buffer);
-      while (sep !== -1) {
+      for (let sep = findFrameBoundary(buffer);sep !== -1; sep = findFrameBoundary(buffer)) {
         const frame = buffer.slice(0, sep);
         buffer = buffer.slice(sep + (buffer[sep] === "\r" ? 4 : 2));
         const msg = parseFrame(frame);
         if (msg)
           yield msg;
-        sep = findFrameBoundary(buffer);
       }
     }
   } finally {
@@ -582,11 +525,6 @@ function findFrameBoundary(buf) {
   if (b === -1)
     return a;
   return Math.min(a, b);
-}
-function flush(buf) {
-  if (!buf.trim())
-    return null;
-  return parseFrame(buf);
 }
 function parseFrame(raw) {
   const lines = raw.split(/\r?\n/);
@@ -621,7 +559,13 @@ function parseFrame(raw) {
 // src/core/_internal/http-errors.ts
 var MAX_ERROR_BODY_CHARS = 400;
 function clip(s) {
-  return s.length > MAX_ERROR_BODY_CHARS ? s.slice(0, MAX_ERROR_BODY_CHARS) : s;
+  return s.slice(0, MAX_ERROR_BODY_CHARS);
+}
+function joinedMessages(list, key) {
+  if (!Array.isArray(list))
+    return;
+  const msgs = list.map((item) => item && typeof item === "object" ? item[key] : undefined).filter((m) => typeof m === "string" && m.length > 0);
+  return msgs.length > 0 ? clip(msgs.join("; ")) : undefined;
 }
 function formatBody(body) {
   if (body === undefined || body === null)
@@ -655,18 +599,7 @@ function extractServerMessage(body) {
   const detail = obj.detail;
   if (typeof detail === "string" && detail)
     return clip(detail);
-  if (Array.isArray(detail) && detail.length > 0) {
-    const msgs = detail.map((d) => d && typeof d === "object" ? d.msg : undefined).filter((m) => typeof m === "string" && m.length > 0);
-    if (msgs.length > 0)
-      return clip(msgs.join("; "));
-  }
-  const errors = obj.errors;
-  if (Array.isArray(errors) && errors.length > 0) {
-    const msgs = errors.map((e) => e && typeof e === "object" ? e.message : undefined).filter((m) => typeof m === "string" && m.length > 0);
-    if (msgs.length > 0)
-      return clip(msgs.join("; "));
-  }
-  return;
+  return joinedMessages(detail, "msg") ?? joinedMessages(obj.errors, "message");
 }
 function httpErrorMessage(verb, path, status, body) {
   const base = `${verb} to ${path} returned ${status}`;
@@ -739,6 +672,33 @@ function createSSEStream(config) {
   return new StreamClass(iter, controller, config.usage);
 }
 
+// src/resources/_internal/generation.ts
+function generationPost(core, params) {
+  return {
+    method: "POST",
+    body: { ...params, compression: params.compression ?? core.defaultCompression }
+  };
+}
+function frameType(parsed, eventName) {
+  return eventName ?? (typeof parsed.type === "string" ? parsed.type : undefined);
+}
+function streamUsage(input, output, total) {
+  const input_tokens = input ?? 0;
+  const output_tokens = output ?? 0;
+  return { input_tokens, output_tokens, total_tokens: total ?? input_tokens + output_tokens };
+}
+
+// src/resources/_internal/request.ts
+function withSignal(req, signal) {
+  return signal ? { ...req, signal } : req;
+}
+function appendDefined(form, params, keys) {
+  for (const key of keys) {
+    if (params[key] !== undefined)
+      form.append(key, String(params[key]));
+  }
+}
+
 // src/resources/chat.ts
 class ChatCompletions {
   client;
@@ -749,12 +709,7 @@ class ChatCompletions {
     if (params.stream) {
       return this.createStream(params, options);
     }
-    const req = {
-      method: "POST",
-      body: { ...params, compression: params.compression ?? this.client.defaultCompression }
-    };
-    if (options.signal)
-      req.signal = options.signal;
+    const req = withSignal(generationPost(this.client, params), options.signal);
     if (options.headers)
       req.headers = options.headers;
     return this.client.request("/api/v1/chat/completions", req);
@@ -778,11 +733,7 @@ class ChatCompletions {
         const u = chunk.usage;
         if (!u)
           return null;
-        return {
-          input_tokens: u.prompt_tokens ?? 0,
-          output_tokens: u.completion_tokens ?? 0,
-          total_tokens: u.total_tokens ?? (u.prompt_tokens ?? 0) + (u.completion_tokens ?? 0)
-        };
+        return streamUsage(u.prompt_tokens, u.completion_tokens, u.total_tokens);
       }
     });
   }
@@ -793,6 +744,40 @@ class Chat {
   constructor(client) {
     this.completions = new ChatCompletions(client);
   }
+}
+
+// src/resources/agent/_internal/tool.ts
+function errText(e) {
+  return e instanceof Error ? e.message : String(e);
+}
+function failed(e) {
+  return { content: errText(e), isError: true };
+}
+function tool(name, description, parameters, execute) {
+  return { definition: { type: "function", function: { name, description, parameters } }, execute };
+}
+function attempt(run) {
+  return (input, signal) => {
+    try {
+      const out = run(input, signal);
+      return out instanceof Promise ? out.catch(failed) : out;
+    } catch (e) {
+      return failed(e);
+    }
+  };
+}
+function objectArg(value) {
+  return value && typeof value === "object" ? value : undefined;
+}
+function allowlist(collections) {
+  const allowed = collections ? new Set(collections) : null;
+  return (name) => {
+    const collection = String(name ?? "");
+    if (allowed && !allowed.has(collection)) {
+      throw new Error(`collection "${collection}" is not in the tool allowlist`);
+    }
+    return collection;
+  };
 }
 
 // src/resources/agent/tool-arguments.ts
@@ -1103,17 +1088,11 @@ async function consumeChatStream(stream, emit, onText) {
             acc.thoughtSignature = tc.thought_signature;
           toolAcc.set(index, acc);
         }
-        let name = "";
-        let chars = 0;
-        let args = "";
-        for (const acc of toolAcc.values())
-          if (acc.name) {
-            name = acc.name;
-            chars = acc.arguments.text.length;
-            args = acc.arguments.text;
-          }
-        if (name)
-          emit({ type: "tool_partial", name, chars, args });
+        const live = [...toolAcc.values()].findLast((acc) => acc.name);
+        if (live?.name) {
+          const { text } = live.arguments;
+          emit({ type: "tool_partial", name: live.name, chars: text.length, args: text });
+        }
       }
     }
     if (choice?.finish_reason)
@@ -1149,16 +1128,17 @@ class Agent {
     let resolvedModel;
     let lastFinishReason = null;
     let usageTotal;
+    const finish = (outcome) => ({
+      ...outcome,
+      ...resolvedModel ? { model: resolvedModel } : {},
+      ...usageTotal ? { usage: usageTotal } : {},
+      producedOutput,
+      messages
+    });
+    const canceled = () => finish({ ok: false, canceled: true });
     for (let step = 0;step < maxSteps; step++) {
       if (signal.aborted)
-        return {
-          ok: false,
-          canceled: true,
-          ...resolvedModel ? { model: resolvedModel } : {},
-          ...usageTotal ? { usage: usageTotal } : {},
-          producedOutput,
-          messages
-        };
+        return canceled();
       const steered = options.steer?.();
       if (steered?.length)
         messages.push(...steered);
@@ -1179,23 +1159,8 @@ class Agent {
         });
       } catch (err) {
         if (signal.aborted)
-          return {
-            ok: false,
-            canceled: true,
-            ...resolvedModel ? { model: resolvedModel } : {},
-            ...usageTotal ? { usage: usageTotal } : {},
-            producedOutput,
-            messages
-          };
-        return {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-          ...errorDetail(err),
-          ...resolvedModel ? { model: resolvedModel } : {},
-          ...usageTotal ? { usage: usageTotal } : {},
-          producedOutput,
-          messages
-        };
+          return canceled();
+        return finish({ ok: false, error: errText(err), ...errorDetail(err) });
       }
       if (turn.model)
         resolvedModel = turn.model;
@@ -1233,35 +1198,20 @@ class Agent {
       messages.push(assistantMessage);
       if (turn.toolCalls.length === 0 || turn.finishReason !== "tool_calls") {
         if (turn.finishReason === "length" && !turn.assistantText.trim()) {
-          return {
+          return finish({
             ok: false,
             error: "The model's reply was cut off at the output-token limit before it produced any result — it likely spent the budget on internal reasoning. Retry, or switch to a different (non-reasoning) model.",
-            errorCode: "response_truncated",
-            ...resolvedModel ? { model: resolvedModel } : {},
-            ...usageTotal ? { usage: usageTotal } : {},
-            producedOutput,
-            messages
-          };
+            errorCode: "response_truncated"
+          });
         }
-        return {
+        return finish({
           ok: true,
-          ...resolvedModel ? { model: resolvedModel } : {},
-          ...usageTotal ? { usage: usageTotal } : {},
-          ...lastFinishReason ? { finishReason: lastFinishReason } : {},
-          producedOutput,
-          messages
-        };
+          ...lastFinishReason ? { finishReason: lastFinishReason } : {}
+        });
       }
       for (const tc of turn.toolCalls) {
         if (signal.aborted)
-          return {
-            ok: false,
-            canceled: true,
-            ...resolvedModel ? { model: resolvedModel } : {},
-            ...usageTotal ? { usage: usageTotal } : {},
-            producedOutput,
-            messages
-          };
+          return canceled();
         const input = parseToolArguments(tc.arguments);
         producedOutput = true;
         emit({ type: "tool_use", id: tc.id, name: tc.name, input, raw: tc.arguments });
@@ -1274,7 +1224,7 @@ class Agent {
             const r = await spec.execute(input, signal);
             result = { content: r.content, isError: r.isError === true };
           } catch (err) {
-            result = { content: err instanceof Error ? err.message : String(err), isError: true };
+            result = { content: errText(err), isError: true };
           }
         }
         emit({
@@ -1286,124 +1236,53 @@ class Agent {
         messages.push({ role: "tool", tool_call_id: tc.id, content: result.content });
       }
     }
-    if (producedOutput)
-      return {
+    if (producedOutput) {
+      return finish({
         ok: true,
-        ...resolvedModel ? { model: resolvedModel } : {},
-        ...lastFinishReason ? { finishReason: lastFinishReason } : {},
-        ...usageTotal ? { usage: usageTotal } : {},
-        producedOutput,
-        messages
-      };
-    return {
-      ok: false,
-      error: "Reached the tool-call limit without output.",
-      ...resolvedModel ? { model: resolvedModel } : {},
-      ...usageTotal ? { usage: usageTotal } : {},
-      producedOutput,
-      messages
-    };
+        ...lastFinishReason ? { finishReason: lastFinishReason } : {}
+      });
+    }
+    return finish({ ok: false, error: "Reached the tool-call limit without output." });
   }
 }
 // src/resources/agent/fs-tools.ts
-function errText(e) {
-  return e instanceof Error ? e.message : String(e);
-}
 function fsTools(ns) {
   return [
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "write_file",
-          description: "Create or overwrite a file in the project directory.",
-          parameters: {
-            type: "object",
-            properties: {
-              path: { type: "string", description: "Project-relative file path." },
-              content: { type: "string", description: "Full file contents." }
-            },
-            required: ["path", "content"]
-          }
-        }
+    tool("write_file", "Create or overwrite a file in the project directory.", {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Project-relative file path." },
+        content: { type: "string", description: "Full file contents." }
       },
-      async execute(input) {
-        const path = String(input.path ?? "");
-        try {
-          await ns.write(path, String(input.content ?? ""));
-          return { content: `Wrote ${path}` };
-        } catch (e) {
-          return { content: errText(e), isError: true };
-        }
-      }
-    },
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "read_file",
-          description: "Read a file from the project directory.",
-          parameters: {
-            type: "object",
-            properties: { path: { type: "string", description: "Project-relative file path." } },
-            required: ["path"]
-          }
-        }
+      required: ["path", "content"]
+    }, attempt(async (input) => {
+      const path = String(input.path ?? "");
+      await ns.write(path, String(input.content ?? ""));
+      return { content: `Wrote ${path}` };
+    })),
+    tool("read_file", "Read a file from the project directory.", {
+      type: "object",
+      properties: { path: { type: "string", description: "Project-relative file path." } },
+      required: ["path"]
+    }, attempt(async (input) => ({ content: await ns.read(String(input.path ?? "")) }))),
+    tool("edit_file", "Replace one exact, unique occurrence of a string in a file.", {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        old_string: { type: "string" },
+        new_string: { type: "string" }
       },
-      async execute(input) {
-        try {
-          return { content: await ns.read(String(input.path ?? "")) };
-        } catch (e) {
-          return { content: errText(e), isError: true };
-        }
-      }
-    },
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "edit_file",
-          description: "Replace one exact, unique occurrence of a string in a file.",
-          parameters: {
-            type: "object",
-            properties: {
-              path: { type: "string" },
-              old_string: { type: "string" },
-              new_string: { type: "string" }
-            },
-            required: ["path", "old_string", "new_string"]
-          }
-        }
-      },
-      async execute(input) {
-        const path = String(input.path ?? "");
-        try {
-          await ns.edit(path, String(input.old_string ?? ""), String(input.new_string ?? ""));
-          return { content: `Edited ${path}` };
-        } catch (e) {
-          return { content: errText(e), isError: true };
-        }
-      }
-    },
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "list_files",
-          description: "List files in the project directory.",
-          parameters: { type: "object", properties: {} }
-        }
-      },
-      async execute() {
-        try {
-          const entries = await ns.list();
-          return { content: entries.length ? entries.map((e) => e.path).join(`
+      required: ["path", "old_string", "new_string"]
+    }, attempt(async (input) => {
+      const path = String(input.path ?? "");
+      await ns.edit(path, String(input.old_string ?? ""), String(input.new_string ?? ""));
+      return { content: `Edited ${path}` };
+    })),
+    tool("list_files", "List files in the project directory.", { type: "object", properties: {} }, attempt(async () => {
+      const entries = await ns.list();
+      return { content: entries.length ? entries.map((e) => e.path).join(`
 `) : "(empty)" };
-        } catch (e) {
-          return { content: errText(e), isError: true };
-        }
-      }
-    }
+    }))
   ];
 }
 // src/resources/agent/_internal/ddg-search.ts
@@ -1417,8 +1296,9 @@ function stripTags(s) {
 function parseDdgHtml(html, maxResults) {
   const hits = [];
   const linkRe = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  let match = linkRe.exec(html);
-  while (match !== null && hits.length < maxResults) {
+  for (const match of html.matchAll(linkRe)) {
+    if (hits.length >= maxResults)
+      break;
     let href = decodeBasicEntities(match[1] ?? "");
     const title = stripTags(match[2] ?? "");
     try {
@@ -1429,15 +1309,12 @@ function parseDdgHtml(html, maxResults) {
       else
         href = u.href;
     } catch {}
-    if (!href || !title) {
-      match = linkRe.exec(html);
+    if (!href || !title)
       continue;
-    }
     const window = html.slice(match.index, match.index + 2500);
     const snipMatch = /class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|td|div)/i.exec(window);
     const snippet = snipMatch ? stripTags(snipMatch[1] ?? "") : "";
     hits.push({ title, url: href, snippet });
-    match = linkRe.exec(html);
   }
   return hits;
 }
@@ -1505,13 +1382,12 @@ function htmlToText(html, maxChars = 64000) {
   s = s.replace(/\n{3,}/g, `
 
 `);
-  s = s.trim();
-  if (s.length > maxChars) {
-    return `${s.slice(0, maxChars)}
+  return truncateText(s.trim(), maxChars);
+}
+function truncateText(s, maxChars) {
+  return s.length > maxChars ? `${s.slice(0, maxChars)}
 
-[truncated at ${maxChars} characters]`;
-  }
-  return s;
+[truncated at ${maxChars} characters]` : s;
 }
 
 // src/resources/agent/_internal/html-meta.ts
@@ -1523,9 +1399,6 @@ function attr(tag, name) {
   if (raw == null || raw === "")
     return;
   return decodeEntities(raw.trim());
-}
-function relTokens(rel) {
-  return (rel ?? "").toLowerCase().split(/\s+/).filter(Boolean);
 }
 function resolveUrl(href, baseUrl) {
   if (!href || href.startsWith("data:"))
@@ -1565,10 +1438,7 @@ function extractHtmlMeta(html, baseUrl) {
   let ogTitle;
   let ogLogo;
   let bestIcon;
-  const metaRe = /<meta\b[^>]*>/gi;
-  let meta = metaRe.exec(head);
-  while (meta) {
-    const tag = meta[0];
+  for (const [tag] of head.matchAll(/<meta\b[^>]*>/gi)) {
     const prop = (attr(tag, "property") ?? attr(tag, "name") ?? "").toLowerCase();
     const content = attr(tag, "content");
     if (content) {
@@ -1577,19 +1447,14 @@ function extractHtmlMeta(html, baseUrl) {
       if (prop === "og:logo")
         ogLogo = content;
     }
-    meta = metaRe.exec(head);
   }
-  const linkRe = /<link\b[^>]*>/gi;
-  let link = linkRe.exec(head);
-  while (link) {
-    const tag = link[0];
-    const rel = relTokens(attr(tag, "rel"));
+  for (const [tag] of head.matchAll(/<link\b[^>]*>/gi)) {
+    const rel = (attr(tag, "rel") ?? "").toLowerCase().split(/\s+/).filter(Boolean);
     const href = attr(tag, "href");
     const rank = iconRank(rel, attr(tag, "type"));
     if (href && rank > 0 && (!bestIcon || rank > bestIcon.rank)) {
       bestIcon = { href, rank };
     }
-    link = linkRe.exec(head);
   }
   const iconHref = bestIcon?.href ?? ogLogo;
   const icon = iconHref ? resolveUrl(iconHref, baseUrl) : undefined;
@@ -1706,9 +1571,6 @@ var DEFAULT_TIMEOUT_MS = 1e4;
 var DEFAULT_MAX_RESULTS = 5;
 var DEFAULT_MAX_FETCH_CHARS = 64000;
 var DEFAULT_MAX_FETCH_BYTES = 512000;
-function errText2(e) {
-  return e instanceof Error ? e.message : String(e);
-}
 function formatHits(hits) {
   if (hits.length === 0)
     return "No results.";
@@ -1721,25 +1583,22 @@ function formatHits(hits) {
 
 `);
 }
-function withTimeout(signal, timeoutMs) {
+async function withTimeout(signal, timeoutMs, work) {
   const ctrl = new AbortController;
   const onAbort = () => ctrl.abort(signal?.reason);
-  if (signal) {
-    if (signal.aborted) {
-      ctrl.abort(signal.reason);
-      return { signal: ctrl.signal, clear: () => {} };
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
+  let timer;
+  if (signal?.aborted)
+    onAbort();
+  else {
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => ctrl.abort(new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs);
   }
-  const timer = setTimeout(() => ctrl.abort(new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs);
-  return {
-    signal: ctrl.signal,
-    clear: () => {
-      clearTimeout(timer);
-      if (signal)
-        signal.removeEventListener("abort", onAbort);
-    }
-  };
+  try {
+    return await work(ctrl.signal);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 function webTools(options = {}) {
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
@@ -1747,146 +1606,104 @@ function webTools(options = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxFetchChars = options.maxFetchChars ?? DEFAULT_MAX_FETCH_CHARS;
   return [
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "web_search",
-          description: "Search the public web (DuckDuckGo). Returns numbered titles, URLs, and snippets. Use web_fetch on a promising URL to read the full page.",
-          parameters: {
-            type: "object",
-            properties: {
-              query: { type: "string", description: "Search query." },
-              maxResults: {
-                type: "number",
-                description: `Max results to return (default ${DEFAULT_MAX_RESULTS}, max 10).`
-              }
-            },
-            required: ["query"]
-          }
+    tool("web_search", "Search the public web (DuckDuckGo). Returns numbered titles, URLs, and snippets. Use web_fetch on a promising URL to read the full page.", {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query." },
+        maxResults: {
+          type: "number",
+          description: `Max results to return (default ${DEFAULT_MAX_RESULTS}, max 10).`
         }
       },
-      async execute(input, signal) {
-        const query = String(input.query ?? "").trim();
-        if (!query)
-          return { content: "query is required", isError: true };
-        let maxResults = DEFAULT_MAX_RESULTS;
-        if (typeof input.maxResults === "number" && Number.isFinite(input.maxResults)) {
-          maxResults = Math.min(10, Math.max(1, Math.floor(input.maxResults)));
-        }
-        const { signal: timed, clear } = withTimeout(signal, timeoutMs);
-        try {
-          const hits = await search.search(query, { maxResults, signal: timed });
-          return { content: formatHits(hits) };
-        } catch (e) {
-          if (timed.aborted && !signal.aborted) {
-            return { content: errText2(e), isError: true };
-          }
-          return { content: errText2(e), isError: true };
-        } finally {
-          clear();
-        }
+      required: ["query"]
+    }, attempt(async (input, signal) => {
+      const query = String(input.query ?? "").trim();
+      if (!query)
+        return { content: "query is required", isError: true };
+      let maxResults = DEFAULT_MAX_RESULTS;
+      if (typeof input.maxResults === "number" && Number.isFinite(input.maxResults)) {
+        maxResults = Math.min(10, Math.max(1, Math.floor(input.maxResults)));
       }
-    },
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "web_fetch",
-          description: "Fetch a public http(s) URL and return readable text (HTML stripped, truncated). Private/metadata hosts are blocked. Prefer URLs from web_search.",
-          parameters: {
-            type: "object",
-            properties: {
-              url: { type: "string", description: "Absolute http(s) URL to fetch." }
-            },
-            required: ["url"]
-          }
-        }
+      return withTimeout(signal, timeoutMs, async (timed) => ({
+        content: formatHits(await search.search(query, { maxResults, signal: timed }))
+      }));
+    })),
+    tool("web_fetch", "Fetch a public http(s) URL and return readable text (HTML stripped, truncated). Private/metadata hosts are blocked. Prefer URLs from web_search.", {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Absolute http(s) URL to fetch." }
       },
-      async execute(input, signal) {
-        const raw = String(input.url ?? "").trim();
-        const checked = assertSafeFetchUrl(raw);
-        if (!checked.ok)
-          return { content: checked.error, isError: true };
-        const { signal: timed, clear } = withTimeout(signal, timeoutMs);
-        try {
-          let current = checked.url;
-          let res = null;
-          for (let hop = 0;hop < 5; hop++) {
-            res = await fetchImpl(current.href, {
-              method: "GET",
-              redirect: "manual",
-              signal: timed,
-              headers: {
-                "user-agent": "UnifiedAI-SDK/0.2 (agent web_fetch)",
-                accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"
-              }
-            });
-            if (res.status >= 300 && res.status < 400) {
-              const loc = res.headers.get("location");
-              if (!loc) {
-                return { content: `Redirect without Location (HTTP ${res.status})`, isError: true };
-              }
-              let next;
-              try {
-                next = new URL(loc, current);
-              } catch {
-                return { content: `Invalid redirect Location: ${loc}`, isError: true };
-              }
-              const recheck = assertSafeFetchUrl(next.href);
-              if (!recheck.ok)
-                return { content: recheck.error, isError: true };
-              if (isPrivateOrMetadataHost(recheck.url.hostname)) {
-                return {
-                  content: `Blocked redirect host: ${recheck.url.hostname}`,
-                  isError: true
-                };
-              }
-              current = recheck.url;
-              continue;
+      required: ["url"]
+    }, attempt(async (input, signal) => {
+      const raw = String(input.url ?? "").trim();
+      const checked = assertSafeFetchUrl(raw);
+      if (!checked.ok)
+        return { content: checked.error, isError: true };
+      return withTimeout(signal, timeoutMs, async (timed) => {
+        let current = checked.url;
+        let res = null;
+        for (let hop = 0;hop < 5; hop++) {
+          res = await fetchImpl(current.href, {
+            method: "GET",
+            redirect: "manual",
+            signal: timed,
+            headers: {
+              "user-agent": "UnifiedAI-SDK/0.2 (agent web_fetch)",
+              accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"
             }
-            break;
+          });
+          if (res.status >= 300 && res.status < 400) {
+            const loc = res.headers.get("location");
+            if (!loc) {
+              return { content: `Redirect without Location (HTTP ${res.status})`, isError: true };
+            }
+            let next;
+            try {
+              next = new URL(loc, current);
+            } catch {
+              return { content: `Invalid redirect Location: ${loc}`, isError: true };
+            }
+            const recheck = assertSafeFetchUrl(next.href);
+            if (!recheck.ok)
+              return { content: recheck.error, isError: true };
+            if (isPrivateOrMetadataHost(recheck.url.hostname)) {
+              return {
+                content: `Blocked redirect host: ${recheck.url.hostname}`,
+                isError: true
+              };
+            }
+            current = recheck.url;
+            continue;
           }
-          if (!res)
-            return { content: "Fetch failed", isError: true };
-          if (!res.ok) {
-            return { content: `HTTP ${res.status} fetching ${current.href}`, isError: true };
-          }
-          const finalCheck = assertSafeFetchUrl(current.href);
-          if (!finalCheck.ok)
-            return { content: finalCheck.error, isError: true };
-          const buf = await readBodyCapped(res, DEFAULT_MAX_FETCH_BYTES, timed);
-          const ctype = (res.headers.get("content-type") ?? "").toLowerCase();
-          const isHtml = ctype.includes("html") || /^\s*</.test(buf);
-          const meta = isHtml ? extractHtmlMeta(buf, current.href) : {};
-          let text;
-          if (isHtml) {
-            text = htmlToText(buf, maxFetchChars);
-          } else {
-            text = buf.length > maxFetchChars ? `${buf.slice(0, maxFetchChars)}
-
-[truncated at ${maxFetchChars} characters]` : buf;
-          }
-          if (!text.trim()) {
-            const header = formatFetchMeta(current.href, meta);
-            return { content: meta.title || meta.icon ? header : "(empty page)" };
-          }
-          return { content: `${formatFetchMeta(current.href, meta)}
+          break;
+        }
+        if (!res)
+          return { content: "Fetch failed", isError: true };
+        if (!res.ok) {
+          return { content: `HTTP ${res.status} fetching ${current.href}`, isError: true };
+        }
+        const finalCheck = assertSafeFetchUrl(current.href);
+        if (!finalCheck.ok)
+          return { content: finalCheck.error, isError: true };
+        const buf = await readBodyCapped(res, DEFAULT_MAX_FETCH_BYTES, timed);
+        const ctype = (res.headers.get("content-type") ?? "").toLowerCase();
+        const isHtml = ctype.includes("html") || /^\s*</.test(buf);
+        const meta = isHtml ? extractHtmlMeta(buf, current.href) : {};
+        const text = isHtml ? htmlToText(buf, maxFetchChars) : truncateText(buf, maxFetchChars);
+        const header = formatFetchMeta(current.href, meta);
+        if (!text.trim()) {
+          return { content: meta.title || meta.icon ? header : "(empty page)" };
+        }
+        return { content: `${header}
 
 ${text}` };
-        } catch (e) {
-          return { content: errText2(e), isError: true };
-        } finally {
-          clear();
-        }
-      }
-    }
+      });
+    }))
   ];
 }
 async function readBodyCapped(res, maxBytes, signal) {
   if (!res.body || typeof res.body.getReader !== "function") {
-    const t = await res.text();
-    return t.length > maxBytes ? t.slice(0, maxBytes) : t;
+    return (await res.text()).slice(0, maxBytes);
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder;
@@ -1904,13 +1721,11 @@ async function readBodyCapped(res, maxBytes, signal) {
       bytes += value.byteLength;
       out += decoder.decode(value, { stream: true });
       if (bytes >= maxBytes) {
-        out += decoder.decode();
         await reader.cancel().catch(() => {});
-        return out.slice(0, maxBytes);
+        break;
       }
     }
-    out += decoder.decode();
-    return out;
+    return (out + decoder.decode()).slice(0, maxBytes);
   } finally {
     try {
       reader.releaseLock();
@@ -1918,256 +1733,129 @@ async function readBodyCapped(res, maxBytes, signal) {
   }
 }
 // src/resources/agent/storage-tools.ts
-function errText3(e) {
-  return e instanceof Error ? e.message : String(e);
-}
-function asRecord(value) {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return value;
-  }
-  return { value };
-}
 function storageTools(ns, opts = {}) {
-  const allowed = opts.collections ? new Set(opts.collections) : null;
-  const write = opts.write === true;
-  const collection = (name) => {
-    if (allowed && !allowed.has(name)) {
-      throw new Error(`collection "${name}" is not in the tool allowlist`);
-    }
-    return ns.collection(name, { key: "id" });
-  };
+  const allowed = allowlist(opts.collections);
+  const collection = (name) => ns.collection(allowed(name), { key: "id" });
   const tools = [
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "storage_get",
-          description: "Get one record by collection and id from the bound namespace.",
-          parameters: {
-            type: "object",
-            properties: {
-              collection: { type: "string" },
-              id: { type: "string" }
-            },
-            required: ["collection", "id"]
-          }
-        }
+    tool("storage_get", "Get one record by collection and id from the bound namespace.", {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        id: { type: "string" }
       },
-      async execute(input) {
-        try {
-          const rec = await collection(String(input.collection ?? "")).get(String(input.id ?? ""));
-          return { content: rec ? JSON.stringify(rec) : "null" };
-        } catch (e) {
-          return { content: errText3(e), isError: true };
-        }
-      }
-    },
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "storage_query",
-          description: "List records in a collection. Optional equality `where` object.",
-          parameters: {
-            type: "object",
-            properties: {
-              collection: { type: "string" },
-              where: { type: "object", additionalProperties: true },
-              limit: { type: "number" }
-            },
-            required: ["collection"]
-          }
-        }
+      required: ["collection", "id"]
+    }, attempt(async (input) => {
+      const rec = await collection(input.collection).get(String(input.id ?? ""));
+      return { content: rec ? JSON.stringify(rec) : "null" };
+    })),
+    tool("storage_query", "List records in a collection. Optional equality `where` object.", {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        where: { type: "object", additionalProperties: true },
+        limit: { type: "number" }
       },
-      async execute(input) {
-        try {
-          const where = input.where && typeof input.where === "object" ? input.where : undefined;
-          const limit = typeof input.limit === "number" ? input.limit : undefined;
-          const rows = await collection(String(input.collection ?? "")).query({
-            ...where ? { where } : {},
-            ...limit !== undefined ? { limit } : {}
-          });
-          return { content: JSON.stringify(rows) };
-        } catch (e) {
-          return { content: errText3(e), isError: true };
-        }
-      }
-    }
+      required: ["collection"]
+    }, attempt(async (input) => {
+      const where = objectArg(input.where);
+      const limit = typeof input.limit === "number" ? input.limit : undefined;
+      const rows = await collection(input.collection).query({
+        ...where ? { where } : {},
+        ...limit !== undefined ? { limit } : {}
+      });
+      return { content: JSON.stringify(rows) };
+    }))
   ];
-  if (write) {
-    tools.push({
-      definition: {
-        type: "function",
-        function: {
-          name: "storage_put",
-          description: "Insert or replace a record. `record` must include an `id` string key.",
-          parameters: {
-            type: "object",
-            properties: {
-              collection: { type: "string" },
-              record: { type: "object", additionalProperties: true }
-            },
-            required: ["collection", "record"]
-          }
-        }
+  if (opts.write === true) {
+    tools.push(tool("storage_put", "Insert or replace a record. `record` must include an `id` string key.", {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        record: { type: "object", additionalProperties: true }
       },
-      async execute(input) {
-        try {
-          const record = asRecord(input.record);
-          if (!record.id) {
-            return { content: "record.id is required", isError: true };
-          }
-          const ref = await collection(String(input.collection ?? "")).put(record);
-          return { content: JSON.stringify(ref) };
-        } catch (e) {
-          return { content: errText3(e), isError: true };
-        }
+      required: ["collection", "record"]
+    }, attempt(async (input) => {
+      const record = objectArg(input.record);
+      if (!record || Array.isArray(record) || !record.id) {
+        return { content: "record.id is required", isError: true };
       }
-    }, {
-      definition: {
-        type: "function",
-        function: {
-          name: "storage_delete",
-          description: "Delete a record by collection and id.",
-          parameters: {
-            type: "object",
-            properties: {
-              collection: { type: "string" },
-              id: { type: "string" }
-            },
-            required: ["collection", "id"]
-          }
-        }
+      const ref = await collection(input.collection).put(record);
+      return { content: JSON.stringify(ref) };
+    })), tool("storage_delete", "Delete a record by collection and id.", {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        id: { type: "string" }
       },
-      async execute(input) {
-        try {
-          const deleted = await collection(String(input.collection ?? "")).delete(String(input.id ?? ""));
-          return { content: deleted ? "deleted" : "not found" };
-        } catch (e) {
-          return { content: errText3(e), isError: true };
-        }
-      }
-    });
+      required: ["collection", "id"]
+    }, attempt(async (input) => {
+      const deleted = await collection(input.collection).delete(String(input.id ?? ""));
+      return { content: deleted ? "deleted" : "not found" };
+    })));
   }
   return tools;
 }
 // src/resources/agent/sync-tools.ts
-function errText4(e) {
-  return e instanceof Error ? e.message : String(e);
-}
 function syncTools(ws, ns, opts = {}) {
-  const allowed = opts.collections ? new Set(opts.collections) : null;
-  const write = opts.write === true;
-  const check = (collection) => {
-    if (allowed && !allowed.has(collection)) {
-      throw new Error(`collection "${collection}" is not in the tool allowlist`);
-    }
-  };
+  const allowed = allowlist(opts.collections);
   const tools = [
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "sync_get",
-          description: "Get one live sync record by collection and id.",
-          parameters: {
-            type: "object",
-            properties: {
-              collection: { type: "string" },
-              id: { type: "string" }
-            },
-            required: ["collection", "id"]
-          }
-        }
+    tool("sync_get", "Get one live sync record by collection and id.", {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        id: { type: "string" }
       },
-      execute(input) {
-        try {
-          const collection = String(input.collection ?? "");
-          check(collection);
-          const rec = ws.collection(ns, collection).get(String(input.id ?? ""));
-          return { content: rec ? JSON.stringify(rec.metadata) : "null" };
-        } catch (e) {
-          return { content: errText4(e), isError: true };
-        }
-      }
-    },
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "sync_list",
-          description: "List live records in a collection. Optional equality `where` object.",
-          parameters: {
-            type: "object",
-            properties: {
-              collection: { type: "string" },
-              where: { type: "object", additionalProperties: true }
-            },
-            required: ["collection"]
-          }
-        }
+      required: ["collection", "id"]
+    }, attempt((input) => {
+      const collection = allowed(input.collection);
+      const rec = ws.collection(ns, collection).get(String(input.id ?? ""));
+      return { content: rec ? JSON.stringify(rec.metadata) : "null" };
+    })),
+    tool("sync_list", "List live records in a collection. Optional equality `where` object.", {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        where: { type: "object", additionalProperties: true }
       },
-      execute(input) {
-        try {
-          const collection = String(input.collection ?? "");
-          check(collection);
-          const where = input.where && typeof input.where === "object" ? input.where : undefined;
-          const rows = ws.collection(ns, collection).list(where ? { where } : undefined).map((r) => ({ id: r.id, ...r.metadata }));
-          return { content: JSON.stringify(rows) };
-        } catch (e) {
-          return { content: errText4(e), isError: true };
-        }
-      }
-    }
+      required: ["collection"]
+    }, attempt((input) => {
+      const collection = allowed(input.collection);
+      const where = objectArg(input.where);
+      const rows = ws.collection(ns, collection).list(where ? { where } : undefined).map((r) => ({ id: r.id, ...r.metadata }));
+      return { content: JSON.stringify(rows) };
+    }))
   ];
-  if (write) {
-    tools.push({
-      definition: {
-        type: "function",
-        function: {
-          name: "sync_apply",
-          description: "Apply one mutation: pass exactly one of patch, replace (object), or delete (true).",
-          parameters: {
-            type: "object",
-            properties: {
-              collection: { type: "string" },
-              id: { type: "string" },
-              patch: { type: "object", additionalProperties: true },
-              replace: { type: "object", additionalProperties: true },
-              delete: { type: "boolean" }
-            },
-            required: ["collection", "id"]
-          }
-        }
+  if (opts.write === true) {
+    tools.push(tool("sync_apply", "Apply one mutation: pass exactly one of patch, replace (object), or delete (true).", {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        id: { type: "string" },
+        patch: { type: "object", additionalProperties: true },
+        replace: { type: "object", additionalProperties: true },
+        delete: { type: "boolean" }
       },
-      async execute(input) {
-        try {
-          const collection = String(input.collection ?? "");
-          check(collection);
-          const op = {
-            ns,
-            collection,
-            id: String(input.id ?? "")
-          };
-          if (input.delete === true)
-            op.delete = true;
-          else if (input.replace && typeof input.replace === "object") {
-            op.replace = input.replace;
-          } else if (input.patch && typeof input.patch === "object") {
-            op.patch = input.patch;
-          } else {
-            return {
-              content: "exactly one of patch, replace, or delete is required",
-              isError: true
-            };
-          }
-          const results = await ws.apply([op]);
-          return { content: JSON.stringify(results[0] ?? null) };
-        } catch (e) {
-          return { content: errText4(e), isError: true };
-        }
+      required: ["collection", "id"]
+    }, attempt(async (input) => {
+      const collection = allowed(input.collection);
+      const op = { ns, collection, id: String(input.id ?? "") };
+      const replace = objectArg(input.replace);
+      const patch = objectArg(input.patch);
+      if (input.delete === true)
+        op.delete = true;
+      else if (replace)
+        op.replace = replace;
+      else if (patch)
+        op.patch = patch;
+      else {
+        return {
+          content: "exactly one of patch, replace, or delete is required",
+          isError: true
+        };
       }
-    });
+      const results = await ws.apply([op]);
+      return { content: JSON.stringify(results[0] ?? null) };
+    })));
   }
   return tools;
 }
@@ -2185,9 +1873,7 @@ class Audio {
       body: params,
       acceptedContentTypes: ACCEPTED_AUDIO_TYPES
     };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.requestBinary("/api/v1/audio/speech", req).then((r) => ({
+    return this.client.requestBinary("/api/v1/audio/speech", withSignal(req, options.signal)).then((r) => ({
       audio: r.bytes,
       contentType: r.contentType
     }));
@@ -2262,10 +1948,7 @@ class Actions {
     return res.actions;
   }
   async list(appId) {
-    const req = { method: "GET" };
-    if (appId)
-      req.query = { appId };
-    const res = await this.client.request("/api/v1/registry/actions", req);
+    const res = await this.client.request("/api/v1/registry/actions", appId ? { method: "GET", query: { appId } } : { method: "GET" });
     return res.actions;
   }
   invoke(appId, actionId, args) {
@@ -2385,14 +2068,39 @@ function base64ToBytes(b64) {
   throw new Error("no base64 decoder available (neither Buffer nor atob)");
 }
 
+// src/resources/_internal/encode.ts
+function encodeContent(content) {
+  if (typeof content === "string") {
+    return { b64: bytesToBase64(new TextEncoder().encode(content)), encoding: "utf8" };
+  }
+  if (content instanceof Uint8Array)
+    return { b64: bytesToBase64(content), encoding: "binary" };
+  return { b64: bytesToBase64(new Uint8Array(content)), encoding: "arraybuffer" };
+}
+function encodeSnapshot(snapshot) {
+  const { b64, encoding } = encodeContent(snapshot.content);
+  return {
+    snapshotB64: b64,
+    snapshotEncoding: encoding,
+    ...snapshot.preview !== undefined ? { snapshotPreview: snapshot.preview } : {}
+  };
+}
+
 // src/resources/artifacts.ts
 function encodePreview(p) {
-  const c = p.content;
-  const bytes = typeof c === "string" ? new TextEncoder().encode(c) : c instanceof Uint8Array ? c : new Uint8Array(c);
   return {
-    previewB64: bytesToBase64(bytes),
+    previewB64: encodeContent(p.content).b64,
     ...p.mime !== undefined ? { previewMime: p.mime } : {}
   };
+}
+async function nullIfNotFound(work) {
+  try {
+    return await work();
+  } catch (err) {
+    if (err instanceof NotFoundError)
+      return null;
+    throw err;
+  }
 }
 
 class Artifacts {
@@ -2422,9 +2130,7 @@ class Artifacts {
       query.kind = options.kind;
     if (Object.keys(query).length)
       req.query = query;
-    if (options.signal)
-      req.signal = options.signal;
-    const { artifacts } = await this.client.request("/api/v1/artifacts", req);
+    const { artifacts } = await this.client.request("/api/v1/artifacts", withSignal(req, options.signal));
     return artifacts;
   }
   get(id) {
@@ -2437,26 +2143,18 @@ class Artifacts {
     return this.client.request(`/api/v1/artifacts/${encodeURIComponent(id)}/versions`, { method: "POST", body });
   }
   async getVersion(id, version) {
-    try {
+    return nullIfNotFound(async () => {
       const res = await this.client.request(`/api/v1/artifacts/${encodeURIComponent(id)}/versions/${version}`, { method: "GET" });
       return res.version;
-    } catch (err) {
-      if (err instanceof NotFoundError)
-        return null;
-      throw err;
-    }
+    });
   }
   async previewUrl(id, version) {
-    try {
+    return nullIfNotFound(() => {
       const req = { method: "GET" };
       if (version !== undefined)
         req.query = { v: String(version) };
-      return await this.client.request(`/api/v1/artifacts/${encodeURIComponent(id)}/preview`, req);
-    } catch (err) {
-      if (err instanceof NotFoundError)
-        return null;
-      throw err;
-    }
+      return this.client.request(`/api/v1/artifacts/${encodeURIComponent(id)}/preview`, req);
+    });
   }
   async resolveRef(ref) {
     const m = /^artifact:\/\/([^@/]+)(?:@(\d+))?$/.exec(ref.trim());
@@ -2468,7 +2166,7 @@ class Artifacts {
     } catch {
       return null;
     }
-    try {
+    return nullIfNotFound(async () => {
       if (m[2]) {
         const version = await this.getVersion(id, Number(m[2]));
         if (!version)
@@ -2478,11 +2176,7 @@ class Artifacts {
       }
       const { artifact, latest } = await this.get(id);
       return latest ? { artifact, version: latest } : null;
-    } catch (err) {
-      if (err instanceof NotFoundError)
-        return null;
-      throw err;
-    }
+    });
   }
 }
 // src/resources/memory.ts
@@ -2510,9 +2204,7 @@ class Memory {
       query.projectId = options.projectId;
     if (Object.keys(query).length)
       req.query = query;
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request("/api/v1/memory/events", req);
+    return this.client.request("/api/v1/memory/events", withSignal(req, options.signal));
   }
   async query(query, options = {}) {
     const body = { query };
@@ -2617,27 +2309,21 @@ var CHUNKED_UPLOAD_THRESHOLD = 5 * 1024 * 1024;
 var PER_CHUNK_RETRIES = 6;
 var RETRY_BASE_MS = 250;
 var RETRY_CAP_MS = 5000;
-function backoffMs(attempt) {
-  return Math.min(RETRY_BASE_MS * 2 ** attempt, RETRY_CAP_MS);
-}
 function isRetryable(err) {
   if (!(err instanceof UnifiedAIError))
     return true;
   const status = err.status;
-  if (status === undefined)
-    return true;
-  if (status === 408 || status === 429)
+  if (status === undefined || status === 408 || status === 429)
     return true;
   return status >= 500 && status < 600;
 }
 async function putChunkWithRetry(client, uploadId, index, bytes, signal) {
-  let lastErr;
-  for (let attempt = 0;attempt <= PER_CHUNK_RETRIES; attempt++) {
+  for (let attempt2 = 0;; attempt2++) {
     if (signal?.aborted) {
       throw new UnifiedError("aborted", "files.create aborted between chunk attempts");
     }
     try {
-      return await client.request(`/api/v1/files/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`, {
+      return await client.request(`${sessionPath(uploadId)}/chunks/${index}`, {
         method: "PUT",
         body: bytes,
         contentType: "application/octet-stream",
@@ -2645,19 +2331,34 @@ async function putChunkWithRetry(client, uploadId, index, bytes, signal) {
         ...signal && { signal }
       });
     } catch (err) {
-      lastErr = err;
-      if (!isRetryable(err) || attempt === PER_CHUNK_RETRIES)
+      if (!isRetryable(err) || attempt2 === PER_CHUNK_RETRIES)
         throw err;
-      await sleep(backoffMs(attempt), signal, () => new UnifiedError("aborted", "files.create aborted during chunk retry backoff"));
+      await sleep(Math.min(RETRY_BASE_MS * 2 ** attempt2, RETRY_CAP_MS), signal, () => new UnifiedError("aborted", "files.create aborted during chunk retry backoff"));
     }
   }
-  throw lastErr ?? new Error("putChunkWithRetry exited without return or throw");
+}
+function sessionPath(uploadId) {
+  return `/api/v1/files/uploads/${encodeURIComponent(uploadId)}`;
+}
+function chunkCount(totalBytes, chunkSize) {
+  return totalBytes === 0 ? 0 : Math.ceil(totalBytes / chunkSize);
+}
+async function persist(opts, uploadId) {
+  if (!opts.onPersistUploadId)
+    return false;
+  try {
+    await opts.onPersistUploadId(uploadId);
+    return true;
+  } catch {
+    return false;
+  }
 }
 async function performChunkedUpload(client, opts) {
   if (opts.signal?.aborted) {
     throw new UnifiedError("aborted", "files.create aborted before chunked upload began");
   }
   const totalBytes = opts.blob.size;
+  const once = { retry: false, ...opts.signal && { signal: opts.signal } };
   let uploadId;
   let chunkSize;
   let receivedChunks = new Set;
@@ -2665,11 +2366,7 @@ async function performChunkedUpload(client, opts) {
   try {
     if (opts.resumeFrom) {
       needsClearOnAbort = true;
-      const state = await client.request(`/api/v1/files/uploads/${encodeURIComponent(opts.resumeFrom)}`, {
-        method: "GET",
-        retry: false,
-        ...opts.signal && { signal: opts.signal }
-      });
+      const state = await client.request(sessionPath(opts.resumeFrom), { method: "GET", ...once });
       if (state.total_bytes !== totalBytes) {
         throw new UnifiedError("invalid_input", `resume session expected ${state.total_bytes} bytes; current payload is ${totalBytes}`);
       }
@@ -2681,7 +2378,7 @@ async function performChunkedUpload(client, opts) {
       }
       uploadId = state.upload_id;
       chunkSize = state.chunk_size;
-      const expectedTotalChunks = totalBytes === 0 ? 0 : Math.ceil(totalBytes / chunkSize);
+      const expectedTotalChunks = chunkCount(totalBytes, chunkSize);
       if (totalBytes > 0) {
         for (const idx of state.received_chunks) {
           if (!Number.isInteger(idx) || idx < 0 || idx >= expectedTotalChunks) {
@@ -2699,19 +2396,13 @@ async function performChunkedUpload(client, opts) {
           total_bytes: totalBytes,
           ...opts.purpose ? { purpose: opts.purpose } : {}
         },
-        retry: false,
-        ...opts.signal && { signal: opts.signal }
+        ...once
       });
       uploadId = init.upload_id;
       chunkSize = init.chunk_size;
-      if (opts.onPersistUploadId) {
-        try {
-          await opts.onPersistUploadId(uploadId);
-          needsClearOnAbort = true;
-        } catch {}
-      }
+      needsClearOnAbort = await persist(opts, uploadId);
     }
-    const totalChunks = totalBytes === 0 ? 0 : Math.ceil(totalBytes / chunkSize);
+    const totalChunks = chunkCount(totalBytes, chunkSize);
     safeEmit(opts.onProgress, 0, totalBytes);
     let loaded = 0;
     for (const idx of receivedChunks) {
@@ -2733,24 +2424,16 @@ async function performChunkedUpload(client, opts) {
       loaded += chunkBytes.byteLength;
       safeEmit(opts.onProgress, loaded, totalBytes);
     }
-    const file = await client.request(`/api/v1/files/uploads/${encodeURIComponent(uploadId)}/complete`, {
+    const file = await client.request(`${sessionPath(uploadId)}/complete`, {
       method: "POST",
-      retry: false,
-      ...opts.signal && { signal: opts.signal }
+      ...once
     });
-    if (opts.onPersistUploadId) {
-      try {
-        await opts.onPersistUploadId(null);
-      } catch {}
-    }
+    await persist(opts, null);
     return file;
   } catch (err) {
     const isAborted = err instanceof UnifiedError && err.code === "aborted" || err instanceof Error && err.name === "AbortError" || opts.signal?.aborted === true;
-    if (isAborted && needsClearOnAbort && opts.onPersistUploadId) {
-      try {
-        await opts.onPersistUploadId(null);
-      } catch {}
-    }
+    if (isAborted && needsClearOnAbort)
+      await persist(opts, null);
     throw err;
   }
 }
@@ -2850,6 +2533,9 @@ function detectMime(source, bytes) {
   }
   return sniffMime(bytes);
 }
+function isBlobLike(source) {
+  return typeof source === "object" && source !== null && typeof source.arrayBuffer === "function" && typeof source.size === "number";
+}
 function matchMagic(bytes, sig, offset) {
   if (bytes.length < offset + sig.length)
     return false;
@@ -2882,28 +2568,24 @@ function defaultFilenameFor(mime) {
   const ext = mime ? EXT_FOR_MIME[mime] : undefined;
   return ext ? `upload${ext}` : "upload";
 }
-function rejectDiscriminatedObject(source) {
+var UNSUPPORTED_SOURCE = "unsupported file source; expected Blob/File/Buffer/Uint8Array/ArrayBuffer or a base64 data URL";
+var HELPER_SHAPES = {
+  fileId: "files.upload does not accept `{ fileId }` — a fileId is the OUTPUT of upload. Pass it directly to images.edit / responses.create / chat.completions.create instead.",
+  url: "files.upload does not accept `{ url }` — hosted URLs cannot be re-uploaded. Fetch the bytes yourself (`await (await fetch(url)).blob()`) and pass the Blob.",
+  data: "files.upload does not accept `{ data, mimeType }` — pass a base64 data URL string (`data:<mime>;base64,<payload>`) or decode the bytes yourself."
+};
+function rejectHelperShape(source) {
   const s = source;
-  const hits = [];
-  if (typeof s.fileId === "string")
-    hits.push("fileId");
-  if (typeof s.url === "string")
-    hits.push("url");
-  if (typeof s.data === "string")
-    hits.push("data");
+  const hits = ["fileId", "url", "data"].filter((key) => typeof s[key] === "string");
   if (hits.length > 1) {
     throw inputError(`files.upload source has overlapping transports (${hits.join(", ")}); pass a single Blob/Buffer/Uint8Array/ArrayBuffer or base64 data URL`);
   }
-  if (typeof s.fileId === "string") {
-    throw inputError("files.upload does not accept `{ fileId }` — a fileId is the OUTPUT of upload. Pass it directly to images.edit / responses.create / chat.completions.create instead.");
-  }
-  if (typeof s.url === "string") {
-    throw inputError("files.upload does not accept `{ url }` — hosted URLs cannot be re-uploaded. Fetch the bytes yourself (`await (await fetch(url)).blob()`) and pass the Blob.");
-  }
-  if (typeof s.data === "string") {
-    throw inputError("files.upload does not accept `{ data, mimeType }` — pass a base64 data URL string (`data:<mime>;base64,<payload>`) or decode the bytes yourself.");
-  }
-  throw inputError("unsupported file source; expected Blob/File/Buffer/Uint8Array/ArrayBuffer or a base64 data URL");
+  const [hit] = hits;
+  if (hit)
+    throw inputError(HELPER_SHAPES[hit]);
+}
+function named(blob, mime, opts, sourceName) {
+  return { blob, filename: opts.filename || sourceName || defaultFilenameFor(mime) };
 }
 async function normalise(source, opts) {
   if (typeof source === "string") {
@@ -2914,17 +2596,12 @@ async function normalise(source, opts) {
     if (comma < 0)
       throw inputError("malformed data URL (missing comma)");
     const meta = source.slice(5, comma);
-    const payload = source.slice(comma + 1);
     if (!/;base64(?:;|$)/i.test(meta)) {
       throw inputError("data URL must be base64-encoded (data:<mime>;base64,<payload>)");
     }
-    const mimeFromUrl = meta.split(";")[0] || undefined;
-    const bytes = base64ToBytes(payload);
-    const mime = opts.contentType || mimeFromUrl || sniffMime(bytes) || DEFAULT_CT;
-    return {
-      blob: new Blob([bytes], { type: mime }),
-      filename: opts.filename || defaultFilenameFor(mime)
-    };
+    const bytes = base64ToBytes(source.slice(comma + 1));
+    const mime = opts.contentType || meta.split(";")[0] || sniffMime(bytes) || DEFAULT_CT;
+    return named(new Blob([bytes], { type: mime }), mime, opts);
   }
   if (typeof Response !== "undefined" && source instanceof Response) {
     throw inputError("fetch Response is not a supported file source. Convert it first via `await res.blob()`.");
@@ -2932,58 +2609,51 @@ async function normalise(source, opts) {
   if (typeof Request !== "undefined" && source instanceof Request) {
     throw inputError("fetch Request is not a supported file source. Pass the underlying body bytes or a Blob.");
   }
-  if (source instanceof Uint8Array) {
-    const mime = opts.contentType || sniffMime(source) || DEFAULT_CT;
-    return {
-      blob: new Blob([source], { type: mime }),
-      filename: opts.filename || defaultFilenameFor(mime)
-    };
-  }
-  if (source instanceof ArrayBuffer) {
-    const view = new Uint8Array(source);
+  if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
+    const view = source instanceof Uint8Array ? source : new Uint8Array(source);
     const mime = opts.contentType || sniffMime(view) || DEFAULT_CT;
-    return {
-      blob: new Blob([source], { type: mime }),
-      filename: opts.filename || defaultFilenameFor(mime)
-    };
+    return named(new Blob([source], { type: mime }), mime, opts);
   }
   if (typeof Blob !== "undefined" && source instanceof Blob) {
     const sourceType = source.type || "";
-    let mime = opts.contentType || sourceType || "";
+    let mime = opts.contentType || sourceType;
+    let blob = source;
     if (!mime) {
       const bytes = new Uint8Array(await source.arrayBuffer());
       mime = sniffMime(bytes) || DEFAULT_CT;
-      const sourceName2 = source.name;
-      const filename2 = opts.filename || (typeof sourceName2 === "string" && sourceName2 ? sourceName2 : defaultFilenameFor(mime));
-      return { blob: new Blob([bytes], { type: mime }), filename: filename2 };
+      blob = new Blob([bytes], { type: mime });
+    } else if (mime !== sourceType) {
+      blob = new Blob([source], { type: mime });
     }
-    const sourceName = source.name;
-    const filename = opts.filename || (typeof sourceName === "string" && sourceName ? sourceName : defaultFilenameFor(mime));
-    const blob = mime === sourceType ? source : new Blob([source], { type: mime });
-    return { blob, filename };
+    return named(blob, mime, opts, filenameOf(source));
   }
   if (typeof source === "object" && source !== null) {
-    const s = source;
-    if (typeof s.fileId === "string" || typeof s.url === "string" || typeof s.data === "string") {
-      rejectDiscriminatedObject(source);
+    rejectHelperShape(source);
+    if (isBlobLike(source)) {
+      const s = source;
+      const buf = await source.arrayBuffer();
+      const sourceType = typeof s.type === "string" ? s.type : "";
+      const mime = opts.contentType || sourceType || sniffMime(new Uint8Array(buf)) || DEFAULT_CT;
+      return named(new Blob([buf], { type: mime }), mime, opts, filenameOf(source));
     }
   }
-  if (typeof source === "object" && source !== null && typeof source.arrayBuffer === "function" && typeof source.size === "number") {
-    const s = source;
-    const buf = await s.arrayBuffer();
-    const view = new Uint8Array(buf);
-    const sourceType = typeof s.type === "string" ? s.type : "";
-    const mime = opts.contentType || sourceType || sniffMime(view) || DEFAULT_CT;
-    const sourceName = typeof s.name === "string" ? s.name : "";
-    return {
-      blob: new Blob([buf], { type: mime }),
-      filename: opts.filename || sourceName || defaultFilenameFor(mime)
-    };
+  throw inputError(UNSUPPORTED_SOURCE);
+}
+function throwIfAborted(signal, method) {
+  if (signal?.aborted) {
+    throw new UnifiedError("aborted", `files.${method} aborted before request was sent`);
   }
-  if (typeof source === "object" && source !== null) {
-    rejectDiscriminatedObject(source);
-  }
-  throw inputError("unsupported file source; expected Blob/File/Buffer/Uint8Array/ArrayBuffer or a base64 data URL");
+}
+function filePath(method, id) {
+  if (!id)
+    throw new UnifiedError("invalid_input", `files.${method} requires a non-empty id`);
+  return `/api/v1/files/${encodeURIComponent(id)}`;
+}
+function postForm(core, path, form, options) {
+  const req = withSignal({ method: "POST", body: form }, options.signal);
+  if (options.onProgress)
+    req.onUploadProgress = options.onProgress;
+  return core.request(path, req);
 }
 
 class Files {
@@ -2992,87 +2662,48 @@ class Files {
     this.client = client;
   }
   async upload(source, options = {}) {
-    if (options.signal?.aborted) {
-      throw new UnifiedError("aborted", "files.upload aborted before request was sent");
-    }
+    throwIfAborted(options.signal, "upload");
     const { blob, filename } = await normalise(source, options);
-    if (options.signal?.aborted) {
-      throw new UnifiedError("aborted", "files.upload aborted before request was sent");
-    }
+    throwIfAborted(options.signal, "upload");
     const form = new FormData;
-    form.append("file", blob, filename || defaultFilenameFor(blob.type));
-    const req = { method: "POST", body: form };
-    if (options.signal)
-      req.signal = options.signal;
-    if (options.onProgress)
-      req.onUploadProgress = options.onProgress;
-    return this.client.request("/api/v1/images/uploads", req);
+    form.append("file", blob, filename);
+    return postForm(this.client, "/api/v1/images/uploads", form, options);
   }
   async create(source, options = {}) {
-    if (options.signal?.aborted) {
-      throw new UnifiedError("aborted", "files.create aborted before request was sent");
-    }
+    throwIfAborted(options.signal, "create");
     const { blob, filename } = await normalise(source, options);
-    if (options.signal?.aborted) {
-      throw new UnifiedError("aborted", "files.create aborted before request was sent");
-    }
+    throwIfAborted(options.signal, "create");
     const threshold = options.chunkedUploadThreshold ?? CHUNKED_UPLOAD_THRESHOLD;
     if (options.resumeFrom || blob.size > threshold) {
       return performChunkedUpload(this.client, {
         blob,
-        filename: filename || defaultFilenameFor(blob.type),
-        mimeType: blob.type || "application/octet-stream",
-        ...options.purpose !== undefined && { purpose: options.purpose },
-        ...options.resumeFrom !== undefined && { resumeFrom: options.resumeFrom },
-        ...options.onProgress !== undefined && { onProgress: options.onProgress },
-        ...options.onPersistUploadId !== undefined && {
-          onPersistUploadId: options.onPersistUploadId
-        },
-        ...options.signal !== undefined && { signal: options.signal }
+        filename,
+        mimeType: blob.type || DEFAULT_CT,
+        purpose: options.purpose,
+        resumeFrom: options.resumeFrom,
+        onProgress: options.onProgress,
+        onPersistUploadId: options.onPersistUploadId,
+        signal: options.signal
       });
     }
     const form = new FormData;
-    form.append("file", blob, filename || defaultFilenameFor(blob.type));
+    form.append("file", blob, filename);
     if (options.purpose)
       form.append("purpose", options.purpose);
-    const req = { method: "POST", body: form };
-    if (options.signal)
-      req.signal = options.signal;
-    if (options.onProgress)
-      req.onUploadProgress = options.onProgress;
-    return this.client.request("/api/v1/files", req);
+    return postForm(this.client, "/api/v1/files", form, options);
   }
   async list(options = {}) {
-    const req = { method: "GET" };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request("/api/v1/files", req);
+    return this.client.request("/api/v1/files", withSignal({ method: "GET" }, options.signal));
   }
   async retrieve(id, options = {}) {
-    if (!id)
-      throw new UnifiedError("invalid_input", "files.retrieve requires a non-empty id");
-    const req = { method: "GET" };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request(`/api/v1/files/${encodeURIComponent(id)}`, req);
+    return this.client.request(filePath("retrieve", id), withSignal({ method: "GET" }, options.signal));
   }
   async del(id, options = {}) {
-    if (!id)
-      throw new UnifiedError("invalid_input", "files.del requires a non-empty id");
-    const req = { method: "DELETE" };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request(`/api/v1/files/${encodeURIComponent(id)}`, req);
+    return this.client.request(filePath("del", id), withSignal({ method: "DELETE" }, options.signal));
   }
   async content(id, options = {}) {
-    if (!id)
-      throw new UnifiedError("invalid_input", "files.content requires a non-empty id");
-    const req = { method: "GET" };
-    if (options.signal)
-      req.signal = options.signal;
-    const { bytes, contentType, headers } = await this.client.requestBinary(`/api/v1/files/${encodeURIComponent(id)}/content`, req);
-    const cd = headers["content-disposition"];
-    const filename = parseContentDispositionFilename(cd);
+    const { bytes, contentType, headers } = await this.client.requestBinary(`${filePath("content", id)}/content`, withSignal({ method: "GET" }, options.signal));
+    const filename = parseContentDispositionFilename(headers["content-disposition"]);
     return filename ? { bytes, contentType, filename } : { bytes, contentType };
   }
 }
@@ -3203,10 +2834,7 @@ function normalizeNs(input) {
   const ns = (input ?? "").trim();
   if (ns === "")
     return "default";
-  if (ns === "." || ns === ".." || /[/\\\0]/.test(ns)) {
-    throw fsError("invalid_input", `invalid namespace: ${JSON.stringify(input)}`);
-  }
-  if (!/^[A-Za-z0-9._-]+$/.test(ns)) {
+  if (ns === "." || ns === ".." || !/^[A-Za-z0-9._-]+$/.test(ns)) {
     throw fsError("invalid_input", `invalid namespace: ${JSON.stringify(input)}`);
   }
   return ns.toLowerCase();
@@ -3310,20 +2938,20 @@ function inputError2(message) {
   return new UnifiedError("invalid_input", message);
 }
 async function normaliseSource(source, opts) {
+  const reference = (key, value, mimeType) => ({
+    [key]: value,
+    mimeType: opts.mimeType ?? mimeType,
+    filename: opts.filename
+  });
   if (typeof source === "string") {
     if (isDataUrl(source)) {
       if (!isBase64DataUrl(source)) {
         throw inputError2("data URL must be base64-encoded (data:<mime>;base64,<payload>). " + "URL-encoded data URLs are not supported.");
       }
-      return {
-        url: source,
-        mimeType: opts.mimeType ?? mimeFromDataUrl(source),
-        filename: opts.filename
-      };
+      return reference("url", source, mimeFromDataUrl(source));
     }
-    if (isHttpUrl(source) || isGsUrl(source)) {
-      return { url: source, mimeType: opts.mimeType, filename: opts.filename };
-    }
+    if (/^(?:https?|gs):\/\//.test(source))
+      return reference("url", source, undefined);
     throw inputError2("string source must be an http(s) URL, data URL, or gs:// URL. " + "Pass raw base64 as `{ data, mimeType }` instead.");
   }
   if (typeof Response !== "undefined" && source instanceof Response) {
@@ -3333,43 +2961,21 @@ async function normaliseSource(source, opts) {
     throw inputError2("fetch Request is not a supported multimodal source. Pass the underlying " + "URL string or body bytes instead.");
   }
   if (typeof source === "object" && source !== null && !isBinaryLike(source)) {
-    const hits = [];
-    if (typeof source.fileId === "string")
-      hits.push("fileId");
-    if (typeof source.url === "string")
-      hits.push("url");
-    if (typeof source.data === "string")
-      hits.push("data");
+    const s = source;
+    const hits = ["fileId", "url", "data"].filter((key) => typeof s[key] === "string");
     if (hits.length > 1) {
       throw inputError2(`multimodal source has overlapping transports (${hits.join(", ")}); set exactly one of fileId / url / data`);
     }
-    if (hits.length === 0) {
+    const [hit] = hits;
+    if (!hit) {
       throw inputError2("multimodal object source must set one of `fileId`, `url`, or `data` (with `mimeType`)");
     }
-    if (isFileIdInput(source)) {
-      return {
-        fileId: source.fileId,
-        mimeType: opts.mimeType ?? source.mimeType,
-        filename: opts.filename
-      };
-    }
-    if (isUrlInput(source)) {
-      return {
-        url: source.url,
-        mimeType: opts.mimeType ?? source.mimeType,
-        filename: opts.filename
-      };
-    }
-    if (isRawBase64Input(source)) {
-      return {
-        base64: source.data,
-        mimeType: opts.mimeType ?? source.mimeType,
-        filename: opts.filename
-      };
-    }
-    if (typeof source.data === "string") {
+    if (hit !== "data")
+      return reference(hit, s[hit], s.mimeType);
+    if (typeof s.mimeType !== "string") {
       throw inputError2("raw base64 source requires `mimeType` (got `{ data }` without `mimeType`)");
     }
+    return reference("base64", s.data, s.mimeType);
   }
   const bytes = await toBytes(source);
   const mime = opts.mimeType ?? detectMime(source, bytes) ?? undefined;
@@ -3380,39 +2986,15 @@ async function normaliseSource(source, opts) {
   };
 }
 function isBinaryLike(s) {
-  if (s instanceof Uint8Array)
-    return true;
-  if (s instanceof ArrayBuffer)
-    return true;
-  if (typeof Blob !== "undefined" && s instanceof Blob)
-    return true;
-  if (typeof Response !== "undefined" && s instanceof Response)
-    return false;
-  if (typeof Request !== "undefined" && s instanceof Request)
-    return false;
-  return typeof s === "object" && s !== null && typeof s.arrayBuffer === "function" && typeof s.size === "number";
-}
-function isFileIdInput(s) {
-  return typeof s === "object" && s !== null && typeof s.fileId === "string";
-}
-function isUrlInput(s) {
-  return typeof s === "object" && s !== null && typeof s.url === "string";
-}
-function isRawBase64Input(s) {
-  return typeof s === "object" && s !== null && typeof s.data === "string" && typeof s.mimeType === "string";
+  return s instanceof Uint8Array || s instanceof ArrayBuffer || isBlobLike(s);
 }
 async function toBytes(source) {
   if (source instanceof Uint8Array)
     return source;
   if (source instanceof ArrayBuffer)
     return new Uint8Array(source);
-  if (typeof Blob !== "undefined" && source instanceof Blob) {
+  if (isBlobLike(source))
     return new Uint8Array(await source.arrayBuffer());
-  }
-  if (typeof source === "object" && source !== null && typeof source.arrayBuffer === "function" && typeof source.size === "number") {
-    const buf = await source.arrayBuffer();
-    return new Uint8Array(buf);
-  }
   throw inputError2("unsupported multimodal source; expected Blob/File/Buffer/Uint8Array/ArrayBuffer");
 }
 function isDataUrl(s) {
@@ -3426,38 +3008,25 @@ function isBase64DataUrl(s) {
     return false;
   return /;base64(?:;|$)/i.test(s.slice(5, i));
 }
-function isHttpUrl(s) {
-  return s.startsWith("http://") || s.startsWith("https://");
-}
-function isGsUrl(s) {
-  return s.startsWith("gs://");
-}
 function mimeFromDataUrl(s) {
-  if (!isDataUrl(s))
-    return;
-  const m = s.match(/^data:([^;,]+)[;,]/);
-  return m ? m[1] : undefined;
+  return s.match(/^data:([^;,]+)[;,]/)?.[1];
 }
+function hostedUrl(n) {
+  return n.url && !isDataUrl(n.url) ? n.url : undefined;
+}
+var DEFAULT_MIME = {
+  image: "application/octet-stream",
+  audio: "audio/mpeg",
+  video: "video/mp4",
+  file: "application/octet-stream"
+};
 function dataUrlFor(n, kind) {
   if (n.url)
     return n.url;
   if (n.base64 === undefined) {
     throw inputError2(`cannot build ${kind} part: source had no bytes or URL`);
   }
-  const mime = n.mimeType ?? defaultMimeFor(kind);
-  return `data:${mime};base64,${n.base64}`;
-}
-function defaultMimeFor(kind) {
-  switch (kind) {
-    case "image":
-      return "application/octet-stream";
-    case "audio":
-      return "audio/mpeg";
-    case "video":
-      return "video/mp4";
-    case "file":
-      return "application/octet-stream";
-  }
+  return `data:${n.mimeType ?? DEFAULT_MIME[kind]};base64,${n.base64}`;
 }
 async function toChatImagePart(source, opts = {}) {
   const n = await normaliseSource(source, opts);
@@ -3493,10 +3062,11 @@ async function toChatVideoPart(source, opts = {}) {
 async function toChatFilePart(source, opts = {}) {
   const n = await normaliseSource(source, opts);
   const file = {};
+  const url = hostedUrl(n);
   if (n.fileId)
     file.file_id = n.fileId;
-  else if (n.url && !isDataUrl(n.url))
-    file.file_url = n.url;
+  else if (url)
+    file.file_url = url;
   else
     file.file_data = dataUrlFor(n, "file");
   if (n.filename)
@@ -3521,10 +3091,11 @@ async function toResponsesAudioPart(source, opts = {}) {
 async function toResponsesVideoPart(source, opts = {}) {
   const n = await normaliseSource(source, opts);
   const part = { type: "input_video" };
+  const url = hostedUrl(n);
   if (n.fileId)
     part.file_id = n.fileId;
-  else if (n.url && !isDataUrl(n.url))
-    part.video_url = n.url;
+  else if (url)
+    part.video_url = url;
   else
     part.file_data = dataUrlFor(n, "video");
   return part;
@@ -3532,10 +3103,11 @@ async function toResponsesVideoPart(source, opts = {}) {
 async function toResponsesFilePart(source, opts = {}) {
   const n = await normaliseSource(source, opts);
   const part = { type: "input_file" };
+  const url = hostedUrl(n);
   if (n.fileId)
     part.file_id = n.fileId;
-  else if (n.url && !isDataUrl(n.url))
-    part.file_url = n.url;
+  else if (url)
+    part.file_url = url;
   else
     part.file_data = dataUrlFor(n, "file");
   if (n.filename)
@@ -3552,8 +3124,9 @@ async function toMessagesImagePart(source, opts = {}) {
   const n = await normaliseSource(source, opts);
   if (n.fileId)
     return { type: "image", source: { type: "file", file_id: n.fileId } };
-  if (n.url && !isDataUrl(n.url))
-    return { type: "image", source: { type: "url", url: n.url } };
+  const url = hostedUrl(n);
+  if (url)
+    return { type: "image", source: { type: "url", url } };
   const data = n.base64 ?? base64FromDataUrl(n.url);
   const mime = n.mimeType ?? mimeFromDataUrl(n.url ?? "");
   if (!mime || !ANTHROPIC_IMAGE_MIME.has(mime)) {
@@ -3568,8 +3141,9 @@ async function toMessagesDocumentPart(source, opts = {}) {
   const n = await normaliseSource(source, opts);
   if (n.fileId)
     return { type: "document", source: { type: "file", file_id: n.fileId } };
-  if (n.url && !isDataUrl(n.url))
-    return { type: "document", source: { type: "url", url: n.url } };
+  const url = hostedUrl(n);
+  if (url)
+    return { type: "document", source: { type: "url", url } };
   const data = n.base64 ?? base64FromDataUrl(n.url);
   const mime = n.mimeType ?? mimeFromDataUrl(n.url ?? "");
   if (mime !== "application/pdf") {
@@ -3647,52 +3221,31 @@ class Images {
     this.client = client;
   }
   generate(params, options = {}) {
-    const req = { method: "POST", body: params, idempotent: true };
-    if (options.signal)
-      req.signal = options.signal;
+    const req = withSignal({ method: "POST", body: params, idempotent: true }, options.signal);
     if (options.cache)
       req.cache = true;
     return this.client.request("/api/v1/images/generations", req);
   }
   edit(params, options = {}) {
-    const req = { method: "POST", body: params };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request("/api/v1/images/edits", req);
+    return this.client.request("/api/v1/images/edits", withSignal({ method: "POST", body: params }, options.signal));
   }
   upload(params, options = {}) {
     const form = new FormData;
     form.append("file", params.file, params.filename || "image.png");
-    const req = { method: "POST", body: form };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request("/api/v1/images/uploads", req);
+    return this.client.request("/api/v1/images/uploads", withSignal({ method: "POST", body: form }, options.signal));
   }
   createVariation(params, options = {}) {
     const form = new FormData;
     form.append("image", params.image, params.filename ?? "image.png");
-    if (params.n !== undefined)
-      form.append("n", String(params.n));
-    if (params.size !== undefined)
-      form.append("size", params.size);
-    if (params.response_format !== undefined)
-      form.append("response_format", params.response_format);
-    if (params.user !== undefined)
-      form.append("user", params.user);
-    if (params.conversation_id !== undefined)
-      form.append("conversation_id", params.conversation_id);
-    const req = { method: "POST", body: form };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request("/api/v1/images/variations", req);
+    appendDefined(form, params, ["n", "size", "response_format", "user", "conversation_id"]);
+    return this.client.request("/api/v1/images/variations", withSignal({ method: "POST", body: form }, options.signal));
   }
 }
 // src/resources/messages.ts
 class MessageStream extends UnifiedStream {
   finalPromise = null;
   finalMessage() {
-    if (!this.finalPromise)
-      this.finalPromise = aggregateFinalMessage(this);
+    this.finalPromise ??= aggregateFinalMessage(this);
     return this.finalPromise;
   }
 }
@@ -3700,27 +3253,27 @@ async function aggregateFinalMessage(stream) {
   let message = null;
   const partialJson = {};
   for await (const ev of stream) {
+    if (ev.type === "message_start") {
+      const m = ev.message;
+      message = {
+        id: m.id,
+        type: "message",
+        role: m.role,
+        model: m.model,
+        content: [],
+        stop_reason: m.stop_reason ?? null,
+        stop_sequence: m.stop_sequence ?? null,
+        usage: {
+          input_tokens: m.usage?.input_tokens ?? 0,
+          output_tokens: m.usage?.output_tokens ?? 0
+        }
+      };
+      continue;
+    }
+    if (!message)
+      continue;
     switch (ev.type) {
-      case "message_start": {
-        const m = ev.message;
-        message = {
-          id: m.id,
-          type: "message",
-          role: m.role,
-          model: m.model,
-          content: [],
-          stop_reason: m.stop_reason ?? null,
-          stop_sequence: m.stop_sequence ?? null,
-          usage: {
-            input_tokens: m.usage?.input_tokens ?? 0,
-            output_tokens: m.usage?.output_tokens ?? 0
-          }
-        };
-        break;
-      }
       case "content_block_start": {
-        if (!message)
-          break;
         const block = JSON.parse(JSON.stringify(ev.content_block));
         if (block.type === "tool_use") {
           block.input = block.input ?? {};
@@ -3730,8 +3283,6 @@ async function aggregateFinalMessage(stream) {
         break;
       }
       case "content_block_delta": {
-        if (!message)
-          break;
         const block = message.content[ev.index];
         if (!block)
           break;
@@ -3748,12 +3299,10 @@ async function aggregateFinalMessage(stream) {
         break;
       }
       case "content_block_stop": {
-        if (!message)
-          break;
         const block = message.content[ev.index];
         if (block?.type === "tool_use") {
           const raw = partialJson[ev.index];
-          if (raw && raw.length > 0) {
+          if (raw) {
             try {
               block.input = JSON.parse(raw);
             } catch {}
@@ -3763,8 +3312,6 @@ async function aggregateFinalMessage(stream) {
         break;
       }
       case "message_delta": {
-        if (!message)
-          break;
         if (ev.delta.stop_reason !== undefined)
           message.stop_reason = ev.delta.stop_reason;
         if (ev.delta.stop_sequence !== undefined)
@@ -3774,10 +3321,6 @@ async function aggregateFinalMessage(stream) {
         }
         break;
       }
-      case "message_stop":
-      case "ping":
-      case "error":
-        break;
     }
   }
   if (!message) {
@@ -3795,13 +3338,7 @@ class Messages {
     if (params.stream) {
       return this.createStream(params, options);
     }
-    const req = {
-      method: "POST",
-      body: { ...params, compression: params.compression ?? this.client.defaultCompression }
-    };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request("/v1/messages", req);
+    return this.client.request("/v1/messages", withSignal(generationPost(this.client, params), options.signal));
   }
   createStream(params, options) {
     let inputTokens = 0;
@@ -3812,7 +3349,7 @@ class Messages {
       signal: options.signal,
       streamClass: MessageStream,
       interpret: (parsed, eventName) => {
-        const type = eventName ?? (typeof parsed.type === "string" ? parsed.type : undefined);
+        const type = frameType(parsed, eventName);
         if (!type)
           return null;
         if (type === "error") {
@@ -3833,11 +3370,7 @@ class Messages {
         }
         if (ev.type === "message_delta") {
           const out = ev.usage?.output_tokens ?? 0;
-          return {
-            input_tokens: inputTokens,
-            output_tokens: out,
-            total_tokens: inputTokens + out
-          };
+          return streamUsage(inputTokens, out);
         }
         return null;
       }
@@ -3851,11 +3384,8 @@ class Models {
     this.client = client;
   }
   list(options = {}) {
-    const req = { method: "GET" };
-    if (options.signal)
-      req.signal = options.signal;
     const path = options.include?.length ? `/api/v1/models?include=${encodeURIComponent(options.include.join(","))}` : "/api/v1/models";
-    return this.client.request(path, req);
+    return this.client.request(path, withSignal({ method: "GET" }, options.signal));
   }
 }
 // src/resources/autoModel.ts
@@ -4159,26 +3689,8 @@ function parseTestReport(raw, steps) {
   });
 }
 // src/resources/projects.ts
-var utf8Encoder2 = new TextEncoder;
-function encodeSnapshot(s) {
-  const c = s.content;
-  let bytes;
-  let encoding;
-  if (typeof c === "string") {
-    bytes = utf8Encoder2.encode(c);
-    encoding = "utf8";
-  } else if (c instanceof Uint8Array) {
-    bytes = c;
-    encoding = "binary";
-  } else {
-    bytes = new Uint8Array(c);
-    encoding = "arraybuffer";
-  }
-  return {
-    snapshotB64: bytesToBase64(bytes),
-    snapshotEncoding: encoding,
-    ...s.preview !== undefined ? { snapshotPreview: s.preview } : {}
-  };
+function projectPath(id) {
+  return `/api/v1/projects/${encodeURIComponent(id)}`;
 }
 
 class Projects {
@@ -4196,17 +3708,17 @@ class Projects {
     const req = { method: "GET" };
     if (options.archived)
       req.query = { archived: "1" };
-    if (options.signal)
-      req.signal = options.signal;
-    const { projects } = await this.client.request("/api/v1/projects", req);
+    const { projects } = await this.client.request("/api/v1/projects", withSignal(req, options.signal));
     return projects;
   }
   async get(id) {
-    const { project } = await this.client.request(`/api/v1/projects/${encodeURIComponent(id)}`, { method: "GET" });
+    const { project } = await this.client.request(projectPath(id), {
+      method: "GET"
+    });
     return project;
   }
   update(id, patch) {
-    return this.client.request(`/api/v1/projects/${encodeURIComponent(id)}`, {
+    return this.client.request(projectPath(id), {
       method: "PATCH",
       body: patch
     });
@@ -4218,11 +3730,13 @@ class Projects {
     return this.update(id, { archived: false });
   }
   async delete(id) {
-    const { deleted } = await this.client.request(`/api/v1/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const { deleted } = await this.client.request(projectPath(id), {
+      method: "DELETE"
+    });
     return deleted;
   }
   async links(projectId) {
-    const { links } = await this.client.request(`/api/v1/projects/${encodeURIComponent(projectId)}/links`, { method: "GET" });
+    const { links } = await this.client.request(`${projectPath(projectId)}/links`, { method: "GET" });
     return links;
   }
   addLink(projectId, input) {
@@ -4231,42 +3745,42 @@ class Projects {
       targetKind: input.targetKind,
       artifactType: input.artifactType
     };
-    if (input.targetAppId !== undefined)
-      body.targetAppId = input.targetAppId;
-    if (input.collection !== undefined)
-      body.collection = input.collection;
-    if (input.id !== undefined)
-      body.id = input.id;
-    if (input.path !== undefined)
-      body.path = input.path;
-    if (input.fragment !== undefined)
-      body.fragment = input.fragment;
-    if (input.label !== undefined)
-      body.label = input.label;
-    if (input.role !== undefined)
-      body.role = input.role;
-    if (input.addedByApp !== undefined)
-      body.addedByApp = input.addedByApp;
+    for (const key of [
+      "targetAppId",
+      "collection",
+      "id",
+      "path",
+      "fragment",
+      "label",
+      "role",
+      "addedByApp"
+    ]) {
+      if (input[key] !== undefined)
+        body[key] = input[key];
+    }
     if (input.snapshot)
       Object.assign(body, encodeSnapshot(input.snapshot));
-    return this.client.request(`/api/v1/projects/${encodeURIComponent(projectId)}/links`, { method: "POST", body });
+    return this.client.request(`${projectPath(projectId)}/links`, {
+      method: "POST",
+      body
+    });
   }
   async removeLink(projectId, linkId) {
-    const { deleted } = await this.client.request(`/api/v1/projects/${encodeURIComponent(projectId)}/links/${encodeURIComponent(linkId)}`, { method: "DELETE" });
+    const { deleted } = await this.client.request(`${projectPath(projectId)}/links/${encodeURIComponent(linkId)}`, { method: "DELETE" });
     return deleted;
   }
   async members(projectId) {
-    const { members } = await this.client.request(`/api/v1/projects/${encodeURIComponent(projectId)}/members`, { method: "GET" });
+    const { members } = await this.client.request(`${projectPath(projectId)}/members`, { method: "GET" });
     return members;
   }
   addMember(projectId, userId, role = "member") {
-    return this.client.request(`/api/v1/projects/${encodeURIComponent(projectId)}/members`, {
+    return this.client.request(`${projectPath(projectId)}/members`, {
       method: "POST",
       body: { userId, role }
     });
   }
   async removeMember(projectId, userId) {
-    const { removed } = await this.client.request(`/api/v1/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(userId)}`, { method: "DELETE" });
+    const { removed } = await this.client.request(`${projectPath(projectId)}/members/${encodeURIComponent(userId)}`, { method: "DELETE" });
     return removed;
   }
 }
@@ -4304,9 +3818,11 @@ function decode(w) {
 function linkIdOf(ref) {
   if (typeof ref !== "string")
     return ref.linkId;
-  if (ref.startsWith(SCHEME))
-    return References.parse(ref).linkId;
-  return ref;
+  return ref.startsWith(SCHEME) ? References.parse(ref).linkId : ref;
+}
+async function linkRequest(core, linkId, action, req) {
+  const { reference } = await core.request(`/api/v1/references/${encodeURIComponent(linkId)}/${action}`, req);
+  return decode(reference);
 }
 
 class References {
@@ -4334,37 +3850,14 @@ class References {
   }
   async resolve(ref, options = {}) {
     const linkId = linkIdOf(ref);
-    const req = { method: "GET" };
-    if (options.signal)
-      req.signal = options.signal;
-    const { reference } = await this.client.request(`/api/v1/references/${encodeURIComponent(linkId)}/resolve`, req);
-    return decode(reference);
+    return linkRequest(this.client, linkId, "resolve", withSignal({ method: "GET" }, options.signal));
   }
   async resync(ref, snapshot) {
     const linkId = linkIdOf(ref);
-    const c = snapshot.content;
-    let bytes;
-    let encoding;
-    if (typeof c === "string") {
-      bytes = new TextEncoder().encode(c);
-      encoding = "utf8";
-    } else if (c instanceof Uint8Array) {
-      bytes = c;
-      encoding = "binary";
-    } else {
-      bytes = new Uint8Array(c);
-      encoding = "arraybuffer";
-    }
-    const snapshotB64 = bytesToBase64(bytes);
-    const { reference } = await this.client.request(`/api/v1/references/${encodeURIComponent(linkId)}/resync`, {
+    return linkRequest(this.client, linkId, "resync", {
       method: "POST",
-      body: {
-        snapshotB64,
-        snapshotEncoding: encoding,
-        ...snapshot.preview !== undefined ? { snapshotPreview: snapshot.preview } : {}
-      }
+      body: encodeSnapshot(snapshot)
     });
-    return decode(reference);
   }
 }
 // src/resources/responses.ts
@@ -4377,13 +3870,7 @@ class Responses {
     if (params.stream) {
       return this.createStream(params, options);
     }
-    const req = {
-      method: "POST",
-      body: { ...params, compression: params.compression ?? this.client.defaultCompression }
-    };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request("/api/v1/responses", req);
+    return this.client.request("/api/v1/responses", withSignal(generationPost(this.client, params), options.signal));
   }
   createStream(params, options) {
     return createSSEStream({
@@ -4392,7 +3879,7 @@ class Responses {
       params,
       signal: options.signal,
       interpret: (parsed, eventName) => {
-        const type = eventName ?? (typeof parsed.type === "string" ? parsed.type : undefined);
+        const type = frameType(parsed, eventName);
         if (!type)
           return null;
         if (type === "error") {
@@ -4411,11 +3898,7 @@ class Responses {
         const u = ev.response?.usage;
         if (!u)
           return null;
-        return {
-          input_tokens: u.input_tokens ?? 0,
-          output_tokens: u.output_tokens ?? 0,
-          total_tokens: u.total_tokens ?? (u.input_tokens ?? 0) + (u.output_tokens ?? 0)
-        };
+        return streamUsage(u.input_tokens, u.output_tokens, u.total_tokens);
       }
     });
   }
@@ -4527,6 +4010,9 @@ function validateGrantee(g) {
   }
   throw subsystemError("invalid_input", 'grantee.type must be "app" or "agent"');
 }
+function copyOf(g) {
+  return { ...g, grantee: { ...g.grantee } };
+}
 
 class MemoryGrantStore {
   byId = new Map;
@@ -4535,40 +4021,25 @@ class MemoryGrantStore {
     const out = [];
     for (const g of this.byId.values()) {
       if (g.ns === ns)
-        out.push({ ...g, grantee: { ...g.grantee } });
+        out.push(copyOf(g));
     }
     out.sort((a, b) => a.createdAt - b.createdAt);
     return out;
   }
   get(id) {
     const g = this.byId.get(id);
-    return g ? { ...g, grantee: { ...g.grantee } } : undefined;
+    return g && copyOf(g);
   }
   upsert(ns, grantee, mode) {
     const g = validateGrantee(grantee);
     const key = `${ns}\x00${granteeKey(g)}`;
     const now = Date.now();
     const existingId = this.byNsGrantee.get(key);
-    if (existingId) {
-      const prev = this.byId.get(existingId);
-      if (prev) {
-        const next = { ...prev, mode, updatedAt: now, grantee: g };
-        this.byId.set(existingId, next);
-        return { ...next, grantee: { ...next.grantee } };
-      }
-    }
-    const id = nextGrantId();
-    const grant = {
-      id,
-      ns,
-      grantee: g,
-      mode,
-      createdAt: now,
-      updatedAt: now
-    };
-    this.byId.set(id, grant);
-    this.byNsGrantee.set(key, id);
-    return { ...grant, grantee: { ...grant.grantee } };
+    const prev = existingId ? this.byId.get(existingId) : undefined;
+    const grant = prev ? { ...prev, mode, updatedAt: now, grantee: g } : { id: nextGrantId(), ns, grantee: g, mode, createdAt: now, updatedAt: now };
+    this.byId.set(grant.id, grant);
+    this.byNsGrantee.set(key, grant.id);
+    return copyOf(grant);
   }
   delete(id) {
     const g = this.byId.get(id);
@@ -4586,13 +4057,7 @@ function namespaceAccess(store, caller, ns, mode) {
   const own = (caller.appId || "").trim();
   if (own && ns === own)
     return true;
-  for (const g of store.list(ns)) {
-    if (!granteeMatches(g.grantee, caller))
-      continue;
-    if (mode === "read" || g.mode === "readwrite")
-      return true;
-  }
-  return false;
+  return store.list(ns).some((g) => granteeMatches(g.grantee, caller) && (mode === "read" || g.mode === "readwrite"));
 }
 function granteeMatches(grantee, caller) {
   if (grantee.type === "agent")
@@ -4685,7 +4150,7 @@ var storageError = subsystemError;
 function storageAbortError(what, reason) {
   return new UnifiedError("aborted", `${what} was aborted`, undefined, reason);
 }
-function throwIfAborted(signal, what, cause) {
+function throwIfAborted2(signal, what, cause) {
   if (!signal?.aborted)
     return;
   throw storageAbortError(what, signal.reason ?? cause);
@@ -4695,14 +4160,14 @@ function throwIfAborted(signal, what, cause) {
 var SAVE_GAP_MS = 1000;
 var GZIP_MIN_CHARS = 8 * 1024;
 var GZIP_MAX_CHARS = 16 * 1024 * 1024;
-var utf8Encoder3 = new TextEncoder;
+var utf8Encoder2 = new TextEncoder;
 var utf8Decoder3 = new TextDecoder("utf-8", { ignoreBOM: true });
 async function gzip(text) {
   const packed = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
   return new Uint8Array(await new Response(packed).arrayBuffer());
 }
-function notFound(err, code) {
-  if (!(err instanceof UnifiedError) || err.status !== 404)
+function answered(err, status, code) {
+  if (!(err instanceof UnifiedError) || err.status !== status)
     return false;
   return !code || err.body?.code === code;
 }
@@ -4739,16 +4204,16 @@ class CloudStorageBackend {
       return;
     lane.busy = true;
     for (let next = lane.queue[0];next; next = lane.queue[0]) {
-      if ("run" in next) {
+      if (typeof next === "function") {
         lane.queue.shift();
-        await next.run();
+        await next();
         continue;
       }
       const wait = lane.sentAt + SAVE_GAP_MS - Date.now();
       if (wait > 0)
         await new Promise((r) => setTimeout(r, wait));
       lane.queue.shift();
-      const { json, settle } = next.save;
+      const { json, settle } = next;
       lane.sentAt = Date.now();
       try {
         const ref = await this.send(json);
@@ -4764,13 +4229,11 @@ class CloudStorageBackend {
   inTurn(ns, collection, id, send) {
     const lane = this.lane(ns, collection, id);
     return new Promise((resolve, reject) => {
-      lane.queue.push({
-        run: async () => {
-          try {
-            resolve(await send());
-          } catch (err) {
-            reject(err);
-          }
+      lane.queue.push(async () => {
+        try {
+          resolve(await send());
+        } catch (err) {
+          reject(err);
         }
       });
       this.drain(lane);
@@ -4796,20 +4259,19 @@ class CloudStorageBackend {
     const json = serialisePut(req);
     if (req.versioned || req.expectVersion !== undefined) {
       return this.inTurn(req.ns, req.collection, req.id, () => this.send(json)).catch((err) => {
-        if (err instanceof UnifiedError && err.status === 409 && err.body?.code === "version_conflict") {
+        if (answered(err, 409, "version_conflict"))
           throw storageError("conflict", err.message);
-        }
         throw err;
       });
     }
     const lane = this.lane(req.ns, req.collection, req.id);
     return new Promise((resolve, reject) => {
       const last = lane.queue.at(-1);
-      if (last && "save" in last) {
-        last.save.json = json;
-        last.save.settle.push({ resolve, reject });
+      if (last && typeof last !== "function") {
+        last.json = json;
+        last.settle.push({ resolve, reject });
       } else {
-        lane.queue.push({ save: { json, settle: [{ resolve, reject }] } });
+        lane.queue.push({ json, settle: [{ resolve, reject }] });
       }
       this.drain(lane);
     });
@@ -4828,7 +4290,7 @@ class CloudStorageBackend {
           headers: { "content-encoding": "gzip" }
         });
       } catch (err) {
-        if (!notFound(err))
+        if (!answered(err, 404))
           throw err;
         this.putV2 = false;
       }
@@ -4836,14 +4298,14 @@ class CloudStorageBackend {
     const { blobText, blobB64, blobEncoding, ...record } = JSON.parse(json);
     return this.post("/put", {
       ...record,
-      blobB64: blobText === undefined ? blobB64 ?? null : bytesToBase64(utf8Encoder3.encode(blobText)),
+      blobB64: blobText === undefined ? blobB64 ?? null : bytesToBase64(utf8Encoder2.encode(blobText)),
       blobEncoding: blobEncoding ?? null
     });
   }
-  async patch(ns, collection, id, fields) {
-    const body = JSON.parse(JSON.stringify({ ns, collection, id, patch: fields }));
+  async patch(ns, collection, id, fields2) {
+    const body = JSON.parse(JSON.stringify({ ns, collection, id, patch: fields2 }));
     return this.inTurn(ns, collection, id, () => this.post("/patch", body)).catch((err) => {
-      if (notFound(err, "record_not_found"))
+      if (answered(err, 404, "record_not_found"))
         return null;
       throw err;
     });
@@ -4853,7 +4315,7 @@ class CloudStorageBackend {
     if (!record)
       return null;
     if (blobText !== undefined)
-      return { ...record, blob: utf8Encoder3.encode(blobText) };
+      return { ...record, blob: utf8Encoder2.encode(blobText) };
     if (blobB64 !== undefined)
       return { ...record, blob: base64ToBytes(blobB64) };
     return record;
@@ -4862,7 +4324,7 @@ class CloudStorageBackend {
     return this.post("/query-v2", { ns, collection, query }, opts, true);
   }
   async count(ns, collection, query, opts) {
-    throwIfAborted(opts?.signal, `count on "${collection}"`);
+    throwIfAborted2(opts?.signal, `count on "${collection}"`);
     const { limit: _limit, after: _after, select: _select, ...rest } = query;
     const { count } = await this.post("/count-v2", { ns, collection, query: rest }, opts, true);
     return count;
@@ -4913,9 +4375,6 @@ function pkOf(ns, collection, id) {
 function cpkOf(ns, collection) {
   return JSON.stringify([ns, collection]);
 }
-function vpkOf(ns, collection, id, version) {
-  return JSON.stringify([ns, collection, id, version]);
-}
 
 // src/resources/storage/predicate.ts
 var SEARCH_TEXT_FIELD = "searchText";
@@ -4923,14 +4382,22 @@ var MAX_IN = 50;
 var MAX_PAGE = 1000;
 var DEFAULT_PAGE = 100;
 var OPS = new Set(["eq", "neq", "in", "gt", "gte", "lt", "lte", "exists", "match"]);
-var RANGE_OPS = new Set(["gt", "gte", "lt", "lte"]);
+var RANGE_OPS = new Map([
+  ["gt", (order) => order > 0],
+  ["gte", (order) => order >= 0],
+  ["lt", (order) => order < 0],
+  ["lte", (order) => order <= 0]
+]);
 function isScalar(v) {
   return typeof v === "string" || typeof v === "number" || typeof v === "boolean";
+}
+function needs(field, op, what) {
+  return storageError("invalid_input", `where.${field}.${op} needs ${what}`);
 }
 function assertScalar(v, field, op) {
   if (isScalar(v))
     return v;
-  throw storageError("invalid_input", `where.${field}.${op} needs a string, number, or boolean (got ${describe(v)})`);
+  throw needs(field, op, `a string, number, or boolean (got ${describe(v)})`);
 }
 function describe(v) {
   if (v === null)
@@ -4947,68 +4414,54 @@ function isOperatorObject(v, field) {
   if (v instanceof Date)
     return false;
   const keys = Object.keys(v);
-  if (keys.length === 0)
-    return false;
-  if (keys.every((k) => OPS.has(k)))
-    return true;
   const unknown = keys.filter((k) => !OPS.has(k));
+  if (unknown.length === 0)
+    return keys.length > 0;
   if (unknown.length < keys.length) {
     throw storageError("invalid_input", `where.${field} has unknown operator(s): ${unknown.join(", ")} — ` + `valid operators are ${[...OPS].join(", ")}`);
   }
   return false;
 }
-function rangeType(value) {
-  return typeof value === "number" ? "number" : "text";
-}
 function compileOp(field, op, raw) {
   if (op === "exists") {
-    if (typeof raw !== "boolean") {
-      throw storageError("invalid_input", `where.${field}.exists needs a boolean`);
-    }
-    return { field, op: "exists", value: raw };
+    if (typeof raw !== "boolean")
+      throw needs(field, op, "a boolean");
+    return { field, op, value: raw };
   }
   if (op === "in") {
-    if (!Array.isArray(raw)) {
-      throw storageError("invalid_input", `where.${field}.in needs an array`);
-    }
+    if (!Array.isArray(raw))
+      throw needs(field, op, "an array");
     if (raw.length > MAX_IN) {
       throw storageError("invalid_input", `where.${field}.in has ${raw.length} items (max ${MAX_IN}) — split the query`);
     }
-    return { field, op: "in", value: raw.map((v) => assertScalar(v, field, "in")) };
+    return { field, op, value: raw.map((v) => assertScalar(v, field, op)) };
   }
   if (op === "match") {
     if (field !== SEARCH_TEXT_FIELD) {
       throw storageError("invalid_input", `where.${field}.match is not supported — full-text \`match\` only works on ` + `"${SEARCH_TEXT_FIELD}", the one field with a full-text index. Put the ` + `searchable text in a "${SEARCH_TEXT_FIELD}" field.`);
     }
-    if (typeof raw !== "string" || raw.length === 0) {
-      throw storageError("invalid_input", `where.${field}.match needs a non-empty string`);
-    }
-    return { field, op: "match", value: raw };
+    if (typeof raw !== "string" || raw.length === 0)
+      throw needs(field, op, "a non-empty string");
+    return { field, op, value: raw };
   }
   const value = assertScalar(raw, field, op);
   if (RANGE_OPS.has(op)) {
-    return { field, op, value, type: rangeType(value) };
+    const type = typeof value === "number" ? "number" : "text";
+    return { field, op, value, type };
   }
   return { field, op, value };
 }
 function compileWhere(where) {
   if (!where)
     return [];
-  const out = [];
-  for (const field of Object.keys(where)) {
+  return Object.keys(where).flatMap((field) => {
     const raw = where[field];
-    if (raw === undefined || raw === null) {
-      out.push({ field, op: "exists", value: false });
-      continue;
-    }
-    if (isOperatorObject(raw, field)) {
-      for (const op of Object.keys(raw))
-        out.push(compileOp(field, op, raw[op]));
-      continue;
-    }
-    out.push(compileOp(field, "eq", raw));
-  }
-  return out;
+    if (raw === undefined || raw === null)
+      return [{ field, op: "exists", value: false }];
+    if (!isOperatorObject(raw, field))
+      return [compileOp(field, "eq", raw)];
+    return Object.keys(raw).map((op) => compileOp(field, op, raw[op]));
+  });
 }
 function jsonbRank(v) {
   if (v === null || v === undefined)
@@ -5048,17 +4501,12 @@ function tokens(s) {
 function websearchMatch(haystack, query) {
   const hay = tokens(haystack);
   const joined = ` ${hay.join(" ")} `;
-  const phrases = [...query.matchAll(/"([^"]*)"/g)].map((m) => m[1] ?? "");
+  const phrases = [...query.matchAll(/"([^"]*)"/g)].map((m) => tokens(m[1] ?? "")).filter((p) => p.length > 0);
   const rest = query.replace(/"[^"]*"/g, " ");
-  for (const phrase of phrases) {
-    const p = tokens(phrase);
-    if (p.length === 0)
-      continue;
-    if (!joined.includes(` ${p.join(" ")} `))
-      return false;
-  }
+  if (!phrases.every((p) => joined.includes(` ${p.join(" ")} `)))
+    return false;
   const terms = rest.split(/\s+/).filter(Boolean);
-  let sawPositive = phrases.some((p) => tokens(p).length > 0);
+  let sawPositive = phrases.length > 0;
   for (const term of terms) {
     if (term.toLowerCase() === "or")
       continue;
@@ -5079,12 +4527,15 @@ function websearchMatch(haystack, query) {
   return sawPositive || terms.length === 0;
 }
 function matchesClause(metadata, w) {
-  const present = Object.hasOwn(metadata, w.field) && metadata[w.field] !== undefined && metadata[w.field] !== null;
+  const actual = Object.hasOwn(metadata, w.field) ? metadata[w.field] : undefined;
+  const present = actual !== undefined && actual !== null;
   if (w.op === "exists")
     return present === (w.value === true);
   if (!present)
     return false;
-  const actual = metadata[w.field];
+  const range = RANGE_OPS.get(w.op);
+  if (range)
+    return range(compareValues(actual, w.value, w.type));
   switch (w.op) {
     case "eq":
       return String(actual) === String(w.value);
@@ -5092,14 +4543,6 @@ function matchesClause(metadata, w) {
       return String(actual) !== String(w.value);
     case "in":
       return Array.isArray(w.value) && w.value.map((v) => String(v)).includes(String(actual));
-    case "gt":
-      return compareValues(actual, w.value, w.type) > 0;
-    case "gte":
-      return compareValues(actual, w.value, w.type) >= 0;
-    case "lt":
-      return compareValues(actual, w.value, w.type) < 0;
-    case "lte":
-      return compareValues(actual, w.value, w.type) <= 0;
     case "match":
       return typeof actual === "string" && websearchMatch(actual, String(w.value));
     default:
@@ -5107,17 +4550,12 @@ function matchesClause(metadata, w) {
   }
 }
 function matchesWhere(metadata, clauses) {
-  if (!clauses || clauses.length === 0)
-    return true;
-  for (const w of clauses)
-    if (!matchesClause(metadata, w))
-      return false;
-  return true;
+  return !clauses || clauses.every((w) => matchesClause(metadata, w));
 }
-var utf8Encoder4 = new TextEncoder;
+var utf8Encoder3 = new TextEncoder;
 var utf8Decoder4 = new TextDecoder;
 function encodeCursor(cursor) {
-  return bytesToBase64Url(utf8Encoder4.encode(JSON.stringify(cursor)));
+  return bytesToBase64Url(utf8Encoder3.encode(JSON.stringify(cursor)));
 }
 function decodeCursor(token) {
   let parsed;
@@ -5134,8 +4572,8 @@ function decodeCursor(token) {
   return c;
 }
 function cursorForRow(orderValue, id) {
-  const o = typeof orderValue === "string" || typeof orderValue === "number" ? orderValue : undefined;
-  return encodeCursor(o === undefined ? { v: 1, i: id } : { v: 1, o, i: id });
+  const ordered = typeof orderValue === "string" || typeof orderValue === "number";
+  return encodeCursor({ v: 1, ...ordered ? { o: orderValue } : {}, i: id });
 }
 function clampPage(raw) {
   if (raw === undefined)
@@ -5156,23 +4594,11 @@ function stripNulls(value) {
   return out;
 }
 var MAX_SELECT = 32;
-function toRecord(row) {
-  return {
-    id: row.id,
-    metadata: row.metadata,
-    version: row.version,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-    hasBlob: row.hasBlob,
-    ...row.blobEncoding ? { blobEncoding: row.blobEncoding } : {}
-  };
-}
 
 class MemoryBackend {
   name = "memory";
   grants;
   objects = new Map;
-  blobs = new Map;
   versions = new Map;
   constructor(opts = {}) {
     this.grants = opts.grants ?? new MemoryGrantStore;
@@ -5187,185 +4613,144 @@ class MemoryBackend {
     const now = Date.now();
     const metadata = stripNulls(req.metadata);
     const pk = pkOf(req.ns, req.collection, req.id);
-    const existing = this.objects.get(pk);
-    if (req.expectVersion !== undefined && (existing?.version ?? 0) !== req.expectVersion) {
-      return Promise.reject(storageError("conflict", `"${req.id}" is at version ${existing?.version ?? 0}, not ${req.expectVersion}`));
+    const head = this.objects.get(pk)?.record;
+    const current = head?.version ?? 0;
+    if (req.expectVersion !== undefined && current !== req.expectVersion) {
+      return Promise.reject(storageError("conflict", `"${req.id}" is at version ${current}, not ${req.expectVersion}`));
     }
-    const version = (existing?.version ?? 0) + 1;
-    const createdAt = existing?.createdAt ?? now;
-    const row = {
-      ns: req.ns,
-      collection: req.collection,
+    const record = {
       id: req.id,
-      cpk: cpkOf(req.ns, req.collection),
       metadata,
-      version,
-      createdAt,
+      version: current + 1,
+      createdAt: head?.createdAt ?? now,
       updatedAt: now,
       hasBlob: req.blob !== undefined,
       ...req.blobEncoding ? { blobEncoding: req.blobEncoding } : {}
     };
-    this.objects.set(pk, row);
-    if (req.blob !== undefined)
-      this.blobs.set(pk, req.blob.slice());
-    else
-      this.blobs.delete(pk);
+    const bytes = req.blob?.slice();
+    this.objects.set(pk, { cpk: cpkOf(req.ns, req.collection), record, bytes });
     if (req.versioned) {
-      this.versions.set(vpkOf(req.ns, req.collection, req.id, version), {
-        opk: pk,
-        version,
-        metadata,
-        createdAt: now,
-        hasBlob: req.blob !== undefined,
-        ...req.blobEncoding ? { blobEncoding: req.blobEncoding } : {},
-        ...req.blob !== undefined ? { bytes: req.blob.slice() } : {}
-      });
+      const history = this.versions.get(pk) ?? new Map;
+      history.set(record.version, { record: { ...record, createdAt: now }, bytes });
+      this.versions.set(pk, history);
     }
-    return Promise.resolve({ id: req.id, version, updatedAt: now });
+    return Promise.resolve({ id: req.id, version: record.version, updatedAt: now });
   }
-  patch(ns, collection, id, fields) {
-    const row = this.objects.get(pkOf(ns, collection, id));
+  patch(ns, collection, id, fields2) {
+    const pk = pkOf(ns, collection, id);
+    const row = this.objects.get(pk);
     if (!row)
       return Promise.resolve(null);
-    const set = Object.entries(fields).filter(([, v]) => v !== undefined);
-    const metadata = stripNulls({ ...row.metadata, ...Object.fromEntries(set) });
-    const next = { ...row, metadata, version: row.version + 1, updatedAt: Date.now() };
-    this.objects.set(pkOf(ns, collection, id), next);
-    return Promise.resolve({ id, version: next.version, updatedAt: next.updatedAt });
+    const set = Object.entries(fields2).filter(([, v]) => v !== undefined);
+    const metadata = stripNulls({ ...row.record.metadata, ...Object.fromEntries(set) });
+    const version = row.record.version + 1;
+    const record = { ...row.record, metadata, version, updatedAt: Date.now() };
+    this.objects.set(pk, { ...row, record });
+    return Promise.resolve({ id, version, updatedAt: record.updatedAt });
   }
   get(ns, collection, id, opts) {
-    throwIfAborted(opts?.signal, `get on "${collection}"`);
+    throwIfAborted2(opts?.signal, `get on "${collection}"`);
     const row = this.objects.get(pkOf(ns, collection, id));
-    return Promise.resolve(row ? toRecord(row) : null);
+    return Promise.resolve(row ? { ...row.record } : null);
   }
   matching(ns, collection, q) {
     const cpk = cpkOf(ns, collection);
-    const rows = [];
-    for (const row of this.objects.values()) {
-      if (row.cpk === cpk && matchesWhere(row.metadata, q.where))
-        rows.push(row);
-    }
-    return rows;
+    return [...this.objects.values()].filter((row) => row.cpk === cpk && matchesWhere(row.record.metadata, q.where)).map((row) => row.record);
   }
   query(ns, collection, q, opts) {
-    throwIfAborted(opts?.signal, `query on "${collection}"`);
+    throwIfAborted2(opts?.signal, `query on "${collection}"`);
     const field = q.orderBy?.field;
     const type = q.orderBy?.type;
     const dir = q.orderBy?.dir === "desc" ? -1 : 1;
+    const sortValue = (r) => field ? r.metadata[field] : undefined;
+    const compare = (a, b) => compareValues(a, b, type) * dir;
     const rows = this.matching(ns, collection, q);
-    rows.sort((a, b) => {
-      if (field) {
-        const c = compareValues(a.metadata[field], b.metadata[field], type) * dir;
-        if (c !== 0)
-          return c;
-      }
-      return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
-    });
+    rows.sort((a, b) => compare(sortValue(a), sortValue(b)) || (a.id === b.id ? 0 : a.id < b.id ? -1 : 1));
     let page = rows;
     if (q.after) {
       const cursor = decodeCursor(q.after);
-      if (field) {
-        page = rows.filter((r) => {
-          const c = compareValues(r.metadata[field], cursor.o, type) * dir;
-          return c > 0 || c === 0 && r.id > cursor.i;
-        });
-      } else {
-        page = rows.filter((r) => r.id > cursor.i);
-      }
+      page = rows.filter((r) => {
+        const c = field ? compare(r.metadata[field], cursor.o) : 0;
+        return c > 0 || c === 0 && r.id > cursor.i;
+      });
     }
     const select = q.select;
     if (select && (select.length === 0 || select.length > MAX_SELECT)) {
       return Promise.reject(storageError("invalid_input", `select takes 1 to ${MAX_SELECT} fields`));
     }
-    const pick = (row) => {
-      const rec = toRecord(row);
+    const pick = (record) => {
       if (!select)
-        return rec;
-      const metadata = Object.fromEntries(select.filter((f) => row.metadata[f] !== undefined).map((f) => [f, row.metadata[f]]));
-      return { ...rec, metadata };
+        return { ...record };
+      const metadata = Object.fromEntries(select.filter((f) => record.metadata[f] !== undefined).map((f) => [f, record.metadata[f]]));
+      return { ...record, metadata };
     };
     const limit = clampPage(q.limit);
-    const hasMore = page.length > limit;
-    const slice = hasMore ? page.slice(0, limit) : page;
-    const last = slice[slice.length - 1];
+    const slice = page.slice(0, limit);
+    const last = slice.at(-1);
     return Promise.resolve({
       records: slice.map(pick),
-      ...hasMore && last ? { nextCursor: cursorForRow(field ? last.metadata[field] : undefined, last.id) } : {}
+      ...page.length > limit && last ? { nextCursor: cursorForRow(sortValue(last), last.id) } : {}
     });
   }
   count(ns, collection, q, opts) {
-    throwIfAborted(opts?.signal, `count on "${collection}"`);
+    throwIfAborted2(opts?.signal, `count on "${collection}"`);
     return Promise.resolve(this.matching(ns, collection, q).length);
   }
   delete(ns, collection, id) {
     const pk = pkOf(ns, collection, id);
-    const existed = this.objects.delete(pk);
-    this.blobs.delete(pk);
-    for (const [vpk, v] of this.versions)
-      if (v.opk === pk)
-        this.versions.delete(vpk);
-    return Promise.resolve(existed);
+    this.versions.delete(pk);
+    return Promise.resolve(this.objects.delete(pk));
   }
   readBlob(ns, collection, id, opts) {
-    throwIfAborted(opts?.signal, `readBlob on "${collection}"`);
-    const b = this.blobs.get(pkOf(ns, collection, id));
-    return Promise.resolve(b ? b.slice() : null);
+    throwIfAborted2(opts?.signal, `readBlob on "${collection}"`);
+    const bytes = this.objects.get(pkOf(ns, collection, id))?.bytes;
+    return Promise.resolve(bytes?.slice() ?? null);
   }
   listVersions(ns, collection, id) {
-    const opk = pkOf(ns, collection, id);
-    const out = [];
-    for (const v of this.versions.values()) {
-      if (v.opk === opk)
-        out.push({ version: v.version, createdAt: v.createdAt, hasBlob: v.hasBlob });
-    }
-    out.sort((a, b) => b.version - a.version);
-    return Promise.resolve(out);
+    const history = this.versions.get(pkOf(ns, collection, id))?.values() ?? [];
+    const out = Array.from(history, ({ record: { version, createdAt, hasBlob } }) => ({
+      version,
+      createdAt,
+      hasBlob
+    }));
+    return Promise.resolve(out.sort((a, b) => b.version - a.version));
   }
   getVersion(ns, collection, id, version) {
-    const v = this.versions.get(vpkOf(ns, collection, id, version));
-    if (!v)
-      return Promise.resolve(null);
-    return Promise.resolve({
-      id,
-      metadata: v.metadata,
-      version: v.version,
-      createdAt: v.createdAt,
-      updatedAt: v.createdAt,
-      hasBlob: v.hasBlob,
-      ...v.blobEncoding ? { blobEncoding: v.blobEncoding } : {}
-    });
+    const v = this.versions.get(pkOf(ns, collection, id))?.get(version);
+    return Promise.resolve(v ? { ...v.record } : null);
   }
   readVersionBlob(ns, collection, id, version) {
-    const v = this.versions.get(vpkOf(ns, collection, id, version));
-    return Promise.resolve(v?.bytes ? v.bytes.slice() : null);
+    const v = this.versions.get(pkOf(ns, collection, id))?.get(version);
+    return Promise.resolve(v?.bytes?.slice() ?? null);
   }
   async revert(ns, collection, id, version) {
-    const v = this.versions.get(vpkOf(ns, collection, id, version));
+    const v = this.versions.get(pkOf(ns, collection, id))?.get(version);
     if (!v)
       throw storageError("not_found", `version ${version} not found for "${id}"`);
+    const { metadata, blobEncoding } = v.record;
     return this.put({
       ns,
       collection,
       id,
-      metadata: v.metadata,
+      metadata,
       versioned: true,
       ...v.bytes !== undefined ? { blob: v.bytes.slice() } : {},
-      ...v.blobEncoding ? { blobEncoding: v.blobEncoding } : {}
+      ...blobEncoding ? { blobEncoding } : {}
     });
   }
 }
 
 // src/resources/storage/storage.ts
-var utf8Encoder5 = new TextEncoder;
+var utf8Encoder4 = new TextEncoder;
 var utf8Decoder5 = new TextDecoder;
 var MAX_SCAN_PAGES = 100;
 function encodeBlob(raw) {
   if (typeof raw === "string")
-    return { bytes: utf8Encoder5.encode(raw), encoding: "utf8" };
+    return { blob: utf8Encoder4.encode(raw), blobEncoding: "utf8" };
   if (raw instanceof Uint8Array)
-    return { bytes: raw, encoding: "binary" };
+    return { blob: raw, blobEncoding: "binary" };
   if (raw instanceof ArrayBuffer)
-    return { bytes: new Uint8Array(raw), encoding: "arraybuffer" };
+    return { blob: new Uint8Array(raw), blobEncoding: "arraybuffer" };
   throw storageError("invalid_input", "blob field must be a string, Uint8Array, or ArrayBuffer");
 }
 function decodeBlob(bytes, encoding) {
@@ -5432,17 +4817,13 @@ class CollectionImpl {
     }
     return out;
   }
-  fieldType(field) {
-    const declared = this.schema.fieldTypes?.[field];
-    return declared ?? "text";
-  }
   toBackendQuery(q) {
-    const orderField = typeof q.orderBy === "string" ? q.orderBy : q.orderBy?.field;
+    const order = typeof q.orderBy === "string" ? { field: q.orderBy } : q.orderBy;
     if (this.blobField) {
       if (q.where && this.blobField in q.where) {
         throw storageError("invalid_input", `cannot filter on blob field "${this.blobField}"`);
       }
-      if (orderField === this.blobField) {
+      if (order?.field === this.blobField) {
         throw storageError("invalid_input", `cannot order by blob field "${this.blobField}"`);
       }
       if (q.select?.includes(this.blobField)) {
@@ -5453,12 +4834,11 @@ class CollectionImpl {
     const where = compileWhere(q.where);
     if (where.length > 0)
       out.where = where;
-    if (orderField) {
-      const explicit = typeof q.orderBy === "string" ? undefined : q.orderBy;
+    if (order?.field) {
       out.orderBy = {
-        field: orderField,
-        type: explicit?.type ?? this.fieldType(orderField),
-        dir: explicit?.dir ?? q.order ?? "asc"
+        field: order.field,
+        type: order.type ?? this.schema.fieldTypes?.[order.field] ?? "text",
+        dir: order.dir ?? q.order ?? "asc"
       };
     }
     if (q.limit !== undefined)
@@ -5469,14 +4849,21 @@ class CollectionImpl {
       out.select = [...q.select];
     return out;
   }
-  async abortable(signal, what, run) {
-    throwIfAborted(signal, what);
-    try {
-      return await run();
-    } catch (err) {
-      throwIfAborted(signal, what, err);
-      throw err;
-    }
+  startRead(op, signal) {
+    this.assertReadable();
+    const what = `${op} on "${this.name}"`;
+    const backend = this.requireBackend();
+    throwIfAborted2(signal, what);
+    const guard = async (run) => {
+      throwIfAborted2(signal, what);
+      try {
+        return await run();
+      } catch (err) {
+        throwIfAborted2(signal, what, err);
+        throw err;
+      }
+    };
+    return { backend, call: signal ? { signal } : undefined, guard };
   }
   async put(value, opts = {}) {
     this.assertWritable();
@@ -5487,16 +4874,12 @@ class CollectionImpl {
     const backend = this.requireBackend();
     const id = this.idOf(value);
     const metadata = { ...value };
-    let blob;
-    let blobEncoding;
+    let content;
     if (this.blobField) {
       const raw = metadata[this.blobField];
       delete metadata[this.blobField];
-      if (raw !== undefined && raw !== null) {
-        const enc = encodeBlob(raw);
-        blob = enc.bytes;
-        blobEncoding = enc.encoding;
-      }
+      if (raw !== undefined && raw !== null)
+        content = encodeBlob(raw);
     }
     const req = {
       ns: this.ns,
@@ -5505,47 +4888,37 @@ class CollectionImpl {
       metadata,
       versioned: this.versioned,
       ...expectVersion === undefined ? {} : { expectVersion },
-      ...blob !== undefined && blobEncoding !== undefined ? { blob, blobEncoding } : {}
+      ...content
     };
     await this.ensure(backend);
     return backend.put(req);
   }
-  async patch(id, fields) {
+  async patch(id, fields2) {
     this.assertWritable();
     for (const fixed of [this.schema.key, this.blobField]) {
-      if (fixed && fixed in fields) {
+      if (fixed && fixed in fields2) {
         throw storageError("invalid_input", `cannot patch "${fixed}": use put()`);
       }
     }
     const backend = this.requireBackend();
-    const sent = { ...fields };
+    const sent = { ...fields2 };
     await this.ensure(backend);
     return backend.patch(this.ns, this.name, id, sent);
   }
   async get(id, opts = {}) {
-    this.assertReadable();
-    const signal = opts.signal;
-    const what = `get on "${this.name}"`;
-    const backend = this.requireBackend();
-    throwIfAborted(signal, what);
+    const { backend, call, guard } = this.startRead("get", opts.signal);
     await this.ensure(backend);
-    const call = signal ? { signal } : undefined;
     const withBlob = this.blobField ? { ...call, withBlob: true } : call;
-    const rec = await this.abortable(signal, what, () => backend.get(this.ns, this.name, id, withBlob));
+    const rec = await guard(() => backend.get(this.ns, this.name, id, withBlob));
     if (!rec)
       return null;
-    const blob = this.blobField && rec.hasBlob && !rec.blob ? await this.abortable(signal, what, () => backend.readBlob(this.ns, this.name, id, call)) : rec.blob ?? null;
+    const blob = this.blobField && rec.hasBlob && !rec.blob ? await guard(() => backend.readBlob(this.ns, this.name, id, call)) : rec.blob ?? null;
     return this.hydrate(rec, blob);
   }
   async query(q = {}) {
-    this.assertReadable();
-    const signal = q.signal;
-    const what = `query on "${this.name}"`;
-    const backend = this.requireBackend();
-    throwIfAborted(signal, what);
+    const { backend, call, guard } = this.startRead("query", q.signal);
     await this.ensure(backend);
     const bq = this.toBackendQuery(q);
-    const call = signal ? { signal } : undefined;
     const want = q.limit;
     const rows = [];
     let after = bq.after;
@@ -5554,7 +4927,7 @@ class CollectionImpl {
       const remaining = want === undefined ? MAX_PAGE : want - rows.length;
       if (remaining <= 0)
         break;
-      const page = await this.abortable(signal, what, () => backend.query(this.ns, this.name, {
+      const page = await guard(() => backend.query(this.ns, this.name, {
         ...bq,
         limit: Math.min(MAX_PAGE, remaining),
         ...after === undefined ? {} : { after }
@@ -5576,29 +4949,19 @@ class CollectionImpl {
     return out.map((r) => ({ ...r.metadata }));
   }
   async page(q = {}) {
-    this.assertReadable();
-    const signal = q.signal;
-    const what = `page on "${this.name}"`;
-    const backend = this.requireBackend();
-    throwIfAborted(signal, what);
+    const { backend, call, guard } = this.startRead("page", q.signal);
     await this.ensure(backend);
-    const call = signal ? { signal } : undefined;
-    const { records, nextCursor } = await this.abortable(signal, what, () => backend.query(this.ns, this.name, this.toBackendQuery(q), call));
+    const { records, nextCursor } = await guard(() => backend.query(this.ns, this.name, this.toBackendQuery(q), call));
     return {
       items: records.map((r) => ({ ...r.metadata })),
       ...nextCursor ? { nextCursor } : {}
     };
   }
   async count(q = {}) {
-    this.assertReadable();
-    const signal = q.signal;
-    const what = `count on "${this.name}"`;
-    const backend = this.requireBackend();
-    throwIfAborted(signal, what);
+    const { backend, call, guard } = this.startRead("count", q.signal);
     await this.ensure(backend);
-    const bq = this.toBackendQuery(q);
-    const call = signal ? { signal } : undefined;
-    return this.abortable(signal, what, () => backend.count(this.ns, this.name, bq.where ? { where: bq.where } : {}, call));
+    const { where } = this.toBackendQuery(q);
+    return guard(() => backend.count(this.ns, this.name, where ? { where } : {}, call));
   }
   async delete(id) {
     this.assertWritable();
@@ -5668,14 +5031,12 @@ class Storage {
     return this.resolver.available();
   }
   get grants() {
-    if (!this.#sharing) {
-      this.#sharing = new NamespaceSharing({
-        resource: "storage",
-        client: this.client,
-        local: this.localGrantStore(),
-        ownNs: () => this.client.appId
-      });
-    }
+    this.#sharing ??= new NamespaceSharing({
+      resource: "storage",
+      client: this.client,
+      local: this.localGrantStore(),
+      ownNs: () => this.client.appId
+    });
     return this.#sharing;
   }
   namespace(appId, opts = {}) {
@@ -5717,10 +5078,26 @@ class Observable {
   }
 }
 
+// src/resources/sync/emit.ts
+function emit(listeners, ...args) {
+  for (const listener of listeners) {
+    try {
+      listener(...args);
+    } catch {}
+  }
+}
+
 // src/resources/sync/doc.ts
 var POLL_MS = 3000;
 var GAP_WAIT_MS = 400;
 var refCounter = 0;
+function decodeRead(res) {
+  return {
+    snapshot: res.snapshot ? base64ToBytes(res.snapshot) : null,
+    updates: res.updates.map((u) => base64ToBytes(u.data)),
+    seq: res.seq
+  };
+}
 
 class SyncDoc {
   client;
@@ -5769,20 +5146,12 @@ class SyncDoc {
     this.dropAhead();
     this.drain();
     this.syncPolling();
-    return {
-      snapshot: res.snapshot ? base64ToBytes(res.snapshot) : null,
-      updates: res.updates.map((u) => base64ToBytes(u.data)),
-      seq: res.seq
-    };
+    return decodeRead(res);
   }
   async readFrom(after = 0) {
     const res = await this.read(after);
     this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
-    return {
-      snapshot: res.snapshot ? base64ToBytes(res.snapshot) : null,
-      updates: res.updates.map((u) => base64ToBytes(u.data)),
-      seq: res.seq
-    };
+    return decodeRead(res);
   }
   onUpdate(listener) {
     this.updateListeners.add(listener);
@@ -5928,11 +5297,9 @@ class SyncDoc {
         this.ahead.delete(seq);
   }
   catchUp() {
-    if (!this.catchingUp) {
-      this.catchingUp = this.doCatchUp().finally(() => {
-        this.catchingUp = null;
-      });
-    }
+    this.catchingUp ??= this.doCatchUp().finally(() => {
+      this.catchingUp = null;
+    });
     return this.catchingUp;
   }
   async doCatchUp() {
@@ -5996,12 +5363,12 @@ class SyncDoc {
           this.pending.shift();
           this.ownSeq(p, res.seq);
         } catch (err) {
-          const status = err.status;
+          const e = err;
+          const status = e.status;
           if (status !== undefined && status < 500 && status !== 429) {
             this.pending.shift();
-            const body = err.body;
-            p.reject(Object.assign(new Error(err.message), {
-              code: typeof body?.code === "string" ? body.code : err.code,
+            p.reject(Object.assign(new Error(e.message), {
+              code: typeof e.body?.code === "string" ? e.body.code : e.code,
               status,
               cause: err
             }));
@@ -6036,23 +5403,15 @@ class SyncDoc {
     });
   }
   path(suffix) {
-    const r = this.ref;
-    return `/api/v1/sync/${encodeURIComponent(this.workspaceId)}/docs/${encodeURIComponent(r.ns)}/${encodeURIComponent(r.collection)}/${encodeURIComponent(r.id)}${suffix}`;
+    const { ns, collection, id } = this.ref;
+    const doc = [ns, collection, id].map(encodeURIComponent).join("/");
+    return `/api/v1/sync/${encodeURIComponent(this.workspaceId)}/docs/${doc}${suffix}`;
   }
   emitUpdate(data, info) {
-    for (const l of this.updateListeners) {
-      try {
-        l(data, info);
-      } catch {}
-    }
+    emit(this.updateListeners, data, info);
   }
   emitPresence() {
-    const peers = this.presence();
-    for (const l of this.presenceListeners) {
-      try {
-        l(peers);
-      } catch {}
-    }
+    emit(this.presenceListeners, this.presence());
   }
 }
 
@@ -6146,9 +5505,6 @@ class LiveSocket {
   get connected() {
     return this.clientId !== null;
   }
-  get supported() {
-    return this.WS !== undefined;
-  }
   retain() {
     this.holders += 1;
     if (this.holders === 1) {
@@ -6197,13 +5553,9 @@ class LiveSocket {
     this.send({ type: "leave", doc: j.doc });
   }
   echo(frame, from) {
-    for (const l of this.listeners) {
-      if (l === from)
-        continue;
-      try {
-        l(frame);
-      } catch {}
-    }
+    for (const l of this.listeners)
+      if (l !== from)
+        emit([l], frame);
   }
   send(frame) {
     if (!this.connected || !this.ws)
@@ -6264,14 +5616,10 @@ class LiveSocket {
         this.backoff = BACKOFF_MIN_MS;
         for (const j of this.joins.values())
           this.send({ type: "join", doc: j.doc });
-        this.emitConnection(true);
+        emit(this.connectListeners, true);
         return;
       }
-      for (const l of this.listeners) {
-        try {
-          l(frame);
-        } catch {}
-      }
+      emit(this.listeners, frame);
     };
     ws.onclose = () => {
       if (this.ws !== ws)
@@ -6280,7 +5628,7 @@ class LiveSocket {
       const was = this.connected;
       this.clientId = null;
       if (was)
-        this.emitConnection(false);
+        emit(this.connectListeners, false);
       this.scheduleRetry();
     };
   }
@@ -6308,26 +5656,23 @@ class LiveSocket {
       ws?.close(1000);
     } catch {}
     if (was)
-      this.emitConnection(false);
-  }
-  emitConnection(connected) {
-    for (const l of this.connectListeners) {
-      try {
-        l(connected);
-      } catch {}
-    }
+      emit(this.connectListeners, false);
   }
 }
 
 // src/resources/sync/merge.ts
-function mergePatch(base, patch) {
-  const out = { ...base };
-  for (const key of Object.keys(patch)) {
-    const value = patch[key];
-    if (value === null)
-      delete out[key];
-    else
-      out[key] = value;
+function nextMetadata(current, replace, patch) {
+  if (replace !== undefined)
+    return { ...replace };
+  const out = { ...current };
+  if (patch !== undefined) {
+    for (const key of Object.keys(patch)) {
+      const value = patch[key];
+      if (value === null)
+        delete out[key];
+      else
+        out[key] = value;
+    }
   }
   return out;
 }
@@ -6397,32 +5742,19 @@ function fromWire(rec) {
 function cloneRecord(rec) {
   return { ...rec, metadata: { ...rec.metadata } };
 }
-function matchesEquality(metadata, where) {
-  if (!where)
-    return true;
-  for (const k of Object.keys(where)) {
-    if (metadata[k] !== where[k])
-      return false;
-  }
-  return true;
-}
 function toWireOp(op) {
-  const w = { ns: op.ns, collection: op.collection, id: op.id };
-  if (op.patch !== undefined)
-    w.patch = op.patch;
-  if (op.replace !== undefined) {
-    w.replace = true;
-    w.patch = op.replace;
-  }
-  if (op.delete !== undefined)
-    w.delete = op.delete;
-  if (op.blobHash !== undefined)
-    w.blob_hash = op.blobHash;
-  if (op.blobEncoding !== undefined)
-    w.blob_encoding = op.blobEncoding;
-  if (op.bytes !== undefined)
-    w.bytes = bytesToBase64(op.bytes);
-  return w;
+  const { ns, collection, id, replace, bytes } = op;
+  return {
+    ns,
+    collection,
+    id,
+    ...op.patch !== undefined ? { patch: op.patch } : {},
+    ...replace !== undefined ? { replace: true, patch: replace } : {},
+    delete: op.delete,
+    blob_hash: op.blobHash,
+    blob_encoding: op.blobEncoding,
+    bytes: bytes === undefined ? undefined : bytesToBase64(bytes)
+  };
 }
 
 class WorkspaceSync {
@@ -6435,7 +5767,7 @@ class WorkspaceSync {
   store = new Map;
   seenSyncId = new Map;
   collectionListeners = new Map;
-  statusObs;
+  statusObs = new Observable({ state: "idle" });
   cursor = null;
   bootstrapped = false;
   running = false;
@@ -6461,12 +5793,10 @@ class WorkspaceSync {
       ...opts.wsBaseUrl !== undefined ? { wsBaseUrl: opts.wsBaseUrl } : {},
       ...opts.webSocket !== undefined ? { webSocket: opts.webSocket } : {}
     };
-    this.statusObs = new Observable({ state: "idle" });
     this.status = this.statusObs;
   }
   start() {
-    if (!this.startPromise)
-      this.startPromise = this.doStart();
+    this.startPromise ??= this.doStart();
     return this.startPromise;
   }
   async stop() {
@@ -6487,11 +5817,9 @@ class WorkspaceSync {
     }
   }
   sync() {
-    if (!this.syncInflight) {
-      this.syncInflight = this.runCatchUp().finally(() => {
-        this.syncInflight = null;
-      });
-    }
+    this.syncInflight ??= this.runCatchUp().finally(() => {
+      this.syncInflight = null;
+    });
     return this.syncInflight;
   }
   doc(ref) {
@@ -6502,14 +5830,12 @@ class WorkspaceSync {
   socket() {
     if (!this.liveSocket) {
       this.liveSocket = new LiveSocket(this.client, this.workspaceId, this.socketOpts);
-      this.liveSocket.onFrame((f) => {
-        if (f.type === "poke" && this.running)
+      const syncIf = (changed) => {
+        if (changed && this.running)
           this.sync().catch(() => {});
-      });
-      this.liveSocket.onConnection((up) => {
-        if (up && this.running)
-          this.sync().catch(() => {});
-      });
+      };
+      this.liveSocket.onFrame((f) => syncIf(f.type === "poke"));
+      this.liveSocket.onConnection(syncIf);
     }
     return this.liveSocket;
   }
@@ -6523,17 +5849,14 @@ class WorkspaceSync {
       list: (filter) => {
         const rows = this.listCollection(ns, collection).map(cloneRecord);
         const where = filter?.where;
-        return where ? rows.filter((r) => matchesEquality(r.metadata, where)) : rows;
+        return where ? rows.filter((r) => Object.keys(where).every((k) => r.metadata[k] === where[k])) : rows;
       },
       subscribe: (listener) => {
-        let set = this.collectionListeners.get(cpk);
-        if (!set) {
-          set = new Set;
-          this.collectionListeners.set(cpk, set);
-        }
+        const set = this.collectionListeners.get(cpk) ?? new Set;
+        this.collectionListeners.set(cpk, set);
         set.add(listener);
         return () => {
-          set?.delete(listener);
+          set.delete(listener);
         };
       }
     };
@@ -6542,24 +5865,28 @@ class WorkspaceSync {
     if (ops.length < 1 || ops.length > 200) {
       throw syncError("invalid_input", "apply() expects between 1 and 200 ops");
     }
-    const pre = [];
-    const seenPk = new Set;
+    const undo = new Map;
     const touched = new Set;
     for (const op of ops) {
-      const pk = pkOf(op.ns, op.collection, op.id);
-      if (!seenPk.has(pk)) {
-        seenPk.add(pk);
-        const cur = this.getRecord(op.ns, op.collection, op.id);
-        pre.push({
-          ns: op.ns,
-          collection: op.collection,
-          id: op.id,
-          record: cur ? cloneRecord(cur) : null,
-          seen: this.seenSyncId.get(pk)
+      const { ns, collection, id } = op;
+      const pk = pkOf(ns, collection, id);
+      if (!undo.has(pk)) {
+        const current = this.getRecord(ns, collection, id);
+        const record = current && cloneRecord(current);
+        const seen = this.seenSyncId.get(pk);
+        undo.set(pk, () => {
+          if (record)
+            this.setRecord(record);
+          else
+            this.removeRecord(ns, collection, id);
+          if (seen === undefined)
+            this.seenSyncId.delete(pk);
+          else
+            this.seenSyncId.set(pk, seen);
         });
       }
       this.applyOpLocally(op);
-      touched.add(cpkOf(op.ns, op.collection));
+      touched.add(cpkOf(ns, collection));
     }
     this.notifyCollections(touched);
     try {
@@ -6579,17 +5906,8 @@ class WorkspaceSync {
       this.scheduleSnapshotSave();
       return res.results;
     } catch (err) {
-      for (const e of pre) {
-        if (e.record)
-          this.setRecord(e.record);
-        else
-          this.removeRecord(e.ns, e.collection, e.id);
-        const pk = pkOf(e.ns, e.collection, e.id);
-        if (e.seen === undefined)
-          this.seenSyncId.delete(pk);
-        else
-          this.seenSyncId.set(pk, e.seen);
-      }
+      for (const restore of undo.values())
+        restore();
       this.notifyCollections(touched);
       throw err;
     }
@@ -6625,11 +5943,10 @@ class WorkspaceSync {
       if (!this.running)
         break;
       if (ok) {
-        const recovered = wasOffline;
         this.failures = 0;
         this.setStatus({ state: "live", lastSyncAt: this.timing.now() });
         backoff = this.pollIntervalMs;
-        await this.timing.sleep(recovered ? 0 : this.pollIntervalMs, this.abort.signal);
+        await this.timing.sleep(wasOffline ? 0 : this.pollIntervalMs, this.abort.signal);
       } else {
         const delay2 = backoff;
         backoff = Math.min(backoff * 2, BACKOFF_CAP_MS);
@@ -6674,28 +5991,22 @@ class WorkspaceSync {
     this.setStatus({ state: "bootstrapping" });
     const staleCandidates = new Set(this.allLiveRecords().map((r) => pkOf(r.ns, r.collection, r.id)));
     const seenKeys = new Set;
-    let cursor;
-    for (;; ) {
-      const res = await this.client.request(this.path("/bootstrap"), {
+    let res;
+    do {
+      res = await this.client.request(this.path("/bootstrap"), {
         method: "GET",
-        query: { ...cursor !== undefined ? { cursor } : {}, limit: PAGE_LIMIT },
+        query: { cursor: res?.cursor, limit: PAGE_LIMIT },
         retry: false
       });
       for (const rec of res.records)
         seenKeys.add(pkOf(rec.ns, rec.collection, rec.id));
       this.ingest(res.records, touched);
-      cursor = res.cursor;
-      if (res.complete) {
-        this.cursor = res.cursor;
-        this.bootstrapped = true;
-        this.reconcileStale(staleCandidates, seenKeys, touched);
-        break;
-      }
-    }
+    } while (!res.complete);
+    this.cursor = res.cursor;
+    this.bootstrapped = true;
+    this.reconcileStale(staleCandidates, seenKeys, touched);
   }
   reconcileStale(candidates, seen, touched) {
-    if (candidates.size === 0)
-      return;
     for (const rec of this.allLiveRecords()) {
       const key = pkOf(rec.ns, rec.collection, rec.id);
       if (candidates.has(key) && !seen.has(key)) {
@@ -6706,17 +6017,16 @@ class WorkspaceSync {
     }
   }
   async deltaDrain(touched) {
-    for (;; ) {
-      const res = await this.client.request(this.path("/delta"), {
+    let res;
+    do {
+      res = await this.client.request(this.path("/delta"), {
         method: "GET",
-        query: { ...this.cursor !== null ? { cursor: this.cursor } : {}, limit: PAGE_LIMIT },
+        query: { cursor: this.cursor ?? undefined, limit: PAGE_LIMIT },
         retry: false
       });
       this.ingest(res.records, touched);
       this.cursor = res.cursor;
-      if (!res.hasMore)
-        break;
-    }
+    } while (res.hasMore);
   }
   ingest(records, touched) {
     for (const rec of records) {
@@ -6742,13 +6052,7 @@ class WorkspaceSync {
     }
     const existing = this.getRecord(op.ns, op.collection, op.id);
     const now = this.timing.now();
-    let metadata;
-    if (op.replace !== undefined)
-      metadata = { ...op.replace };
-    else if (op.patch !== undefined)
-      metadata = mergePatch(existing?.metadata ?? {}, op.patch);
-    else
-      metadata = existing ? { ...existing.metadata } : {};
+    const metadata = nextMetadata(existing?.metadata, op.replace, op.patch);
     const hasBlob = op.blobHash !== undefined || op.bytes !== undefined ? true : existing?.hasBlob ?? false;
     const blobEncoding = op.blobEncoding ?? existing?.blobEncoding;
     const rec = {
@@ -6800,7 +6104,7 @@ class WorkspaceSync {
     const status = {
       state: next.state,
       ...lastSyncAt !== undefined ? { lastSyncAt } : {},
-      ...next.error !== undefined && next.state !== "live" ? { error: next.error } : {}
+      ...next.error !== undefined ? { error: next.error } : {}
     };
     this.statusObs.set(status);
   }
@@ -6820,15 +6124,10 @@ class WorkspaceSync {
     return this.store.get(cpkOf(ns, collection))?.delete(id) ?? false;
   }
   listCollection(ns, collection) {
-    const m = this.store.get(cpkOf(ns, collection));
-    return m ? [...m.values()] : [];
+    return [...this.store.get(cpkOf(ns, collection))?.values() ?? []];
   }
   allLiveRecords() {
-    const out = [];
-    for (const m of this.store.values())
-      for (const rec of m.values())
-        out.push(rec);
-    return out;
+    return [...this.store.values()].flatMap((m) => [...m.values()]);
   }
   clearStore() {
     this.store.clear();
@@ -6843,14 +6142,7 @@ class WorkspaceSync {
       this.fireCollection(cpk);
   }
   fireCollection(cpk) {
-    const set = this.collectionListeners.get(cpk);
-    if (!set)
-      return;
-    for (const listener of set) {
-      try {
-        listener();
-      } catch {}
-    }
+    emit(this.collectionListeners.get(cpk) ?? []);
   }
   path(suffix) {
     return `/api/v1/sync/${encodeURIComponent(this.workspaceId)}${suffix}`;
@@ -6923,9 +6215,7 @@ class Usage {
     this.client = client;
   }
   get(options = {}) {
-    const req = { method: "GET" };
-    if (options.signal)
-      req.signal = options.signal;
+    const req = withSignal({ method: "GET" }, options.signal);
     if (options.scope)
       req.query = { scope: options.scope };
     return this.client.request("/api/v1/usage", req);
@@ -7093,16 +6383,10 @@ class Users {
     this.client = client;
   }
   me(options = {}) {
-    const req = { method: "GET" };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request("/api/v1/me", req);
+    return this.client.request("/api/v1/me", withSignal({ method: "GET" }, options.signal));
   }
   get(id, options = {}) {
-    const req = { method: "GET" };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request(`/api/v1/users/${encodeURIComponent(id)}`, req);
+    return this.client.request(`/api/v1/users/${encodeURIComponent(id)}`, withSignal({ method: "GET" }, options.signal));
   }
   async list(ids, options = {}) {
     const deduped = Array.from(new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0)));
@@ -7111,16 +6395,13 @@ class Users {
     if (deduped.length > MAX_LIST_IDS) {
       throw new UnifiedError("invalid_input", `users.list accepts at most ${MAX_LIST_IDS} ids, got ${deduped.length}`);
     }
-    const req = { method: "GET", query: { ids: deduped.join(",") } };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request("/api/v1/users", req);
+    return this.client.request("/api/v1/users", withSignal({ method: "GET", query: { ids: deduped.join(",") } }, options.signal));
   }
 }
 // src/resources/videos.ts
 var ACCEPTED_VIDEO_TYPES = ["video/"];
-function encodeVideoId(id) {
-  return encodeURIComponent(id);
+function videoPath(id) {
+  return `/api/v1/videos/${encodeURIComponent(id)}`;
 }
 
 class Videos {
@@ -7132,32 +6413,18 @@ class Videos {
     const form = new FormData;
     form.append("prompt", params.prompt);
     form.append("model", params.model);
-    if (params.seconds !== undefined)
-      form.append("seconds", params.seconds);
-    if (params.size !== undefined)
-      form.append("size", params.size);
-    if (params.generate_audio !== undefined) {
-      form.append("generate_audio", String(params.generate_audio));
-    }
+    appendDefined(form, params, ["seconds", "size", "generate_audio"]);
     if (params.input_reference) {
       form.append("input_reference", params.input_reference, params.input_reference_filename || "reference.png");
     }
-    const req = { method: "POST", body: form };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request("/api/v1/videos", req);
+    return this.client.request("/api/v1/videos", withSignal({ method: "POST", body: form }, options.signal));
   }
   retrieve(videoId, options = {}) {
-    const req = { method: "GET" };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.request(`/api/v1/videos/${encodeVideoId(videoId)}`, req);
+    return this.client.request(videoPath(videoId), withSignal({ method: "GET" }, options.signal));
   }
   content(videoId, options = {}) {
     const req = { method: "GET", acceptedContentTypes: ACCEPTED_VIDEO_TYPES };
-    if (options.signal)
-      req.signal = options.signal;
-    return this.client.requestBinary(`/api/v1/videos/${encodeVideoId(videoId)}/content`, req).then((r) => ({ bytes: r.bytes, mimeType: r.contentType || "video/mp4" }));
+    return this.client.requestBinary(`${videoPath(videoId)}/content`, withSignal(req, options.signal)).then((r) => ({ bytes: r.bytes, mimeType: r.contentType || "video/mp4" }));
   }
   async waitUntilReady(videoId, options = {}) {
     const timeoutMs = options.timeoutMs ?? 600000;
@@ -7165,12 +6432,7 @@ class Videos {
       timeoutMs,
       intervalMs: options.pollIntervalMs ?? 5000,
       ...options.signal && { signal: options.signal },
-      poll: () => {
-        const reqOpts = {};
-        if (options.signal)
-          reqOpts.signal = options.signal;
-        return this.retrieve(videoId, reqOpts);
-      },
+      poll: () => this.retrieve(videoId, withSignal({}, options.signal)),
       isDone: (v) => v.status === "completed" || v.status === "failed",
       eagerDeadline: true,
       abortError: () => {
@@ -7184,6 +6446,32 @@ class Videos {
     });
   }
 }
+// src/localAgents/_internal/runEvents.ts
+function dispatchRunEvent(name, data, handlers) {
+  switch (name) {
+    case "line":
+      if (typeof data.line === "string")
+        handlers.onLine(data.line);
+      break;
+    case "exit":
+      handlers.onExit({
+        code: typeof data.code === "number" ? data.code : null,
+        canceled: data.canceled === true,
+        stderr: typeof data.stderr === "string" ? data.stderr : ""
+      });
+      break;
+    case "mcp-list":
+      if (typeof data.id === "string")
+        handlers.onMcpList?.(data.id);
+      break;
+    case "mcp-call":
+      if (typeof data.id === "string" && typeof data.name === "string") {
+        handlers.onMcpCall?.(data.id, data.name, data.arguments);
+      }
+      break;
+  }
+}
+
 // src/localAgents/dirListing.ts
 function normalizeDirListing(value) {
   const v = value ?? {};
@@ -7265,9 +6553,9 @@ function createBridgeClient(options) {
       writeLocal(TOKEN_KEY, value);
   }
   async function discover(force = false) {
+    if (!force && cachedPort !== null)
+      return cachedPort;
     if (options) {
-      if (!force && cachedPort !== null)
-        return cachedPort;
       try {
         cachedPort = typeof options.port === "function" ? await options.port(force) : options.port;
       } catch {
@@ -7275,8 +6563,6 @@ function createBridgeClient(options) {
       }
       return cachedPort;
     }
-    if (!force && cachedPort !== null)
-      return cachedPort;
     if (!force && scanFoundNothing)
       return null;
     const remembered = Number(readLocal(PORT_KEY));
@@ -7303,25 +6589,23 @@ function createBridgeClient(options) {
       return { ok: port !== null && await probe(port), port };
     return { ok: port !== null, port };
   }
-  async function requirePort() {
-    const port = await discover();
+  async function requirePort(force = false) {
+    const port = await discover(force);
     if (port === null)
       throw new Error("The desktop app isn't running on this machine.");
     return port;
   }
   async function pair(name = defaultPairName(), silent = false) {
-    const port = await discover(true);
-    if (port === null)
-      throw new Error("The desktop app isn't running on this machine.");
-    if (options?.pair) {
-      const minted = await options.pair(bridgeOrigin(port));
-      if (typeof minted !== "string" || !minted)
-        throw new Error("Pairing returned no token.");
-      setToken(minted);
-      return minted;
-    }
+    const origin = bridgeOrigin(await requirePort(true));
+    const minted = options?.pair ? await options.pair(origin) : await pairByAccount(origin, name, silent);
+    if (typeof minted !== "string" || !minted)
+      throw new Error("Pairing returned no token.");
+    setToken(minted);
+    return minted;
+  }
+  async function pairByAccount(origin, name, silent) {
     const account = await unifiedToken();
-    const res = await fetch(`${bridgeOrigin(port)}/pair`, {
+    const res = await fetch(`${origin}/pair`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -7334,11 +6618,7 @@ function createBridgeClient(options) {
       throw new Error("The desktop app declined this connection.");
     if (!res.ok)
       throw new Error(`Pairing failed (HTTP ${res.status}).`);
-    const body = await res.json();
-    if (typeof body?.token !== "string" || !body.token)
-      throw new Error("Pairing returned no token.");
-    setToken(body.token);
-    return body.token;
+    return (await res.json())?.token;
   }
   let reauthorizing = null;
   function ensureToken() {
@@ -7361,22 +6641,22 @@ function createBridgeClient(options) {
       ...opts.noTimeout ? {} : { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
     });
   }
-  async function authed(path, opts = {}) {
+  async function withRetry(attempt2) {
     const bearer = token() ?? (options?.pair ? await ensureToken() : null);
     if (!bearer)
       throw new Error("Not connected to the desktop app.");
     let res;
     try {
-      res = await send(path, opts, bearer);
+      res = await attempt2(bearer);
     } catch {
       invalidatePort();
       await discover(true);
-      res = await send(path, opts, bearer);
+      res = await attempt2(bearer);
     }
-    if (res.status === 401) {
-      const fresh = await ensureToken();
-      res = await send(path, opts, fresh);
-    }
+    return res.status === 401 ? await attempt2(await ensureToken()) : res;
+  }
+  async function authed(path, opts = {}) {
+    const res = await withRetry((bearer) => send(path, opts, bearer));
     if (!res.ok)
       throw new Error(`Agent bridge request failed (HTTP ${res.status}).`);
     return res;
@@ -7388,23 +6668,10 @@ function createBridgeClient(options) {
   }
   async function openRunEvents(runId, handlers) {
     const controller = new AbortController;
-    const bearer = token() ?? (options?.pair ? await ensureToken() : null);
-    if (!bearer)
-      throw new Error("Not connected to the desktop app.");
-    const attach = async (b) => await fetch(`${bridgeOrigin(await requirePort())}/runs/${encodeURIComponent(runId)}/events`, {
-      headers: { Authorization: `Bearer ${b}`, Accept: "text/event-stream" },
+    const res = await withRetry(async (bearer) => fetch(`${bridgeOrigin(await requirePort())}/runs/${encodeURIComponent(runId)}/events`, {
+      headers: { Authorization: `Bearer ${bearer}`, Accept: "text/event-stream" },
       signal: controller.signal
-    });
-    let res;
-    try {
-      res = await attach(bearer);
-    } catch {
-      invalidatePort();
-      await discover(true);
-      res = await attach(bearer);
-    }
-    if (res.status === 401)
-      res = await attach(await ensureToken());
+    }));
     if (!res.ok || !res.body) {
       controller.abort();
       throw new Error(`Could not open the run stream (HTTP ${res.status}).`);
@@ -7543,28 +6810,7 @@ function dispatchFrame(frame, handlers) {
   } catch {
     return;
   }
-  switch (name) {
-    case "line":
-      if (typeof data.line === "string")
-        handlers.onLine(data.line);
-      break;
-    case "exit":
-      handlers.onExit({
-        code: typeof data.code === "number" ? data.code : null,
-        canceled: data.canceled === true,
-        stderr: typeof data.stderr === "string" ? data.stderr : ""
-      });
-      break;
-    case "mcp-list":
-      if (typeof data.id === "string")
-        handlers.onMcpList?.(data.id);
-      break;
-    case "mcp-call":
-      if (typeof data.id === "string" && typeof data.name === "string") {
-        handlers.onMcpCall?.(data.id, data.name, data.arguments);
-      }
-      break;
-  }
+  dispatchRunEvent(name, data, handlers);
 }
 // src/localAgents/relayClient.ts
 var REQUEST_TIMEOUT_MS2 = 30000;
@@ -7574,6 +6820,7 @@ var PING_INTERVAL_MS = 25000;
 var TICKET_REFRESH_MARGIN_MS = 5000;
 var BACKOFF_MIN_MS2 = 500;
 var BACKOFF_MAX_MS2 = 15000;
+var DECLINED = "That computer declined this device.";
 async function listRelayHosts() {
   const token = await unifiedToken();
   if (!token)
@@ -7604,20 +6851,25 @@ async function relayFetch(path, init = {}) {
     headers: { ...init.headers, Authorization: `Bearer ${token}` }
   });
 }
-async function relayStatus() {
-  const res = await relayFetch("/status").catch(() => null);
+async function relayJson(path, init) {
+  const res = await relayFetch(path, init).catch(() => null);
   return res?.ok ? await res.json() : null;
 }
-async function knockRelayHost(deviceId) {
-  const res = await relayFetch(`/knock/${encodeURIComponent(deviceId)}`, { method: "POST" }).catch(() => null);
-  return res?.ok ? await res.json() : null;
-}
-async function postRelayPresence(presence) {
-  const res = await relayFetch("/presence", {
+function postJson(body) {
+  return {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(presence)
-  });
+    body: JSON.stringify(body)
+  };
+}
+async function relayStatus() {
+  return relayJson("/status");
+}
+async function knockRelayHost(deviceId) {
+  return relayJson(`/knock/${encodeURIComponent(deviceId)}`, { method: "POST" });
+}
+async function postRelayPresence(presence) {
+  const res = await relayFetch("/presence", postJson(presence));
   if (!res)
     return { status: 0, answer: null };
   return {
@@ -7648,15 +6900,7 @@ function ticketExpiry(ticket) {
   }
 }
 async function fetchRelayTicket(hostDeviceId) {
-  const res = await relayFetch("/ticket", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      hostDeviceId,
-      deviceId: clientDeviceId(),
-      deviceName: clientDeviceName()
-    })
-  });
+  const res = await relayFetch("/ticket", postJson({ hostDeviceId, deviceId: clientDeviceId(), deviceName: clientDeviceName() }));
   if (!res)
     throw new RelayTicketError("Not signed in.", true);
   if (res.status === 503) {
@@ -7747,11 +6991,15 @@ function createConnection(deviceId) {
     while (readyWaiters.length)
       readyWaiters.shift()?.reject(new Error(message));
   }
+  function refuse(message) {
+    lastError.set(message);
+    failReady(message);
+  }
   function notReadyReason() {
     if (!connected.get())
       return lastError.get() ?? "Couldn't reach that computer.";
     if (approval.get() === "denied")
-      return "That computer declined this device.";
+      return DECLINED;
     return "That computer didn't answer in time.";
   }
   function send(frame) {
@@ -7759,6 +7007,11 @@ function createConnection(deviceId) {
       throw new Error("Not connected to that computer.");
     }
     socket.send(JSON.stringify(frame));
+  }
+  function trySend(frame) {
+    try {
+      send(frame);
+    } catch {}
   }
   function request(frame, timeoutMs = REQUEST_TIMEOUT_MS2) {
     const id = crypto.randomUUID();
@@ -7774,30 +7027,16 @@ function createConnection(deviceId) {
       try {
         send({ ...frame, id });
       } catch (err) {
-        pending.delete(id);
-        if (entry.timer)
-          clearTimeout(entry.timer);
+        takePending(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
-  function resolvePending(id, frame) {
+  function takePending(id) {
     const entry = pending.get(id);
-    if (!entry)
-      return;
     pending.delete(id);
-    if (entry.timer)
-      clearTimeout(entry.timer);
-    entry.resolve(frame);
-  }
-  function rejectPending(id, message) {
-    const entry = pending.get(id);
-    if (!entry)
-      return;
-    pending.delete(id);
-    if (entry.timer)
-      clearTimeout(entry.timer);
-    entry.reject(new Error(message));
+    clearTimeout(entry?.timer);
+    return entry;
   }
   function handleFrame(frame) {
     switch (frame.type) {
@@ -7805,9 +7044,7 @@ function createConnection(deviceId) {
         const h = frame.host;
         if (h && typeof h.deviceId === "string")
           host.set(h);
-        try {
-          send({ type: "approve?" });
-        } catch {}
+        trySend({ type: "approve?" });
         break;
       }
       case "approval": {
@@ -7815,10 +7052,8 @@ function createConnection(deviceId) {
         approval.set(state === "approved" || state === "pending" || state === "denied" ? state : "unknown");
         if (approval.get() === "approved")
           settleReady();
-        if (approval.get() === "denied") {
-          failReady("That computer declined this device.");
-          lastError.set("That computer declined this device.");
-        }
+        if (approval.get() === "denied")
+          refuse(DECLINED);
         break;
       }
       case "host-closed":
@@ -7832,45 +7067,30 @@ function createConnection(deviceId) {
       case "list-dir-result":
       case "repo-root-result":
         if (typeof frame.id === "string")
-          resolvePending(frame.id, frame);
+          takePending(frame.id)?.resolve(frame);
         break;
-      case "line": {
-        const run = typeof frame.runId === "string" ? runs.get(frame.runId) : undefined;
-        if (run && typeof frame.line === "string")
-          run.onLine(frame.line);
-        break;
-      }
       case "exit": {
         const runId = typeof frame.runId === "string" ? frame.runId : "";
         const run = runs.get(runId);
         if (!run)
           break;
         runs.delete(runId);
-        run.onExit({
-          code: typeof frame.code === "number" ? frame.code : null,
-          canceled: frame.canceled === true,
-          stderr: typeof frame.stderr === "string" ? frame.stderr : ""
-        });
+        dispatchRunEvent("exit", frame, run);
         break;
       }
-      case "mcp-list": {
-        const run = typeof frame.runId === "string" ? runs.get(frame.runId) : undefined;
-        if (run && typeof frame.id === "string")
-          run.onMcpList?.(frame.id);
-        break;
-      }
+      case "line":
+      case "mcp-list":
       case "mcp-call": {
         const run = typeof frame.runId === "string" ? runs.get(frame.runId) : undefined;
-        if (run && typeof frame.id === "string" && typeof frame.name === "string") {
-          run.onMcpCall?.(frame.id, frame.name, frame.arguments);
-        }
+        if (run)
+          dispatchRunEvent(frame.type, frame, run);
         break;
       }
       case "error": {
         const message = typeof frame.message === "string" ? frame.message : "Relay error";
         lastError.set(message);
         if (typeof frame.id === "string")
-          rejectPending(frame.id, message);
+          takePending(frame.id)?.reject(new Error(message));
         if (typeof frame.runId === "string") {
           const run = runs.get(frame.runId);
           if (run) {
@@ -7887,13 +7107,13 @@ function createConnection(deviceId) {
       runs.delete(runId);
       handlers.onExit({ code: null, canceled: false, stderr: `Relay connection lost: ${reason}` });
     }
-    for (const id of [...pending.keys()])
-      rejectPending(id, `Relay connection lost: ${reason}`);
+    for (const id of [...pending.keys()]) {
+      takePending(id)?.reject(new Error(`Relay connection lost: ${reason}`));
+    }
   }
   function reportOffline() {
     wakeUntil = 0;
-    lastError.set("That computer is offline.");
-    failReady("That computer is offline.");
+    refuse("That computer is offline.");
   }
   async function open() {
     if (closedByUs || opening || socket)
@@ -7920,11 +7140,10 @@ function createConnection(deviceId) {
         if (closedByUs)
           return;
         const message = err instanceof Error ? err.message : String(err);
-        lastError.set(message);
         if (err instanceof RelayTicketError && err.fatal)
-          failReady(message);
-        else
-          scheduleRetry();
+          return refuse(message);
+        lastError.set(message);
+        scheduleRetry();
         return;
       }
       if (closedByUs)
@@ -7973,20 +7192,12 @@ function createConnection(deviceId) {
       if (event.code === 4403) {
         wakeUntil = 0;
         approval.set("denied");
-        lastError.set("That computer isn't yours to use.");
-        failReady("That computer isn't yours to use.");
-        return;
+        return refuse("That computer isn't yours to use.");
       }
       if (event.code === 4404) {
         if (Date.now() >= wakeUntil)
           return reportOffline();
-        if (!retryTimer && !closedByUs) {
-          retryTimer = setTimeout(() => {
-            retryTimer = null;
-            open();
-          }, WAKE_RETRY_MS);
-        }
-        return;
+        return scheduleRetry(WAKE_RETRY_MS);
       }
       wakeUntil = 0;
       if (readyWaiters.length)
@@ -7996,17 +7207,22 @@ function createConnection(deviceId) {
       lastError.set("Relay connection error.");
     };
   }
-  function scheduleRetry() {
+  function scheduleRetry(fixedMs) {
     if (closedByUs || retryTimer)
       return;
-    const delay2 = backoff;
-    backoff = Math.min(backoff * 2, BACKOFF_MAX_MS2);
+    const delay2 = fixedMs ?? backoff;
+    if (fixedMs === undefined)
+      backoff = Math.min(backoff * 2, BACKOFF_MAX_MS2);
     retryTimer = setTimeout(() => {
       retryTimer = null;
       open();
     }, delay2);
   }
   open();
+  async function ask(frame, timeoutMs) {
+    await conn.ready();
+    return request(frame, timeoutMs);
+  }
   const conn = {
     deviceId,
     approval,
@@ -8017,7 +7233,7 @@ function createConnection(deviceId) {
       if (connected.get() && approval.get() === "approved")
         return Promise.resolve();
       if (approval.get() === "denied") {
-        return Promise.reject(new Error("That computer declined this device."));
+        return Promise.reject(new Error(DECLINED));
       }
       if (!retryTimer)
         open();
@@ -8037,36 +7253,28 @@ function createConnection(deviceId) {
       });
     },
     async detect() {
-      await conn.ready();
-      const frame = await request({ type: "detect" });
+      const frame = await ask({ type: "detect" });
       return {
         claudeCode: normalizeDetect(frame.claudeCode),
         cursor: normalizeDetect(frame.cursor)
       };
     },
     async cursorModels(json) {
-      await conn.ready();
-      const frame = await request({ type: "cursor-models", format: json ? "json" : "text" });
+      const frame = await ask({ type: "cursor-models", format: json ? "json" : "text" });
       return typeof frame.output === "string" ? frame.output : "";
     },
     async pickFolder() {
-      await conn.ready();
-      const frame = await request({ type: "pick-folder" }, null);
+      const frame = await ask({ type: "pick-folder" }, null);
       return typeof frame.path === "string" ? frame.path : null;
     },
     async listDir(path) {
-      await conn.ready();
-      const frame = await request({
-        type: "list-dir",
-        ...path !== undefined ? { path } : {}
-      });
+      const frame = await ask({ type: "list-dir", ...path !== undefined ? { path } : {} });
       return normalizeDirListing(frame);
     },
     async repoRoots(paths) {
       if (!paths.length)
         return [];
-      await conn.ready();
-      const frame = await request({ type: "repo-root", paths });
+      const frame = await ask({ type: "repo-root", paths });
       const roots = Array.isArray(frame.roots) ? frame.roots : [];
       return paths.map((_, i) => {
         const r = roots[i];
@@ -8084,14 +7292,10 @@ function createConnection(deviceId) {
       }
     },
     stopRun(runId) {
-      try {
-        send({ type: "stop", runId });
-      } catch {}
+      trySend({ type: "stop", runId });
     },
     mcpResult(id, result) {
-      try {
-        send({ type: "mcp-result", id, result });
-      } catch {}
+      trySend({ type: "mcp-result", id, result });
     },
     close() {
       closedByUs = true;
@@ -8115,6 +7319,65 @@ function normalizeDetect(value) {
     path: typeof v?.path === "string" ? v.path : null
   };
 }
+// src/localAgents/_internal/toolServer.ts
+function errorResult(message) {
+  return { content: [{ type: "text", text: message }], isError: true };
+}
+function stableStringify(value) {
+  if (value === null || typeof value !== "object")
+    return JSON.stringify(value);
+  if (Array.isArray(value))
+    return `[${value.map(stableStringify).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(",")}}`;
+}
+function inflightKey(name, args) {
+  return `${name} ${stableStringify(args)}`;
+}
+function toMcpToolDef(spec) {
+  const fn = spec.definition.function;
+  return {
+    name: fn.name,
+    description: fn.description ?? "",
+    inputSchema: fn.parameters ?? {
+      type: "object",
+      properties: {}
+    }
+  };
+}
+function createToolServer(tools, signal) {
+  const inflight = new Map;
+  async function execute(name, args) {
+    const spec = tools?.find((t) => t.definition.function.name === name);
+    if (!spec)
+      return errorResult(`tool "${name}" is not available`);
+    const input = args && typeof args === "object" ? args : {};
+    try {
+      const result = await spec.execute(input, signal);
+      return { content: [{ type: "text", text: result.content }], isError: !!result.isError };
+    } catch (err) {
+      return errorResult(err instanceof Error ? err.message : String(err));
+    }
+  }
+  return {
+    list() {
+      return (tools ?? []).map(toMcpToolDef);
+    },
+    call(name, args) {
+      const key = inflightKey(name, args);
+      let call = inflight.get(key);
+      if (!call) {
+        call = execute(name, args).finally(() => {
+          if (inflight.get(key) === call)
+            inflight.delete(key);
+        });
+        inflight.set(key, call);
+      }
+      return call;
+    }
+  };
+}
+
 // src/localAgents/transport.ts
 var PREF_KEY = "unified.agentCompute.source";
 function initialStatus() {
@@ -8260,10 +7523,7 @@ async function refreshBridgeIdentity() {
     patch({
       bridgeDeviceId: typeof detected.deviceId === "string" ? detected.deviceId : null,
       bridgeDeviceName: typeof detected.deviceName === "string" ? detected.deviceName : null,
-      bridgeCapabilities: {
-        claudeCode: detected.claudeCode?.found === true,
-        cursor: detected.cursor?.found === true
-      }
+      bridgeCapabilities: capsOf(detected)
     });
   } catch {
     patch({ bridgeDeviceId: null, bridgeDeviceName: null, bridgeCapabilities: null });
@@ -8312,7 +7572,7 @@ function listLocalAgentDevices(snapshot) {
   const bridged = s.bridgeAvailable === true && s.bridgePaired === true;
   const selfHost = bridged && s.bridgeDeviceId ? s.relayHosts.find((h) => h.deviceId === s.bridgeDeviceId) ?? null : null;
   if (bridged) {
-    const merged = mergeCaps(s.bridgeCapabilities, hostCaps(selfHost));
+    const merged = mergeCaps(s.bridgeCapabilities, selfHost && capsOf(selfHost.capabilities));
     devices.push({
       id: "bridge",
       kind: "bridge",
@@ -8331,18 +7591,16 @@ function listLocalAgentDevices(snapshot) {
       kind: "relay",
       name: host.deviceName || host.deviceId,
       online: true,
-      capabilities: hostCaps(host) ?? { claudeCode: false, cursor: false },
+      capabilities: capsOf(host.capabilities),
       pref: { kind: "relay", deviceId: host.deviceId }
     });
   }
   return devices;
 }
-function hostCaps(host) {
-  if (!host)
-    return null;
+function capsOf(reported) {
   return {
-    claudeCode: host.capabilities?.claudeCode?.found === true,
-    cursor: host.capabilities?.cursor?.found === true
+    claudeCode: reported?.claudeCode?.found === true,
+    cursor: reported?.cursor?.found === true
   };
 }
 function mergeCaps(a, b) {
@@ -8372,8 +7630,8 @@ async function detectAgents(pref) {
     return NOT_FOUND;
   if (source.kind === "bridge") {
     try {
-      const { claudeCode, cursor } = await bridgeDetect();
-      return { claudeCode, cursor };
+      const { claudeCode: claudeCode2, cursor: cursor2 } = await bridgeDetect();
+      return { claudeCode: claudeCode2, cursor: cursor2 };
     } catch {
       return NOT_FOUND;
     }
@@ -8381,21 +7639,26 @@ async function detectAgents(pref) {
   const host = status.get().relayHosts.find((h) => h.deviceId === source.deviceId);
   if (!host)
     return NOT_FOUND;
+  const { claudeCode, cursor } = capsOf(host.capabilities);
   return {
-    claudeCode: { found: host.capabilities?.claudeCode?.found === true, path: null },
-    cursor: { found: host.capabilities?.cursor?.found === true, path: null }
+    claudeCode: { found: claudeCode, path: null },
+    cursor: { found: cursor, path: null }
   };
+}
+var BRIDGE_VERBS = {
+  cursorModels: bridgeCursorModels,
+  pickFolder: bridgePickFolder,
+  listDir: bridgeListDir
+};
+function verbsFor(source) {
+  return source.kind === "bridge" ? BRIDGE_VERBS : connectRelayHost(source.deviceId);
 }
 async function cursorModelsOutput(json, pref) {
   const source = await sourceFor(pref);
   if (!source)
     return { ok: false, output: "" };
   try {
-    if (source.kind === "bridge") {
-      const output2 = await bridgeCursorModels(json);
-      return { ok: !!output2.trim(), output: output2 };
-    }
-    const output = await connectRelayHost(source.deviceId).cursorModels(json);
+    const output = await verbsFor(source).cursorModels(json);
     return { ok: !!output.trim(), output };
   } catch {
     return { ok: false, output: "" };
@@ -8405,17 +7668,13 @@ async function pickWorkspaceFolder(pref) {
   const source = await sourceFor(pref);
   if (!source)
     return null;
-  if (source.kind === "bridge")
-    return await bridgePickFolder();
-  return await connectRelayHost(source.deviceId).pickFolder();
+  return await verbsFor(source).pickFolder();
 }
 async function listLocalAgentDir(path, pref) {
   const source = await sourceFor(pref);
   if (!source)
     return null;
-  if (source.kind === "bridge")
-    return await bridgeListDir(path);
-  return await connectRelayHost(source.deviceId).listDir(path);
+  return await verbsFor(source).listDir(path);
 }
 async function startAgentRun(lane, args, handlers, pref) {
   const source = await sourceFor(pref);
@@ -8440,18 +7699,14 @@ function mcpRouter(handlers, answer) {
   return {
     onMcpList: (id) => answer(id, { tools: handlers.onMcpList() }),
     onMcpCall: (id, name, args) => {
-      handlers.onMcpCall(name, args).then((result) => answer(id, result), (err) => answer(id, {
-        content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
-        isError: true
-      }));
+      handlers.onMcpCall(name, args).then((result) => answer(id, result), (err) => answer(id, errorResult(err instanceof Error ? err.message : String(err))));
     }
   };
 }
 async function startBridgeRun(lane, args, handlers) {
-  const answer = (id, result) => {
+  const mcp = mcpRouter(handlers, (id, result) => {
     bridgeMcpResult(id, result).catch(() => {});
-  };
-  const mcp = mcpRouter(handlers, answer);
+  });
   let stream = null;
   let done = false;
   const finish = (exit) => {
@@ -8464,8 +7719,7 @@ async function startBridgeRun(lane, args, handlers) {
   stream = await openRunEvents(args.runId, {
     onLine: handlers.onLine,
     onExit: finish,
-    onMcpList: mcp.onMcpList,
-    onMcpCall: mcp.onMcpCall,
+    ...mcp,
     onError: (message) => finish({ code: null, canceled: false, stderr: message })
   });
   try {
@@ -8482,14 +7736,8 @@ async function startBridgeRun(lane, args, handlers) {
 }
 async function startRelayRun(deviceId, lane, args, handlers) {
   const conn = connectRelayHost(deviceId);
-  const answer = (id, result) => conn.mcpResult(id, result);
-  const mcp = mcpRouter(handlers, answer);
-  await conn.startRun({ lane, ...startPayload(lane, args) }, {
-    onLine: handlers.onLine,
-    onExit: handlers.onExit,
-    onMcpList: mcp.onMcpList,
-    onMcpCall: mcp.onMcpCall
-  });
+  const mcp = mcpRouter(handlers, (id, result) => conn.mcpResult(id, result));
+  await conn.startRun({ lane, ...startPayload(lane, args) }, { onLine: handlers.onLine, onExit: handlers.onExit, ...mcp });
   return {
     stop() {
       conn.stopRun(args.runId);
@@ -8572,18 +7820,7 @@ function fromJsonValue(value) {
     }
     return;
   };
-  let list = null;
-  if (Array.isArray(value))
-    list = value;
-  else if (value && typeof value === "object") {
-    const obj = value;
-    for (const k of ["models", "data", "items", "result"]) {
-      if (Array.isArray(obj[k])) {
-        list = obj[k];
-        break;
-      }
-    }
-  }
+  const list = Array.isArray(value) ? value : ["models", "data", "items", "result"].map((k) => value?.[k]).find(Array.isArray);
   if (!list)
     return [];
   const out = [];
@@ -8624,20 +7861,20 @@ function fromText(raw) {
     line = line.replace(DEFAULT_MARK_RE, "").trim();
     line = line.replace(/^[-*•>]\s+/, "");
     const paren = /^(.*?)\s*\(([a-z0-9][a-z0-9._-]*)\)\s*$/.exec(line);
-    if (paren && plausibleTextId(paren[2])) {
-      const id2 = paren[2];
-      const name = paren[1].trim() || prettifyModelId(id2);
-      out.push({ id: id2, name, ...isDefault ? { isDefault: true } : {} });
-      continue;
+    let id = paren?.[2];
+    let name = paren?.[1];
+    if (!id || !plausibleTextId(id)) {
+      const m = /^([^\s:—–-]+(?:-[^\s:—–]+)*)\s*(?:[—–:-]\s*|\s{2,}|\s+)?(.*)$/.exec(line);
+      id = m?.[1];
+      name = m?.[2];
+      if (!id || !plausibleTextId(id))
+        continue;
     }
-    const m = /^([^\s:—–-]+(?:-[^\s:—–]+)*)\s*(?:[—–:-]\s*|\s{2,}|\s+)?(.*)$/.exec(line);
-    if (!m)
-      continue;
-    const id = m[1];
-    if (!plausibleTextId(id))
-      continue;
-    const rest = m[2].trim();
-    out.push({ id, name: rest || prettifyModelId(id), ...isDefault ? { isDefault: true } : {} });
+    out.push({
+      id,
+      name: name?.trim() || prettifyModelId(id),
+      ...isDefault ? { isDefault: true } : {}
+    });
   }
   return out;
 }
@@ -8649,9 +7886,7 @@ function parseCursorModelList(raw) {
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
       entries = fromJsonValue(JSON.parse(trimmed));
-    } catch {
-      entries = [];
-    }
+    } catch {}
   }
   if (!entries.length)
     entries = fromText(trimmed);
@@ -8664,27 +7899,16 @@ function parseCursorModelList(raw) {
   });
 }
 var CURSOR_FAMILIES = ["grok", "composer", "kimi"];
-var EFFORT_TOKENS = new Set([
-  "fast",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "none",
-  "minimal",
-  "thinking"
-]);
-var EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-var MODE_FLAGS = new Set(["fast", "thinking"]);
-var MODE_ORDER = ["fast", "thinking"];
+var EFFORT_LEVELS = EFFORT_LEVEL_LABELS.map((l) => l.id);
+var MODE_FLAGS = ["fast", "thinking"];
+var EFFORT_TOKENS = new Set([...MODE_FLAGS, ...EFFORT_LEVELS]);
 function splitVariant(id) {
   const toks = tokensOf(id);
   const suffix = [];
   while (toks.length > 1 && EFFORT_TOKENS.has(toks[toks.length - 1]))
     suffix.unshift(toks.pop());
   const level = suffix.find((t) => EFFORT_LEVELS.includes(t)) ?? null;
-  const flags = suffix.filter((t) => MODE_FLAGS.has(t)).sort();
+  const flags = suffix.filter((t) => MODE_FLAGS.includes(t)).sort();
   return { base: toks.join("-"), level, flags };
 }
 var EFFORT_WORDS_RE = /\b(fast|low|medium|high|extra high|xhigh|max|none|minimal|thinking)\b/gi;
@@ -8692,12 +7916,6 @@ var tokensOf = (id) => id.split(/[-_]/).filter(Boolean);
 function familyOf(id, families = CURSOR_FAMILIES) {
   const toks = tokensOf(id);
   return families.find((f) => toks.includes(f)) ?? null;
-}
-function baseModelId(id) {
-  const toks = tokensOf(id);
-  while (toks.length > 1 && EFFORT_TOKENS.has(toks[toks.length - 1]))
-    toks.pop();
-  return toks.join("-");
 }
 function versionOf(base, family) {
   const toks = tokensOf(base);
@@ -8724,17 +7942,8 @@ function pickLatestPerFamily(entries, families = CURSOR_FAMILIES) {
     const members = entries.filter((e) => e.id !== "auto" && familyOf(e.id, families) === family);
     if (!members.length)
       continue;
-    let bestBase = null;
-    let bestVersion = [];
-    for (const m of members) {
-      const base = baseModelId(m.id);
-      const v = versionOf(base, family);
-      if (bestBase === null || compareVersions(v, bestVersion) > 0) {
-        bestBase = base;
-        bestVersion = v;
-      }
-    }
-    const siblings = members.filter((m) => baseModelId(m.id) === bestBase).sort((a, b) => effortWordCount(a.name) - effortWordCount(b.name) || Number(a.id.endsWith("-fast")) - Number(b.id.endsWith("-fast")) || a.id.length - b.id.length);
+    const bestBase = members.map((m) => splitVariant(m.id).base).reduce((best, base) => compareVersions(versionOf(base, family), versionOf(best, family)) > 0 ? base : best);
+    const siblings = members.filter((m) => splitVariant(m.id).base === bestBase).sort((a, b) => effortWordCount(a.name) - effortWordCount(b.name) || Number(a.id.endsWith("-fast")) - Number(b.id.endsWith("-fast")) || a.id.length - b.id.length);
     const canonical = siblings[0];
     const canon = splitVariant(canonical.id);
     const rows = siblings.map((v) => ({ v, parts: splitVariant(v.id) })).filter(({ parts }) => canon.flags.every((f) => parts.flags.includes(f)));
@@ -8751,7 +7960,7 @@ function pickLatestPerFamily(entries, families = CURSOR_FAMILIES) {
       cliId: v.id,
       ...v.id === canonical.id ? { default: true } : {}
     }));
-    const modes = [...extras].sort((a, b) => MODE_ORDER.indexOf(a) - MODE_ORDER.indexOf(b));
+    const modes = [...extras].sort((a, b) => MODE_FLAGS.indexOf(a) - MODE_FLAGS.indexOf(b));
     out.push({
       ...canonical,
       ...levels.length >= 2 ? { efforts: levels } : {},
@@ -8799,17 +8008,21 @@ function claudeCodeModelName(alias) {
     return "Claude Code";
   return CLAUDE_MODELS.find((m) => m.alias === alias)?.name ?? `Claude ${alias}`;
 }
-var CLAUDE_CODE_CONTEXT_SIZE = 200000;
-var CURSOR_CONTEXT_SIZE = 200000;
+var CONTEXT_SIZE = 200000;
+function catalogRow(prefix, slug, name, author, ownedBy) {
+  return {
+    id: `${prefix}${slug}`,
+    "model-id": `${prefix}${slug}`,
+    name,
+    author,
+    type: "text",
+    owned_by: ownedBy,
+    context_size: CONTEXT_SIZE
+  };
+}
 function claudeCodeModels() {
   return CLAUDE_MODELS.map((m) => ({
-    id: `${CLAUDE_CODE_MODEL_PREFIX}${m.alias}`,
-    "model-id": `${CLAUDE_CODE_MODEL_PREFIX}${m.alias}`,
-    name: m.name,
-    author: "Claude Code",
-    type: "text",
-    owned_by: "claude-code",
-    context_size: CLAUDE_CODE_CONTEXT_SIZE,
+    ...catalogRow(CLAUDE_CODE_MODEL_PREFIX, m.alias, m.name, "Claude Code", "claude-code"),
     ...m.effort ? { efforts: CLAUDE_EFFORTS } : {}
   }));
 }
@@ -8868,13 +8081,7 @@ function invalidateCursorModels() {
 async function cursorModels(pref) {
   const ordered = pickLatestPerFamily(await listCursorModels(pref));
   return ordered.map((m) => ({
-    id: `${CURSOR_MODEL_PREFIX}${m.id}`,
-    "model-id": `${CURSOR_MODEL_PREFIX}${m.id}`,
-    name: m.id === "auto" ? "Cursor Agent" : m.name,
-    author: "Cursor",
-    type: "text",
-    owned_by: "cursor",
-    context_size: CURSOR_CONTEXT_SIZE,
+    ...catalogRow(CURSOR_MODEL_PREFIX, m.id, m.id === "auto" ? "Cursor Agent" : m.name, "Cursor", "cursor"),
     ...m.efforts ? {
       efforts: m.efforts.map((e) => ({
         id: e.id,
@@ -8990,84 +8197,24 @@ function sessionFor(key, conversationId) {
     return null;
   return loadSessions(key)[conversationId] ?? null;
 }
-function forgetSession(key, conversationId) {
+function editSessions(key, edit) {
   try {
     const sessions = loadSessions(key);
-    delete sessions[conversationId];
+    edit(sessions);
     globalThis.localStorage?.setItem(key, JSON.stringify(sessions));
   } catch {}
+}
+function forgetSession(key, conversationId) {
+  editSessions(key, (sessions) => {
+    delete sessions[conversationId];
+  });
 }
 function rememberSession(key, conversationId, sessionId) {
   if (isEphemeralConversation(conversationId))
     return;
-  try {
-    const sessions = loadSessions(key);
+  editSessions(key, (sessions) => {
     sessions[conversationId] = sessionId;
-    globalThis.localStorage?.setItem(key, JSON.stringify(sessions));
-  } catch {}
-}
-
-// src/localAgents/_internal/toolServer.ts
-function stableStringify(value) {
-  if (value === null || typeof value !== "object")
-    return JSON.stringify(value);
-  if (Array.isArray(value))
-    return `[${value.map(stableStringify).join(",")}]`;
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(",")}}`;
-}
-function inflightKey(name, args) {
-  return `${name} ${stableStringify(args)}`;
-}
-function toMcpToolDef(spec) {
-  const fn = spec.definition.function;
-  return {
-    name: fn.name,
-    description: fn.description ?? "",
-    inputSchema: fn.parameters ?? {
-      type: "object",
-      properties: {}
-    }
-  };
-}
-function createToolServer(tools, signal) {
-  const inflight = new Map;
-  async function execute(name, args) {
-    const spec = tools?.find((t) => t.definition.function.name === name);
-    if (!spec) {
-      return {
-        content: [{ type: "text", text: `tool "${name}" is not available` }],
-        isError: true
-      };
-    }
-    const input = args && typeof args === "object" ? args : {};
-    try {
-      const result = await spec.execute(input, signal);
-      return { content: [{ type: "text", text: result.content }], isError: !!result.isError };
-    } catch (err) {
-      return {
-        content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
-        isError: true
-      };
-    }
-  }
-  return {
-    list() {
-      return (tools ?? []).map(toMcpToolDef);
-    },
-    call(name, args) {
-      const key = inflightKey(name, args);
-      let call = inflight.get(key);
-      if (!call) {
-        call = execute(name, args).finally(() => {
-          if (inflight.get(key) === call)
-            inflight.delete(key);
-        });
-        inflight.set(key, call);
-      }
-      return call;
-    }
-  };
+  });
 }
 
 // src/localAgents/_internal/translators.ts
@@ -9076,48 +8223,63 @@ var MCP_TOOL_PREFIX = "mcp__unifiedapp__";
 function claudeToolName(name) {
   return name.startsWith(MCP_TOOL_PREFIX) ? name.slice(MCP_TOOL_PREFIX.length) : name;
 }
-function stringifyToolResult(content) {
-  let text;
-  if (typeof content === "string") {
-    text = content;
-  } else if (Array.isArray(content)) {
-    text = content.map((block) => {
-      const b = block;
-      return typeof b?.text === "string" ? b.text : JSON.stringify(block);
-    }).join(`
-`);
-  } else {
-    try {
-      text = JSON.stringify(content ?? "");
-    } catch {
-      text = "[unserializable tool result]";
-    }
+function safeStringify(value) {
+  try {
+    return JSON.stringify(value ?? {});
+  } catch {
+    return "[unserializable tool result]";
   }
+}
+function truncate(text) {
   return text.length > TOOL_RESULT_MAX_CHARS ? `${text.slice(0, TOOL_RESULT_MAX_CHARS)}…` : text;
 }
+function stringifyToolResult(content) {
+  if (typeof content === "string")
+    return truncate(content);
+  if (!Array.isArray(content))
+    return truncate(safeStringify(content ?? ""));
+  const texts = content.map((block) => {
+    const b = block;
+    return typeof b?.text === "string" ? b.text : JSON.stringify(block);
+  });
+  return truncate(texts.join(`
+`));
+}
+function createStream(onEvent, handle) {
+  const stream = {
+    allText: "",
+    toolActivity: false,
+    sessionId: undefined,
+    result: null,
+    emitText(delta) {
+      if (!delta)
+        return;
+      stream.allText += delta;
+      onEvent({ type: "text_delta", delta });
+    },
+    handleLine(line) {
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return;
+      }
+      handle(ev);
+    }
+  };
+  return stream;
+}
 function createClaudeCodeStreamTranslator(onEvent) {
-  let allText = "";
   let seenText = "";
   let seenThinking = "";
   let lastAggregate = "";
-  let toolActivity = false;
-  let sessionId;
-  let result = null;
   const partialTools = new Map;
-  const emitText = (delta) => {
-    if (!delta)
-      return;
-    allText += delta;
-    onEvent({ type: "text_delta", delta });
-  };
-  const emitSuffix = (full, seen, emit) => {
-    if (full.startsWith(seen)) {
-      const suffix = full.slice(seen.length);
-      if (suffix.trim())
-        emit(suffix);
-      return full;
-    }
-    emit(full);
+  const emitThinking = (delta) => onEvent({ type: "thinking_delta", delta });
+  const emitSuffix = (full, seen, emit2) => {
+    if (!full.startsWith(seen))
+      emit2(full);
+    else if (full.slice(seen.length).trim())
+      emit2(full.slice(seen.length));
     return full;
   };
   const handleStreamEvent = (event) => {
@@ -9138,10 +8300,10 @@ function createClaudeCodeStreamTranslator(onEvent) {
         const delta = event.delta ?? {};
         if (delta.type === "text_delta" && typeof delta.text === "string") {
           seenText += delta.text;
-          emitText(delta.text);
+          stream.emitText(delta.text);
         } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
           seenThinking += delta.thinking;
-          onEvent({ type: "thinking_delta", delta: delta.thinking });
+          emitThinking(delta.thinking);
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
           const pending = partialTools.get(index);
           if (pending) {
@@ -9165,22 +8327,20 @@ function createClaudeCodeStreamTranslator(onEvent) {
     if (message.model === "<synthetic>")
       return;
     const content = Array.isArray(message.content) ? message.content : [];
-    const textBlocks = content.filter((b) => b?.type === "text");
-    const thinkingBlocks = content.filter((b) => b?.type === "thinking");
-    const fullThinking = thinkingBlocks.map((b) => b.thinking ?? "").join("");
-    if (fullThinking) {
-      seenThinking = emitSuffix(fullThinking, seenThinking, (d) => onEvent({ type: "thinking_delta", delta: d }));
-    }
-    const fullText = textBlocks.map((b) => b.text ?? "").join("");
+    const joined = (type) => content.filter((b) => b?.type === type).map((b) => b?.[type]).join("");
+    const fullThinking = joined("thinking");
+    if (fullThinking)
+      seenThinking = emitSuffix(fullThinking, seenThinking, emitThinking);
+    const fullText = joined("text");
     if (fullText && fullText.trim() !== lastAggregate.trim()) {
-      seenText = emitSuffix(fullText, seenText, emitText);
+      seenText = emitSuffix(fullText, seenText, stream.emitText);
       lastAggregate = fullText;
     }
     for (const block of content) {
       const b = block;
       if (b?.type !== "tool_use" || typeof b.name !== "string")
         continue;
-      toolActivity = true;
+      stream.toolActivity = true;
       onEvent({
         type: "tool_use",
         id: typeof b.id === "string" ? b.id : crypto.randomUUID(),
@@ -9191,15 +8351,9 @@ function createClaudeCodeStreamTranslator(onEvent) {
       lastAggregate = "";
     }
   };
-  const handleLine = (line) => {
-    let ev;
-    try {
-      ev = JSON.parse(line);
-    } catch {
-      return;
-    }
+  const stream = createStream(onEvent, (ev) => {
     if (typeof ev.session_id === "string" && ev.session_id)
-      sessionId = ev.session_id;
+      stream.sessionId = ev.session_id;
     if (ev.parent_tool_use_id)
       return;
     switch (ev.type) {
@@ -9232,31 +8386,16 @@ function createClaudeCodeStreamTranslator(onEvent) {
         if (inputTokens || outputTokens) {
           onEvent({ type: "usage", usage: { inputTokens, outputTokens } });
         }
-        result = {
+        stream.result = {
           isError: ev.is_error === true,
           text: typeof ev.result === "string" ? ev.result : "",
-          ...sessionId !== undefined ? { sessionId } : {}
+          ...stream.sessionId !== undefined ? { sessionId: stream.sessionId } : {}
         };
         break;
       }
     }
-  };
-  return {
-    handleLine,
-    emitText,
-    get allText() {
-      return allText;
-    },
-    get toolActivity() {
-      return toolActivity;
-    },
-    get sessionId() {
-      return sessionId;
-    },
-    get result() {
-      return result;
-    }
-  };
+  });
+  return stream;
 }
 var AUTH_FAILURE_RE = /failed to authenticate|oauth session expired|invalid api key|not logged in|please run .*(login|auth)/i;
 function explainFailure(detail) {
@@ -9270,13 +8409,6 @@ function isMissingSession(stderr) {
 }
 function isRecord(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
-}
-function safeStringify(value) {
-  try {
-    return JSON.stringify(value ?? {});
-  } catch {
-    return "[unserializable tool result]";
-  }
 }
 function mcpToolResultText(result) {
   const blocks = result.content;
@@ -9297,24 +8429,9 @@ function cursorToolName(toolCall) {
   };
 }
 function createCursorStreamTranslator(onEvent) {
-  let allText = "";
   let segmentText = "";
   let lastAggregate = "";
-  let toolActivity = false;
-  let result = null;
-  const emitText = (delta) => {
-    if (!delta)
-      return;
-    allText += delta;
-    onEvent({ type: "text_delta", delta });
-  };
-  const handleLine = (line) => {
-    let ev;
-    try {
-      ev = JSON.parse(line);
-    } catch {
-      return;
-    }
+  const stream = createStream(onEvent, (ev) => {
     switch (ev.type) {
       case "assistant": {
         const message = ev.message;
@@ -9324,15 +8441,15 @@ function createCursorStreamTranslator(onEvent) {
         const isDelta = "timestamp_ms" in ev && !("model_call_id" in ev);
         if (isDelta) {
           segmentText += text;
-          emitText(text);
+          stream.emitText(text);
         } else {
           if (text.startsWith(segmentText)) {
             const suffix = text.slice(segmentText.length);
             if (suffix.trim())
-              emitText(suffix);
+              stream.emitText(suffix);
             segmentText = text;
           } else if (text.trim() !== lastAggregate.trim()) {
-            emitText(text);
+            stream.emitText(text);
             segmentText += text;
           }
           lastAggregate = text;
@@ -9355,7 +8472,7 @@ function createCursorStreamTranslator(onEvent) {
             name = a.name.replace(/^unifiedapp-/, "");
           args = a.args;
         }
-        toolActivity = true;
+        stream.toolActivity = true;
         segmentText = "";
         lastAggregate = "";
         if (ev.subtype === "started") {
@@ -9384,15 +8501,12 @@ function createCursorStreamTranslator(onEvent) {
             isError = true;
             content = safeStringify(res);
           }
-          if (content.length > TOOL_RESULT_MAX_CHARS) {
-            content = `${content.slice(0, TOOL_RESULT_MAX_CHARS)}…`;
-          }
-          onEvent({ type: "tool_result", toolUseId: callId, content, isError });
+          onEvent({ type: "tool_result", toolUseId: callId, content: truncate(content), isError });
         }
         break;
       }
       case "result": {
-        result = {
+        stream.result = {
           isError: ev.is_error === true,
           text: typeof ev.result === "string" ? ev.result : "",
           ...typeof ev.session_id === "string" ? { sessionId: ev.session_id } : {}
@@ -9400,20 +8514,8 @@ function createCursorStreamTranslator(onEvent) {
         break;
       }
     }
-  };
-  return {
-    handleLine,
-    emitText,
-    get allText() {
-      return allText;
-    },
-    get toolActivity() {
-      return toolActivity;
-    },
-    get result() {
-      return result;
-    }
-  };
+  });
+  return stream;
 }
 
 // src/localAgents/run.ts
@@ -9433,7 +8535,7 @@ function flattenParts(parts) {
   return parts.map((p) => p && typeof p === "object" && ("text" in p) ? String(p.text ?? "") : "").filter(Boolean).join(`
 `);
 }
-function runAttempt(lane, opts, messages, userText, system, signal, onEvent, resume, scope) {
+function runAttempt(lane, opts, messages, userText, system, signal, onEvent, resume, scope, sessionsKey) {
   const modelId = opts.model;
   const runId = crypto.randomUUID();
   const folded = foldHistoryPrompt(messages, userText, !!resume);
@@ -9441,7 +8543,6 @@ function runAttempt(lane, opts, messages, userText, system, signal, onEvent, res
   const tools = createToolServer(opts.tools, signal);
   const mcp = !!opts.tools?.length;
   const translator = lane === "claude-code" ? createClaudeCodeStreamTranslator(onEvent) : createCursorStreamTranslator(onEvent);
-  const sessionsKey = lane === "claude-code" ? CLAUDE_CODE_SESSIONS_KEY : CURSOR_SESSIONS_KEY;
   return new Promise((resolve) => {
     let settled = false;
     let handle = null;
@@ -9457,6 +8558,7 @@ function runAttempt(lane, opts, messages, userText, system, signal, onEvent, res
     };
     signal.addEventListener("abort", onAbort);
     const produced = () => translator.allText.length > 0 || translator.toolActivity;
+    const cancel = (producedOutput) => finish({ ok: false, canceled: true, model: modelId, producedOutput, messages });
     const fail = (error, sessionMissing = false) => finish({
       ok: false,
       error,
@@ -9467,15 +8569,14 @@ function runAttempt(lane, opts, messages, userText, system, signal, onEvent, res
     });
     (async () => {
       try {
-        if (signal.aborted) {
-          finish({ ok: false, canceled: true, model: modelId, producedOutput: false, messages });
-          return;
-        }
+        if (signal.aborted)
+          return cancel(false);
         handle = await startAgentRun(lane, {
           runId,
           prompt,
           model: lane === "claude-code" ? claudeCodeCliModel(modelId) : cursorCliModel(modelId),
-          ...lane === "claude-code" ? { effort: opts.effort ?? null, systemPrompt: system || null } : {},
+          effort: opts.effort ?? null,
+          systemPrompt: system || null,
           resume,
           workspace: opts.workspace ?? null,
           trustWorkspace: opts.trustWorkspace ?? false,
@@ -9486,16 +8587,8 @@ function runAttempt(lane, opts, messages, userText, system, signal, onEvent, res
           onMcpList: () => tools.list(),
           onMcpCall: (name, args) => tools.call(name, args),
           onExit({ code, canceled, stderr }) {
-            if (canceled || signal.aborted) {
-              finish({
-                ok: false,
-                canceled: true,
-                model: modelId,
-                producedOutput: produced(),
-                messages
-              });
-              return;
-            }
+            if (canceled || signal.aborted)
+              return cancel(produced());
             const sessionId = translator.result?.sessionId ?? translator.sessionId;
             if (sessionId)
               rememberSession(sessionsKey, scope, sessionId);
@@ -9539,29 +8632,23 @@ async function runLocalAgent(opts) {
   const sessionsKey = lane === "claude-code" ? CLAUDE_CODE_SESSIONS_KEY : CURSOR_SESSIONS_KEY;
   const resume = sessionFor(sessionsKey, scope);
   const system = opts.system ?? systemText(messages);
-  const attempt = await runAttempt(lane, opts, messages, promptText, system, signal, onEvent, resume, scope);
-  if (resume && attempt.sessionMissing && !attempt.producedOutput && !signal.aborted) {
+  const run = (resume2) => runAttempt(lane, opts, messages, promptText, system, signal, onEvent, resume2, scope, sessionsKey);
+  let attempt2 = await run(resume);
+  if (resume && attempt2.sessionMissing && !attempt2.producedOutput && !signal.aborted) {
     forgetSession(sessionsKey, scope);
-    const retry = await runAttempt(lane, opts, messages, promptText, system, signal, onEvent, null, scope);
-    return published(retry);
+    attempt2 = await run(null);
   }
-  return published(attempt);
+  return published(attempt2);
 }
-function published(attempt) {
-  const { sessionMissing: _sessionMissing, ...result } = attempt;
+function published(attempt2) {
+  const { sessionMissing: _sessionMissing, ...result } = attempt2;
   return result;
 }
 // src/core/_internal/pkce.ts
 var ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
 function randomString(len) {
-  const bytes = new Uint8Array(len);
-  crypto.getRandomValues(bytes);
-  let out = "";
-  for (let i = 0;i < len; i++) {
-    const b = bytes[i] ?? 0;
-    out += ALPHABET[b % ALPHABET.length];
-  }
-  return out;
+  const bytes = crypto.getRandomValues(new Uint8Array(len));
+  return Array.from(bytes, (b) => ALPHABET[b % ALPHABET.length]).join("");
 }
 function generateVerifier() {
   return randomString(64);
@@ -9664,8 +8751,8 @@ function clone(value) {
 }
 
 class LruCache {
-  store = new Map;
   cfg;
+  store = new Map;
   constructor(cfg) {
     this.cfg = cfg;
   }
@@ -9682,8 +8769,7 @@ class LruCache {
     return clone(entry.value);
   }
   set(key, value) {
-    if (this.store.has(key))
-      this.store.delete(key);
+    this.store.delete(key);
     this.store.set(key, { value: clone(value), expiresAt: Date.now() + this.cfg.ttlMs });
     while (this.store.size > this.cfg.maxEntries) {
       const oldest = this.store.keys().next().value;
@@ -9738,19 +8824,14 @@ function cacheKey(method, path, body, query) {
 // src/core/_internal/upload-progress.ts
 var PROGRESS_BLOB_MAX_BYTES = 100 * 1024 * 1024;
 function estimateFormDataBytes(form) {
-  let total = 0;
-  let partCount = 0;
   const encoder2 = typeof TextEncoder !== "undefined" ? new TextEncoder : undefined;
+  const byteLength = (s) => encoder2 ? encoder2.encode(s).length : s.length;
+  let total = 50;
   for (const [name, value] of form.entries()) {
-    partCount += 1;
-    total += encoder2 ? encoder2.encode(name).length : name.length;
-    if (typeof value === "string") {
-      total += encoder2 ? encoder2.encode(value).length : value.length;
-    } else {
-      total += value.size;
-    }
+    total += 200;
+    total += byteLength(name);
+    total += typeof value === "string" ? byteLength(value) : value.size;
   }
-  total += partCount * 200 + 50;
   return total;
 }
 function progressStream(blob, onProgress) {
@@ -9822,95 +8903,101 @@ function envVar(name) {
 function oauthUnavailable(reason) {
   return new UnifiedError("not_implemented", `${reason}. Pass \`token\` for trusted-token mode, or import UnifiedAI from '@unifiedai/sdk/node' for OAuth.`);
 }
+function isFormData(body) {
+  return typeof FormData !== "undefined" && body instanceof FormData;
+}
+function encodeBody(body, raw) {
+  if (raw)
+    return body;
+  return body === undefined ? undefined : JSON.stringify(body);
+}
+function requestInit(options, headers, body) {
+  const init = { method: options.method ?? "GET", headers };
+  if (body !== undefined)
+    init.body = body;
+  if (options.signal)
+    init.signal = options.signal;
+  return init;
+}
+function requestFailed(message, res, body) {
+  return new UnifiedAIError("request_failed", message, res.status, body, headersToRecord(res.headers));
+}
 
 class UnifiedAI extends Core {
-  #models;
-  #usage;
-  #users;
-  #chat;
-  #responses;
-  #messages;
-  #images;
-  #files;
-  #audio;
-  #videos;
-  #embeddings;
-  #decisions;
-  #helpers;
-  #projects;
-  #references;
-  #artifacts;
-  #memory;
-  #actions;
-  #storage;
-  #fs;
-  #sync;
-  #agent;
+  #resources = new Map;
+  #resource(Resource) {
+    let resource = this.#resources.get(Resource);
+    if (resource === undefined) {
+      resource = new Resource(this);
+      this.#resources.set(Resource, resource);
+    }
+    return resource;
+  }
   get models() {
-    return this.#models ??= new Models(this);
+    return this.#resource(Models);
   }
   get usage() {
-    return this.#usage ??= new Usage(this);
+    return this.#resource(Usage);
   }
   get users() {
-    return this.#users ??= new Users(this);
+    return this.#resource(Users);
   }
   get chat() {
-    return this.#chat ??= new Chat(this);
+    return this.#resource(Chat);
   }
   get responses() {
-    return this.#responses ??= new Responses(this);
+    return this.#resource(Responses);
   }
   get messages() {
-    return this.#messages ??= new Messages(this);
+    return this.#resource(Messages);
   }
   get images() {
-    return this.#images ??= new Images(this);
+    return this.#resource(Images);
   }
   get files() {
-    return this.#files ??= new Files(this);
+    return this.#resource(Files);
   }
   get audio() {
-    return this.#audio ??= new Audio(this);
+    return this.#resource(Audio);
   }
   get videos() {
-    return this.#videos ??= new Videos(this);
+    return this.#resource(Videos);
   }
   get embeddings() {
-    return this.#embeddings ??= new Embeddings(this);
+    return this.#resource(Embeddings);
   }
   get decisions() {
-    return this.#decisions ??= new Decisions(this);
+    return this.#resource(Decisions);
   }
   get helpers() {
-    return this.#helpers ??= new Helpers;
+    return this.#resource(Helpers);
   }
   get projects() {
-    return this.#projects ??= new Projects(this);
+    return this.#resource(Projects);
   }
   get references() {
-    return this.#references ??= new References(this);
+    return this.#resource(References);
   }
   get artifacts() {
-    return this.#artifacts ??= new Artifacts(this);
+    return this.#resource(Artifacts);
   }
   get memory() {
-    return this.#memory ??= new Memory(this);
+    return this.#resource(Memory);
   }
   get actions() {
-    return this.#actions ??= new Actions(this);
+    return this.#resource(Actions);
   }
   get storage() {
-    return this.#storage ??= new Storage(this);
+    return this.#resource(Storage);
   }
   get fs() {
-    return this.#fs ??= new Fs(this);
+    return this.#resource(Fs);
   }
   get sync() {
-    return this.#sync ??= new Sync(this);
+    return this.#resource(Sync);
   }
   get agent() {
-    return this.#agent ??= new Agent(this);
+    return this.#resource(Agent);
   }
   session;
   trustedRefreshPromise;
@@ -9953,29 +9040,22 @@ class UnifiedAI extends Core {
         return hit;
     }
     const url = this.buildUrl(path, options.query);
-    const isMultipart = typeof FormData !== "undefined" && options.body instanceof FormData;
+    const form = isFormData(options.body) ? options.body : undefined;
     const isBinaryBody = options.body instanceof ArrayBuffer || options.body instanceof Uint8Array || typeof Blob !== "undefined" && options.body instanceof Blob;
-    const upload = isMultipart ? await prepareUploadProgress(options.body, options.onUploadProgress) : undefined;
-    const bodyInit = isMultipart ? options.body : isBinaryBody ? options.body : options.body !== undefined ? JSON.stringify(options.body) : undefined;
+    const upload = form ? await prepareUploadProgress(form, options.onUploadProgress) : undefined;
+    const bodyInit = encodeBody(options.body, form !== undefined || isBinaryBody);
     const send = (accessToken) => {
       upload?.beginAttempt();
-      const init = {
-        method: options.method ?? "GET",
-        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart && !isBinaryBody, options.headers)
-      };
+      const headers = this.buildHeaders(accessToken, bodyInit !== undefined && !form && !isBinaryBody, options.headers);
       const wrapped = upload?.body();
-      if (wrapped) {
-        init.body = wrapped.stream;
-        init.duplex = "half";
-        init.headers["content-type"] = wrapped.contentType;
-      } else if (bodyInit !== undefined) {
-        init.body = bodyInit;
-        if (isBinaryBody) {
-          init.headers["content-type"] = options.contentType ?? "application/octet-stream";
-        }
+      if (wrapped)
+        headers["content-type"] = wrapped.contentType;
+      else if (isBinaryBody) {
+        headers["content-type"] = options.contentType ?? "application/octet-stream";
       }
-      if (options.signal)
-        init.signal = options.signal;
+      const init = requestInit(options, headers, wrapped?.stream ?? bodyInit);
+      if (wrapped)
+        init.duplex = "half";
       return this.options.fetch(url, init);
     };
     const res = await this.executeWithRetry(send, method, options);
@@ -9994,18 +9074,11 @@ class UnifiedAI extends Core {
   }
   async requestBinary(path, options = {}) {
     const url = this.buildUrl(path, options.query);
-    const isMultipart = typeof FormData !== "undefined" && options.body instanceof FormData;
-    const bodyInit = isMultipart ? options.body : options.body !== undefined ? JSON.stringify(options.body) : undefined;
+    const isMultipart = isFormData(options.body);
+    const bodyInit = encodeBody(options.body, isMultipart);
     const send = (accessToken) => {
-      const init = {
-        method: options.method ?? "GET",
-        headers: this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart, options.headers)
-      };
-      if (bodyInit !== undefined)
-        init.body = bodyInit;
-      if (options.signal)
-        init.signal = options.signal;
-      return this.options.fetch(url, init);
+      const headers2 = this.buildHeaders(accessToken, bodyInit !== undefined && !isMultipart, options.headers);
+      return this.options.fetch(url, requestInit(options, headers2, bodyInit));
     };
     const res = await this.executeWithRetry(send, options.method ?? "GET", options);
     if (!res.ok) {
@@ -10015,7 +9088,7 @@ class UnifiedAI extends Core {
     const headers = headersToRecord(res.headers);
     if (res.status === 204) {
       await drainResponse(res);
-      throw new UnifiedAIError("request_failed", `requestBinary to ${path} returned 204 No Content (no bytes to return)`, 204, undefined, headers);
+      throw requestFailed(`requestBinary to ${path} returned 204 No Content (no bytes to return)`, res);
     }
     if (options.acceptedContentTypes && options.acceptedContentTypes.length > 0) {
       const ct = (rawCt.split(";")[0] ?? "").trim().toLowerCase();
@@ -10025,7 +9098,7 @@ class UnifiedAI extends Core {
       });
       if (!ok) {
         const peek = await readErrorBody(res) ?? "";
-        throw new UnifiedAIError("request_failed", `requestBinary to ${path} expected one of [${options.acceptedContentTypes.join(", ")}], got ${rawCt || "<none>"}`, res.status, peek, headers);
+        throw requestFailed(`requestBinary to ${path} expected one of [${options.acceptedContentTypes.join(", ")}], got ${rawCt || "<none>"}`, res, peek);
       }
     }
     const bytes = await res.arrayBuffer();
@@ -10033,44 +9106,31 @@ class UnifiedAI extends Core {
   }
   async stream(path, options = {}) {
     const url = this.buildUrl(path, options.query);
-    const bodyText = options.body !== undefined ? JSON.stringify(options.body) : undefined;
+    const bodyText = encodeBody(options.body, false);
     const send = (accessToken) => {
       const headers = this.buildHeaders(accessToken, bodyText !== undefined, options.headers);
       headers.accept = "text/event-stream";
-      const init = {
-        method: options.method ?? "GET",
-        headers
-      };
-      if (bodyText !== undefined)
-        init.body = bodyText;
-      if (options.signal)
-        init.signal = options.signal;
-      return this.options.fetch(url, init);
+      return this.options.fetch(url, requestInit(options, headers, bodyText));
     };
     const res = await this.executeWithRetry(send, options.method ?? "GET", options);
     if (!res.ok) {
       await this.throwHttpError("stream", path, res);
     }
     if (!res.body) {
-      throw new UnifiedAIError("request_failed", `stream to ${path} returned no body`, res.status, undefined, headersToRecord(res.headers));
+      throw requestFailed(`stream to ${path} returned no body`, res);
     }
     const ct = res.headers.get("content-type") ?? "";
     if (!ct.toLowerCase().includes("text/event-stream")) {
       const body = await readErrorBody(res);
-      throw new UnifiedAIError("request_failed", `stream to ${path} expected text/event-stream, got ${ct || "<none>"}`, res.status, body, headersToRecord(res.headers));
+      throw requestFailed(`stream to ${path} expected text/event-stream, got ${ct || "<none>"}`, res, body);
     }
     return res.body;
   }
   async executeWithRetry(send, method, options) {
     const cfg = resolveRetryConfig(options.retry ?? this.options.retry);
     const idempotent = isIdempotent(method, options.idempotent);
-    const listeners = [];
-    if (this.options.onRetry)
-      listeners.push(this.options.onRetry);
-    if (options.onRetry)
-      listeners.push(options.onRetry);
+    const listeners = [this.options.onRetry, options.onRetry];
     const startedAt = Date.now();
-    let attempt = 0;
     let currentToken = await this.getInitialAccessToken();
     const runOnce = async () => {
       let res = await send(currentToken);
@@ -10097,7 +9157,7 @@ class UnifiedAI extends Core {
       }
       return res;
     };
-    while (true) {
+    for (let attempt2 = 0;; attempt2++) {
       let res;
       let err;
       try {
@@ -10107,33 +9167,27 @@ class UnifiedAI extends Core {
       }
       const usageLimited429 = !!cfg && res?.status === 429 && await this.is429UsageLimit(res);
       const retryable = cfg ? res ? res.status === 429 ? !usageLimited429 : isRetryableStatus(res.status) && idempotent : isNetworkErrorRetryable(err) && idempotent : false;
-      if (!retryable || !cfg) {
+      const giveUp = () => {
         if (err !== undefined)
           throw err;
         return res;
-      }
-      if (attempt >= cfg.maxRetries) {
-        if (err !== undefined)
-          throw err;
-        return res;
-      }
+      };
+      if (!retryable || !cfg || attempt2 >= cfg.maxRetries)
+        return giveUp();
       const reason = res ?? err;
-      const wait = nextDelay(attempt, cfg, reason);
+      const wait = nextDelay(attempt2, cfg, reason);
       const elapsed = Date.now() - startedAt;
-      if (elapsed + wait > cfg.maxElapsedMs) {
-        if (err !== undefined)
-          throw err;
-        return res;
-      }
+      if (elapsed + wait > cfg.maxElapsedMs)
+        return giveUp();
       const event = {
-        attempt: attempt + 1,
+        attempt: attempt2 + 1,
         delayMs: wait,
         status: res?.status,
         reason
       };
-      for (const l of listeners) {
+      for (const listener of listeners) {
         try {
-          l(event);
+          listener?.(event);
         } catch {}
       }
       if (res)
@@ -10147,7 +9201,6 @@ class UnifiedAI extends Core {
         }
         throw abortError;
       }
-      attempt += 1;
     }
   }
   async is429UsageLimit(res) {
@@ -10331,9 +9384,7 @@ async function requestHandoff(args) {
     let body;
     try {
       body = await res.json();
-    } catch {
-      throw new UnifiedError("handoff_unreachable", "desktop handoff returned malformed payload");
-    }
+    } catch {}
     if (!isTokenSet(body)) {
       throw new UnifiedError("handoff_unreachable", "desktop handoff returned malformed payload");
     }
@@ -10390,9 +9441,11 @@ function createDefaultKeychain() {
 // src/node/_internal/loopback.ts
 import { createServer } from "node:http";
 var DEFAULT_SIGN_IN_TIMEOUT_MS = 5 * 60 * 1000;
+function sendPage(res, status2, html) {
+  res.writeHead(status2, { "content-type": "text/html" }).end(html);
+}
 function createNodeLoopback(options = {}) {
-  const requested = options.timeoutMs;
-  const timeoutMs = typeof requested === "number" && Number.isFinite(requested) && requested > 0 ? requested : DEFAULT_SIGN_IN_TIMEOUT_MS;
+  const timeoutMs = coerceTimeoutMs(options.timeoutMs, DEFAULT_SIGN_IN_TIMEOUT_MS);
   let server = null;
   let codePromise = null;
   let timer = null;
@@ -10430,7 +9483,7 @@ function createNodeLoopback(options = {}) {
         }
         const err = url.searchParams.get("error");
         if (err) {
-          res.writeHead(200, { "content-type": "text/html" }).end("<h1>Sign-in cancelled</h1><p>You can close this window.</p>");
+          sendPage(res, 200, "<h1>Sign-in cancelled</h1><p>You can close this window.</p>");
           settle(() => rejectCode(new UnifiedError("auth_user_cancelled", `oauth error: ${err}`)));
           return;
         }
@@ -10442,10 +9495,10 @@ function createNodeLoopback(options = {}) {
           return;
         }
         if (expectedState !== null && state !== expectedState) {
-          res.writeHead(400, { "content-type": "text/html" }).end("<h1>Invalid sign-in callback</h1><p>State mismatch; still waiting.</p>");
+          sendPage(res, 400, "<h1>Invalid sign-in callback</h1><p>State mismatch; still waiting.</p>");
           return;
         }
-        res.writeHead(200, { "content-type": "text/html" }).end("<h1>Signed in</h1><p>You can close this window.</p>");
+        sendPage(res, 200, "<h1>Signed in</h1><p>You can close this window.</p>");
         settle(() => resolveCode({ code, state }));
       });
       const s = server;
@@ -10549,6 +9602,19 @@ var DEFAULT_TOKEN_URL = "https://api.unifiedai.app/oauth/token";
 function abortedSignInError(cause) {
   return new UnifiedError("aborted", "sign-in aborted: signOut() was called while bootstrap was in flight", undefined, cause);
 }
+function revokeFamily(revokeUrl, tokens2, fetch2, timeoutMs) {
+  return revokeToken({
+    revokeUrl,
+    clientId: tokens2.client_id,
+    token: tokens2.refresh_token,
+    tokenTypeHint: "refresh_token",
+    fetch: fetch2,
+    timeoutMs
+  });
+}
+function isKeychainUnavailable(err) {
+  return err instanceof UnifiedError && err.code === "keychain_unavailable";
+}
 var DEFAULT_REFRESH_SKEW_SECONDS = 60;
 var MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
@@ -10581,7 +9647,7 @@ class UnifiedAI2 extends UnifiedAI {
     this.discovery = options.discovery ?? createDefaultDiscoveryReader();
     this.keychain = options.keychain ?? createDefaultKeychain();
     this.openUrl = options.openUrl ?? defaultOpenUrl;
-    this.loopback = options.loopback ?? createNodeLoopback(options.signInTimeoutMs !== undefined ? { timeoutMs: options.signInTimeoutMs } : {});
+    this.loopback = options.loopback ?? createNodeLoopback({ timeoutMs: options.signInTimeoutMs });
     this.revokeTimeoutMs = options.revokeTimeoutMs;
     this.refreshSkewSeconds = options.refreshSkewSeconds ?? DEFAULT_REFRESH_SKEW_SECONDS;
     this.onAuthEvent = options.onAuthEvent;
@@ -10629,7 +9695,7 @@ class UnifiedAI2 extends UnifiedAI {
     if (!this.tokens) {
       throw new UnifiedError("not_bootstrapped", "call bootstrap() before identity()");
     }
-    return { user_id: this.tokens.user_id, client_id: this.tokens.client_id };
+    return this.identityFromTokens(this.tokens);
   }
   async signOut() {
     if (this.options.token !== undefined) {
@@ -10649,39 +9715,25 @@ class UnifiedAI2 extends UnifiedAI {
         snapshot = null;
       }
     }
-    let clearFailed = false;
-    let clearError;
+    const failures = [];
     try {
       await this.clearLocalSession(clientId, { throwOnKeychain: true });
     } catch (err) {
-      clearFailed = true;
-      clearError = err;
+      failures.push(err);
     }
     this.session.markSignedOut();
-    let revokeError;
-    let revokeFailed = false;
     if (snapshot) {
       try {
-        await revokeToken({
-          revokeUrl: this.revokeUrl,
-          clientId: snapshot.client_id,
-          token: snapshot.refresh_token,
-          tokenTypeHint: "refresh_token",
-          fetch: this.options.fetch,
-          ...this.revokeTimeoutMs !== undefined ? { timeoutMs: this.revokeTimeoutMs } : {}
-        });
+        await revokeFamily(this.revokeUrl, snapshot, this.options.fetch, this.revokeTimeoutMs);
       } catch (err) {
-        revokeFailed = true;
-        revokeError = err;
+        failures.push(err);
       }
     }
-    if (clearFailed && revokeFailed) {
-      throw new AggregateError([clearError, revokeError], "signOut: keychain.clear and revoke both failed");
+    if (failures.length === 2) {
+      throw new AggregateError(failures, "signOut: keychain.clear and revoke both failed");
     }
-    if (clearFailed)
-      throw clearError;
-    if (revokeFailed)
-      throw revokeError;
+    if (failures.length === 1)
+      throw failures[0];
   }
   async getInitialAccessToken() {
     if (this.options.token !== undefined)
@@ -10763,7 +9815,7 @@ class UnifiedAI2 extends UnifiedAI {
     } catch (err) {
       if (!opts.throwOnKeychain)
         return;
-      if (err instanceof UnifiedError && err.code === "keychain_unavailable")
+      if (isKeychainUnavailable(err))
         return;
       throw err;
     }
@@ -10776,11 +9828,9 @@ class UnifiedAI2 extends UnifiedAI {
       cached = await this.keychain.get(clientId);
       lookup = cached ? "hit" : "miss";
     } catch (err) {
-      if (err instanceof UnifiedError && err.code === "keychain_unavailable") {
-        lookup = "unavailable";
-      } else {
+      if (!isKeychainUnavailable(err))
         throw err;
-      }
+      lookup = "unavailable";
     }
     this.emitAuthEvent({ type: "keychain_lookup", result: lookup });
     if (cached) {
@@ -10793,30 +9843,26 @@ class UnifiedAI2 extends UnifiedAI {
     }
     const envSnapshot = this.env.read();
     const handoffToken = envSnapshot.handoffToken;
+    let tokens2 = null;
     if (envSnapshot.handoffPort !== undefined) {
-      const tokens3 = await this.tryHandoff(envSnapshot.handoffPort, clientId, "env", handoffToken);
-      if (tokens3) {
-        await this.persistBootstrapTokens(clientId, tokens3, generationAtStart);
-        return;
-      }
+      tokens2 = await this.tryHandoff(envSnapshot.handoffPort, clientId, "env", handoffToken);
     }
-    const disc = await this.discovery.read();
-    if (disc) {
-      const tokens3 = await this.tryHandoff(disc.port, clientId, "discovery", handoffToken);
-      if (tokens3) {
-        await this.persistBootstrapTokens(clientId, tokens3, generationAtStart);
-        return;
-      }
+    if (!tokens2) {
+      const disc = await this.discovery.read();
+      if (disc)
+        tokens2 = await this.tryHandoff(disc.port, clientId, "discovery", handoffToken);
     }
-    this.emitAuthEvent({ type: "browser_pkce_start" });
-    const tokens2 = await runBrowserPkce({
-      clientId,
-      authorizeUrl: this.authorizeUrl,
-      tokenUrl: this.tokenUrl,
-      fetch: this.options.fetch,
-      openUrl: this.openUrl,
-      loopback: this.loopback
-    });
+    if (!tokens2) {
+      this.emitAuthEvent({ type: "browser_pkce_start" });
+      tokens2 = await runBrowserPkce({
+        clientId,
+        authorizeUrl: this.authorizeUrl,
+        tokenUrl: this.tokenUrl,
+        fetch: this.options.fetch,
+        openUrl: this.openUrl,
+        loopback: this.loopback
+      });
+    }
     await this.persistBootstrapTokens(clientId, tokens2, generationAtStart);
   }
   async persistBootstrapTokens(clientId, tokens2, generationAtStart) {
@@ -10838,14 +9884,7 @@ class UnifiedAI2 extends UnifiedAI {
   }
   async revokeAbandonedTokens(tokens2) {
     try {
-      await revokeToken({
-        revokeUrl: this.revokeUrl,
-        clientId: tokens2.client_id,
-        token: tokens2.refresh_token,
-        tokenTypeHint: "refresh_token",
-        fetch: this.options.fetch,
-        ...this.revokeTimeoutMs !== undefined ? { timeoutMs: this.revokeTimeoutMs } : {}
-      });
+      await revokeFamily(this.revokeUrl, tokens2, this.options.fetch, this.revokeTimeoutMs);
     } catch {}
   }
   resolveClientId() {
@@ -10864,22 +9903,21 @@ class UnifiedAI2 extends UnifiedAI {
         port,
         clientId,
         fetch: this.options.fetch,
-        ...handoffToken !== undefined ? { handoffToken } : {}
+        handoffToken
       });
       this.emitAuthEvent({ type: "handoff_result", source, result: "success" });
       return tokens2;
     } catch (err) {
-      if (err instanceof UnifiedError && err.code === "handoff_unreachable") {
-        this.emitAuthEvent({ type: "handoff_result", source, result: "unreachable" });
+      const code = err instanceof UnifiedError ? err.code : undefined;
+      let result = "error";
+      if (code === "handoff_unreachable")
+        result = "unreachable";
+      else if (code === "app_not_installed")
+        result = "not_installed";
+      this.emitAuthEvent({ type: "handoff_result", source, result });
+      if (result === "unreachable" || result === "not_installed" && source === "discovery") {
         return null;
       }
-      if (err instanceof UnifiedError && err.code === "app_not_installed") {
-        this.emitAuthEvent({ type: "handoff_result", source, result: "not_installed" });
-        if (source === "discovery")
-          return null;
-        throw err;
-      }
-      this.emitAuthEvent({ type: "handoff_result", source, result: "error" });
       throw err;
     }
   }
@@ -10890,11 +9928,9 @@ class UnifiedAI2 extends UnifiedAI {
     try {
       await this.keychain.set(clientId, tokens2);
     } catch (err) {
-      if (err instanceof UnifiedError && err.code === "keychain_unavailable") {
-        wroteKeychain = false;
-      } else {
+      if (!isKeychainUnavailable(err))
         throw err;
-      }
+      wroteKeychain = false;
     }
     if (this.sessionGeneration !== generationAtStart) {
       this.tokens = undefined;
@@ -10991,8 +10027,9 @@ async function discoverLocalEcosystem(opts = {}) {
   const record = await readRecord(opts.path ?? defaultEcosystemDiscoveryPath());
   if (!record)
     return null;
+  const timeoutMs = opts.timeoutMs ?? 500;
   try {
-    return await withTimeoutSignal(opts.timeoutMs ?? 500, async (signal) => {
+    return await withTimeoutSignal(timeoutMs, async (signal) => {
       const res = await fetch(`${record.url}/health`, { signal });
       if (!res.ok)
         return null;
@@ -11000,7 +10037,7 @@ async function discoverLocalEcosystem(opts = {}) {
       if (body?.service !== "ecosystem")
         return null;
       if (opts.oauthToken) {
-        const scoped = await enrollLocal(record.url, opts.oauthToken, opts.timeoutMs ?? 500);
+        const scoped = await enrollLocal(record.url, opts.oauthToken, timeoutMs);
         if (scoped)
           return { baseUrl: record.url, token: scoped };
       }
@@ -11192,5 +10229,5 @@ export {
   webTools
 };
 
-//# debugId=BEA05999ECCD5E0E64756E2164756E21
+//# debugId=4F49E1886C45C0ED64756E2164756E21
 //# sourceMappingURL=index.js.map

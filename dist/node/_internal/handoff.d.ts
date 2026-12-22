@@ -20,7 +20,7 @@ export interface HandoffArgs {
      * from its EnvReader (UNIFIEDAI_HANDOFF_TOKEN by default) so hosts/tests
      * can inject it. Absent → no header (back-compat with older desktops).
      */
-    readonly handoffToken?: string;
+    readonly handoffToken?: string | undefined;
 }
 export declare function requestHandoff(args: HandoffArgs): Promise<TokenSet>;
 //# sourceMappingURL=handoff.d.ts.map

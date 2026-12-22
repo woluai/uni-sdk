@@ -31,8 +31,6 @@ export declare class LiveSocket {
     constructor(client: Core, workspaceId: string, opts?: LiveSocketOptions);
     /** True once the server said `hello` on the current connection. */
     get connected(): boolean;
-    /** Whether a socket can exist here at all (false → poll over HTTP). */
-    get supported(): boolean;
     /** Keep the socket open. Returns the release function. */
     retain(): () => void;
     onFrame(listener: Listener): () => void;
@@ -54,6 +52,5 @@ export declare class LiveSocket {
     private connect;
     private scheduleRetry;
     private disconnect;
-    private emitConnection;
 }
 //# sourceMappingURL=live.d.ts.map

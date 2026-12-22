@@ -13,6 +13,8 @@ export interface McpCallResult {
     }>;
     isError: boolean;
 }
+/** A failed `CallToolResult` carrying `message`. */
+export declare function errorResult(message: string): McpCallResult;
 /** Deterministic JSON — object keys sorted recursively, array order preserved. */
 export declare function stableStringify(value: unknown): string;
 /** OpenAI function definition → MCP tool. */
