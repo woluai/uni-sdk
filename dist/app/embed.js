@@ -115,21 +115,21 @@ function ready() {
   post({ t: "ready" });
 }
 export {
-  widget,
-  toolState,
-  resize,
-  reference,
-  ready,
-  openFull,
-  onTool,
-  onTheme,
-  onInit,
-  hostFetch,
-  fail,
-  call,
+  EmbedError,
   badge,
-  EmbedError
+  call,
+  fail,
+  hostFetch,
+  onInit,
+  onTheme,
+  onTool,
+  openFull,
+  ready,
+  reference,
+  resize,
+  toolState,
+  widget
 };
 
-//# debugId=530611B03A33776E64756E2164756E21
+//# debugId=0AF7A2D58EC3CB0164756E2164756E21
 //# sourceMappingURL=embed.js.map

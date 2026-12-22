@@ -123,6 +123,10 @@
 
 ### Fixed
 
+- **Security: `web_fetch` blocks disguised private addresses.** A trailing dot
+  (`localhost.`) or an IPv6 address carrying a private IPv4 one
+  (`[::ffff:127.0.0.1]`, NAT64, 6to4) passed the host check, so an agent could
+  read local services or cloud metadata. All of `fe80::/10` is now blocked too.
 - A bridge client's run stream (`openRunEvents`) recovers from a dead port as
   its requests already did: on a network failure it asks for the port again and
   retries once. A run opens that stream first, so a desktop that restarted on

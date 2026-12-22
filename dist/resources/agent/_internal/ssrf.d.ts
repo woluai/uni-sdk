@@ -1,6 +1,10 @@
 /**
- * True when `host` (lowercased, no brackets) is loopback, RFC1918, link-local,
- * or cloud metadata. Also rejects bare `localhost` and IPv6 loopback/ULA/link-local.
+ * True when `host` is loopback, RFC1918, link-local, or cloud metadata, in any
+ * spelling: a trailing dot, or an IPv6 address that carries a private IPv4 one.
+ * Also rejects `localhost` and IPv6 loopback/ULA/link-local.
+ *
+ * Checks the name only: a public hostname whose DNS record points at a private
+ * address is not detected here.
  */
 export declare function isPrivateOrMetadataHost(host: string): boolean;
 /**

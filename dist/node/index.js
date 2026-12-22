@@ -1468,19 +1468,48 @@ function parseIpv4(host) {
   }
   return parts;
 }
+function parseIpv6(host) {
+  let canonical;
+  try {
+    canonical = new URL(`http://[${host}]/`).hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+  const [head = [], tail = []] = canonical.split("::").map((s) => s ? s.split(":") : []);
+  const zeros = Array(8 - head.length - tail.length).fill("0");
+  return [...head, ...zeros, ...tail].map((g) => Number.parseInt(g, 16));
+}
+function embeddedIpv4(g) {
+  const prefix = g.slice(0, 6).map((n) => n.toString(16)).join(":");
+  let at;
+  if (prefix === "0:0:0:0:0:ffff" || prefix === "0:0:0:0:ffff:0" || prefix === "0:0:0:0:0:0" || prefix === "64:ff9b:0:0:0:0") {
+    at = 6;
+  } else if (g[0] === 8194) {
+    at = 1;
+  } else {
+    return null;
+  }
+  const [hi = 0, lo = 0] = g.slice(at, at + 2);
+  return [hi >> 8, hi & 255, lo >> 8, lo & 255];
+}
 function isPrivateOrMetadataHost(host) {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0")
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (h === "localhost" || h.endsWith(".localhost"))
     return true;
-  if (h === "::1" || h === "::")
-    return true;
-  if (h.startsWith("fe80:"))
-    return true;
-  if (/^f[cd][0-9a-f]{0,2}:/i.test(h))
-    return true;
-  if (h === "0:0:0:0:0:0:0:1" || h === "0000:0000:0000:0000:0000:0000:0000:0001")
-    return true;
-  const ip = parseIpv4(h);
+  let ip;
+  if (h.includes(":")) {
+    const groups = parseIpv6(h);
+    if (!groups)
+      return true;
+    const [first = 0] = groups;
+    if ((first & 65472) === 65152)
+      return true;
+    if ((first & 65024) === 64512)
+      return true;
+    ip = embeddedIpv4(groups);
+  } else {
+    ip = parseIpv4(h);
+  }
   if (!ip)
     return false;
   const [a, b] = ip;
@@ -10207,19 +10236,6 @@ function createDefaultKeychain() {
   };
 }
 
-class InMemoryKeychain {
-  store = new Map;
-  async get(clientId) {
-    return this.store.get(clientId) ?? null;
-  }
-  async set(clientId, tokens2) {
-    this.store.set(clientId, tokens2);
-  }
-  async clear(clientId) {
-    this.store.delete(clientId);
-  }
-}
-
 // src/node/_internal/loopback.ts
 import { createServer } from "node:http";
 var DEFAULT_SIGN_IN_TIMEOUT_MS = 5 * 60 * 1000;
@@ -10844,186 +10860,186 @@ async function discoverLocalEcosystem(opts = {}) {
   }
 }
 export {
-  webTools,
-  toResponsesVideoPart,
-  toResponsesImagePart,
-  toResponsesFilePart,
-  toResponsesAudioPart,
-  toOpenArtifactParams,
-  toMessagesImagePart,
-  toMessagesDocumentPart,
-  toChatVideoPart,
-  toChatImagePart,
-  toChatFilePart,
-  toChatAudioPart,
-  testPrompt,
-  syncTools,
-  syncError,
-  summarizeUsage,
-  storageTools,
-  storageError,
-  storageAbortError,
-  stepPrompt,
-  signInWithBrowser,
-  setLocalAgentSource,
-  sequenceById,
-  runLocalAgent,
-  runBrowserPkce,
-  roleFor,
-  resolveSourceFor,
-  resolveLocalAgentSource,
-  relayWsUrl,
-  relayStatus,
-  refreshRelayHosts,
-  refreshLocalAgents,
-  refreshLocalAgentDevices,
-  profileById,
-  postRelayPresence,
-  planRequiredError,
-  planPrompt,
-  placeholderLocalModel,
-  pickWorkspaceFolder,
-  pickWorker,
-  parseTestReport,
-  parseSSE,
-  parsePlan,
-  parseDispatch,
-  pairBridge,
-  openRunEvents,
-  onLocalAgentStatusChange,
-  notGrantedError,
-  normalizeRelPath,
-  normalizePrefix,
-  normalizeNs,
-  normalizeDirListing,
-  namespaceAccess,
-  localAgentsConfig,
-  listRelayHosts,
-  listLocalModels,
-  listLocalAgentDir,
-  listLocalAgentDevices,
-  laneForModel,
-  knockRelayHost,
-  isResolvableArtifactRef,
-  isPlanRequiredBody,
-  isLocalAgentModel,
-  isEpochMismatch,
-  isDesktopConnected,
-  isCloudPlan,
-  invalidateCursorModels,
-  invalidateBridgePort,
-  httpErrorMessage,
-  httpErrorCodeFromStatus,
-  hasBridgeToken,
-  getLocalAgentStatus,
-  gate,
-  fsTools,
-  fsError,
-  formatUsd,
-  formatTokenCount,
-  formatTimeUntil,
-  formatBody,
-  firstByHint,
-  fallbackDispatch,
-  extractServerMessage,
-  encodeSnapshot2 as encodeSnapshot,
-  dispatchPrompt,
-  dispatchFrame,
-  discoverLocalEcosystem,
-  discoverBridge,
-  disconnectDesktop,
-  detectAgents,
-  defaultTiming,
-  defaultPairName,
-  defaultEcosystemDiscoveryPath,
-  defaultConfig,
-  decodeSnapshot,
-  createBridgeClient,
-  costsMore,
-  connectRelayHost,
-  connectDesktop,
-  configureLocalAgents,
-  confident,
-  closeRelayHost,
-  closeAllRelayHosts,
-  clientDeviceName,
-  clientDeviceId,
-  clearBridgeToken,
-  claudeCodeModelName,
-  checkDesktopAvailable,
-  calculateUsagePace,
-  buildHttpError,
-  bridgeToken,
-  bridgeStopRun,
-  bridgeStartRun,
-  bridgePickFolder,
-  bridgeOrigin,
-  bridgeMcpResult,
-  bridgeListDir,
-  bridgeHealth,
-  bridgeDetect,
-  bridgeCursorModels,
-  bearerSubprotocol,
-  artifactRefFromLink,
-  artifactRefFromHit,
-  aggregateUsageHistory,
-  _resetLocalAgentState,
-  WorkspaceSync,
-  Videos,
-  Users,
-  UsageLimitError,
-  Usage,
-  UnifiedStream,
-  UnifiedError,
-  UnifiedAIError,
-  UnifiedAIAuthError,
-  UnifiedAI2 as UnifiedAI,
-  SyncDoc,
-  Sync,
-  StreamInterruptedError,
-  Storage,
-  Session,
-  ServerError,
-  Responses,
-  References,
-  RateLimitError,
-  Projects,
-  PlanRequiredError,
-  PLAN_FREE_ID,
-  OPEN_ARTIFACT_SPEC,
-  OPEN_ARTIFACT_PARAMS_SCHEMA,
-  OPEN_ARTIFACT_ACTION,
-  NotFoundError,
-  NamespaceSharing,
-  Models,
-  Messages,
-  MessageStream,
-  MemoryGrantStore,
-  MemoryBackend,
-  Memory,
-  Images,
-  Helpers,
-  Fs,
-  ForbiddenError,
-  Files,
-  Embeddings,
-  DeprecatedModelError,
-  Decisions,
-  Core,
-  CloudStorageBackend,
-  CloudFsBackend,
-  ChatCompletions,
-  Chat,
-  CURSOR_MODEL_PREFIX,
-  CLAUDE_CODE_MODEL_PREFIX,
-  BadRequestError,
-  BRIDGE_PORTS,
-  AuthenticationError,
-  Audio,
-  Artifacts,
+  Actions,
   Agent,
-  Actions
+  Artifacts,
+  Audio,
+  AuthenticationError,
+  BRIDGE_PORTS,
+  BadRequestError,
+  CLAUDE_CODE_MODEL_PREFIX,
+  CURSOR_MODEL_PREFIX,
+  Chat,
+  ChatCompletions,
+  CloudFsBackend,
+  CloudStorageBackend,
+  Core,
+  Decisions,
+  DeprecatedModelError,
+  Embeddings,
+  Files,
+  ForbiddenError,
+  Fs,
+  Helpers,
+  Images,
+  Memory,
+  MemoryBackend,
+  MemoryGrantStore,
+  MessageStream,
+  Messages,
+  Models,
+  NamespaceSharing,
+  NotFoundError,
+  OPEN_ARTIFACT_ACTION,
+  OPEN_ARTIFACT_PARAMS_SCHEMA,
+  OPEN_ARTIFACT_SPEC,
+  PLAN_FREE_ID,
+  PlanRequiredError,
+  Projects,
+  RateLimitError,
+  References,
+  Responses,
+  ServerError,
+  Session,
+  Storage,
+  StreamInterruptedError,
+  Sync,
+  SyncDoc,
+  UnifiedAI2 as UnifiedAI,
+  UnifiedAIAuthError,
+  UnifiedAIError,
+  UnifiedError,
+  UnifiedStream,
+  Usage,
+  UsageLimitError,
+  Users,
+  Videos,
+  WorkspaceSync,
+  _resetLocalAgentState,
+  aggregateUsageHistory,
+  artifactRefFromHit,
+  artifactRefFromLink,
+  bearerSubprotocol,
+  bridgeCursorModels,
+  bridgeDetect,
+  bridgeHealth,
+  bridgeListDir,
+  bridgeMcpResult,
+  bridgeOrigin,
+  bridgePickFolder,
+  bridgeStartRun,
+  bridgeStopRun,
+  bridgeToken,
+  buildHttpError,
+  calculateUsagePace,
+  checkDesktopAvailable,
+  claudeCodeModelName,
+  clearBridgeToken,
+  clientDeviceId,
+  clientDeviceName,
+  closeAllRelayHosts,
+  closeRelayHost,
+  confident,
+  configureLocalAgents,
+  connectDesktop,
+  connectRelayHost,
+  costsMore,
+  createBridgeClient,
+  decodeSnapshot,
+  defaultConfig,
+  defaultEcosystemDiscoveryPath,
+  defaultPairName,
+  defaultTiming,
+  detectAgents,
+  disconnectDesktop,
+  discoverBridge,
+  discoverLocalEcosystem,
+  dispatchFrame,
+  dispatchPrompt,
+  encodeSnapshot2 as encodeSnapshot,
+  extractServerMessage,
+  fallbackDispatch,
+  firstByHint,
+  formatBody,
+  formatTimeUntil,
+  formatTokenCount,
+  formatUsd,
+  fsError,
+  fsTools,
+  gate,
+  getLocalAgentStatus,
+  hasBridgeToken,
+  httpErrorCodeFromStatus,
+  httpErrorMessage,
+  invalidateBridgePort,
+  invalidateCursorModels,
+  isCloudPlan,
+  isDesktopConnected,
+  isEpochMismatch,
+  isLocalAgentModel,
+  isPlanRequiredBody,
+  isResolvableArtifactRef,
+  knockRelayHost,
+  laneForModel,
+  listLocalAgentDevices,
+  listLocalAgentDir,
+  listLocalModels,
+  listRelayHosts,
+  localAgentsConfig,
+  namespaceAccess,
+  normalizeDirListing,
+  normalizeNs,
+  normalizePrefix,
+  normalizeRelPath,
+  notGrantedError,
+  onLocalAgentStatusChange,
+  openRunEvents,
+  pairBridge,
+  parseDispatch,
+  parsePlan,
+  parseSSE,
+  parseTestReport,
+  pickWorker,
+  pickWorkspaceFolder,
+  placeholderLocalModel,
+  planPrompt,
+  planRequiredError,
+  postRelayPresence,
+  profileById,
+  refreshLocalAgentDevices,
+  refreshLocalAgents,
+  refreshRelayHosts,
+  relayStatus,
+  relayWsUrl,
+  resolveLocalAgentSource,
+  resolveSourceFor,
+  roleFor,
+  runBrowserPkce,
+  runLocalAgent,
+  sequenceById,
+  setLocalAgentSource,
+  signInWithBrowser,
+  stepPrompt,
+  storageAbortError,
+  storageError,
+  storageTools,
+  summarizeUsage,
+  syncError,
+  syncTools,
+  testPrompt,
+  toChatAudioPart,
+  toChatFilePart,
+  toChatImagePart,
+  toChatVideoPart,
+  toMessagesDocumentPart,
+  toMessagesImagePart,
+  toOpenArtifactParams,
+  toResponsesAudioPart,
+  toResponsesFilePart,
+  toResponsesImagePart,
+  toResponsesVideoPart,
+  webTools
 };
 
-//# debugId=72C7357C74879D0F64756E2164756E21
+//# debugId=4348C59793392D8D64756E2164756E21
 //# sourceMappingURL=index.js.map
