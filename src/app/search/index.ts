@@ -48,14 +48,11 @@ export function matchKind(haystackLower: string, term: string): MatchKind {
   if (!term) return "none";
   let idx = haystackLower.indexOf(term);
   if (idx === -1) return "none";
-  let sawMid = false;
   while (idx !== -1) {
-    const isBoundary = idx === 0 || BOUNDARY_BEFORE.test(haystackLower[idx - 1] as string);
-    if (isBoundary) return "boundary";
-    sawMid = true;
+    if (idx === 0 || BOUNDARY_BEFORE.test(haystackLower[idx - 1] as string)) return "boundary";
     idx = haystackLower.indexOf(term, idx + 1);
   }
-  return sawMid ? "mid" : "none";
+  return "mid";
 }
 
 // ─── Scoring ─────────────────────────────────────────────────────────────────
@@ -78,6 +75,10 @@ export interface ScoreFields {
   secondary?: string;
   body?: string;
 }
+
+const TITLE_WEIGHT: Record<MatchKind, number> = { boundary: 3, mid: 1.5, none: 0 };
+const SECONDARY_WEIGHT: Record<MatchKind, number> = { boundary: 1, mid: 0.5, none: 0 };
+const BODY_WEIGHT: Record<MatchKind, number> = { boundary: 0.75, mid: 0.25, none: 0 };
 
 /**
  * Per-term relevance of one candidate. The weight table, unchanged from the
@@ -108,17 +109,11 @@ export function scoreFields(fields: ScoreFields, terms: string[], query: string)
   let allInTitle = terms.length > 0;
   for (const term of terms) {
     const titleMatch = matchKind(titleLower, term);
-    if (titleMatch === "boundary") score += 3;
-    else if (titleMatch === "mid") score += 1.5;
-    else allInTitle = false;
-
-    const secondaryMatch = matchKind(secondaryLower, term);
-    if (secondaryMatch === "boundary") score += 1;
-    else if (secondaryMatch === "mid") score += 0.5;
-
-    const bodyMatch = matchKind(bodyLower, term);
-    if (bodyMatch === "boundary") score += 0.75;
-    else if (bodyMatch === "mid") score += 0.25;
+    if (titleMatch === "none") allInTitle = false;
+    score +=
+      TITLE_WEIGHT[titleMatch] +
+      SECONDARY_WEIGHT[matchKind(secondaryLower, term)] +
+      BODY_WEIGHT[matchKind(bodyLower, term)];
   }
   if (allInTitle) score += 2;
   if (titleLower === query.toLowerCase()) score += 5;
@@ -151,8 +146,7 @@ export const HINTS_FLOOR = 0.1;
  * the id the provider is registered under, not a display name.
  */
 export function isHinted(id: string, hintIds: string[] | undefined, appId: string): boolean {
-  if (!hintIds || hintIds.length === 0) return false;
-  return hintIds.includes(id) || hintIds.includes(`${appId}:${id}`);
+  return !!hintIds && (hintIds.includes(id) || hintIds.includes(`${appId}:${id}`));
 }
 
 // ─── Server-side `searchText` pushdown ───────────────────────────────────────
@@ -266,8 +260,7 @@ export function createLatchedFallback<Row>(
       disabled = false;
     },
     async run(query: string, limit: number, signal?: AbortSignal): Promise<Row[]> {
-      if (disabled) return [];
-      if (signal?.aborted) return [];
+      if (disabled || signal?.aborted) return [];
       try {
         return await fn(query, limit);
       } catch (err) {

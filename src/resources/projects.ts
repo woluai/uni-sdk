@@ -8,13 +8,11 @@
 // the extracted snapshot bytes (only the app knows how to extract its own
 // component/snippet), and `fragment` is an opaque, app-interpreted locator. See
 // `sdk.references` for reading a link back (including cross-app).
-import { bytesToBase64 } from "../core/_internal/base64";
 import type { Core, RequestOptions } from "../core/core";
+import { encodeSnapshot } from "./_internal/encode";
+import { withSignal } from "./_internal/request";
 
 export type TargetKind = "object" | "file";
-type SnapshotEncoding = "utf8" | "binary" | "arraybuffer";
-
-const utf8Encoder = new TextEncoder();
 
 /** A user-owned project container. */
 export interface Project {
@@ -92,29 +90,8 @@ export interface ListProjectsOptions {
   signal?: AbortSignal;
 }
 
-function encodeSnapshot(s: SnapshotInput): {
-  snapshotB64: string;
-  snapshotEncoding: SnapshotEncoding;
-  snapshotPreview?: string;
-} {
-  const c = s.content;
-  let bytes: Uint8Array;
-  let encoding: SnapshotEncoding;
-  if (typeof c === "string") {
-    bytes = utf8Encoder.encode(c);
-    encoding = "utf8";
-  } else if (c instanceof Uint8Array) {
-    bytes = c;
-    encoding = "binary";
-  } else {
-    bytes = new Uint8Array(c);
-    encoding = "arraybuffer";
-  }
-  return {
-    snapshotB64: bytesToBase64(bytes),
-    snapshotEncoding: encoding,
-    ...(s.preview !== undefined ? { snapshotPreview: s.preview } : {}),
-  };
+function projectPath(id: string): string {
+  return `/api/v1/projects/${encodeURIComponent(id)}`;
 }
 
 export class Projects {
@@ -132,26 +109,24 @@ export class Projects {
   async list(options: ListProjectsOptions = {}): Promise<Project[]> {
     const req: RequestOptions = { method: "GET" };
     if (options.archived) req.query = { archived: "1" };
-    if (options.signal) req.signal = options.signal;
     const { projects } = await this.client.request<{ projects: Project[] }>(
       "/api/v1/projects",
-      req,
+      withSignal(req, options.signal),
     );
     return projects;
   }
 
   /** Fetch one project, or null if it doesn't exist / isn't the user's. */
   async get(id: string): Promise<Project | null> {
-    const { project } = await this.client.request<{ project: Project | null }>(
-      `/api/v1/projects/${encodeURIComponent(id)}`,
-      { method: "GET" },
-    );
+    const { project } = await this.client.request<{ project: Project | null }>(projectPath(id), {
+      method: "GET",
+    });
     return project;
   }
 
   /** Patch a project's name/metadata/archived. */
   update(id: string, patch: UpdateProjectInput): Promise<Project> {
-    return this.client.request<Project>(`/api/v1/projects/${encodeURIComponent(id)}`, {
+    return this.client.request<Project>(projectPath(id), {
       method: "PATCH",
       body: patch,
     });
@@ -167,17 +142,16 @@ export class Projects {
 
   /** Delete a project and all its links. Returns whether a row existed. */
   async delete(id: string): Promise<boolean> {
-    const { deleted } = await this.client.request<{ deleted: boolean }>(
-      `/api/v1/projects/${encodeURIComponent(id)}`,
-      { method: "DELETE" },
-    );
+    const { deleted } = await this.client.request<{ deleted: boolean }>(projectPath(id), {
+      method: "DELETE",
+    });
     return deleted;
   }
 
   /** List the artifacts (and portions) attached to a project. */
   async links(projectId: string): Promise<ProjectLink[]> {
     const { links } = await this.client.request<{ links: ProjectLink[] }>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/links`,
+      `${projectPath(projectId)}/links`,
       { method: "GET" },
     );
     return links;
@@ -194,25 +168,29 @@ export class Projects {
       targetKind: input.targetKind,
       artifactType: input.artifactType,
     };
-    if (input.targetAppId !== undefined) body.targetAppId = input.targetAppId;
-    if (input.collection !== undefined) body.collection = input.collection;
-    if (input.id !== undefined) body.id = input.id;
-    if (input.path !== undefined) body.path = input.path;
-    if (input.fragment !== undefined) body.fragment = input.fragment;
-    if (input.label !== undefined) body.label = input.label;
-    if (input.role !== undefined) body.role = input.role;
-    if (input.addedByApp !== undefined) body.addedByApp = input.addedByApp;
+    for (const key of [
+      "targetAppId",
+      "collection",
+      "id",
+      "path",
+      "fragment",
+      "label",
+      "role",
+      "addedByApp",
+    ] as const) {
+      if (input[key] !== undefined) body[key] = input[key];
+    }
     if (input.snapshot) Object.assign(body, encodeSnapshot(input.snapshot));
-    return this.client.request<ProjectLink>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/links`,
-      { method: "POST", body },
-    );
+    return this.client.request<ProjectLink>(`${projectPath(projectId)}/links`, {
+      method: "POST",
+      body,
+    });
   }
 
   /** Detach an artifact from a project. Returns whether a row existed. */
   async removeLink(projectId: string, linkId: string): Promise<boolean> {
     const { deleted } = await this.client.request<{ deleted: boolean }>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/links/${encodeURIComponent(linkId)}`,
+      `${projectPath(projectId)}/links/${encodeURIComponent(linkId)}`,
       { method: "DELETE" },
     );
     return deleted;
@@ -224,7 +202,7 @@ export class Projects {
   async members(projectId: string): Promise<Array<{ userId: string; role: string }>> {
     const { members } = await this.client.request<{
       members: Array<{ userId: string; role: string }>;
-    }>(`/api/v1/projects/${encodeURIComponent(projectId)}/members`, { method: "GET" });
+    }>(`${projectPath(projectId)}/members`, { method: "GET" });
     return members;
   }
 
@@ -234,7 +212,7 @@ export class Projects {
     userId: string,
     role = "member",
   ): Promise<{ projectId: string; userId: string; role: string }> {
-    return this.client.request(`/api/v1/projects/${encodeURIComponent(projectId)}/members`, {
+    return this.client.request(`${projectPath(projectId)}/members`, {
       method: "POST",
       body: { userId, role },
     });
@@ -243,7 +221,7 @@ export class Projects {
   /** Remove a member (owner only). Returns whether a row existed. */
   async removeMember(projectId: string, userId: string): Promise<boolean> {
     const { removed } = await this.client.request<{ removed: boolean }>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(userId)}`,
+      `${projectPath(projectId)}/members/${encodeURIComponent(userId)}`,
       { method: "DELETE" },
     );
     return removed;

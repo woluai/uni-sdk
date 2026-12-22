@@ -9,10 +9,11 @@
 // Node / node-service / CLI agents unless a gateway proxy is added later.
 import { type FetchLike, duckDuckGoSearchBackend } from "./_internal/ddg-search";
 import { extractHtmlMeta, formatFetchMeta } from "./_internal/html-meta";
-import { htmlToText } from "./_internal/html-to-text";
+import { htmlToText, truncateText } from "./_internal/html-to-text";
 import type { SearchBackend, SearchHit } from "./_internal/search-types";
 import { assertSafeFetchUrl, isPrivateOrMetadataHost } from "./_internal/ssrf";
-import type { ToolSpec } from "./types";
+import { attempt, tool } from "./_internal/tool";
+import type { ToolResult, ToolSpec } from "./types";
 
 // Re-exported as `WebSearchHit`, not `SearchHit`: the top-level barrel also
 // carries `SearchHit` from `resources/search/types` (the cross-app search
@@ -30,10 +31,6 @@ const DEFAULT_MAX_FETCH_CHARS = 64_000;
 /** Soft cap on response body bytes before we stop reading. */
 const DEFAULT_MAX_FETCH_BYTES = 512_000;
 
-function errText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
 function formatHits(hits: SearchHit[]): string {
   if (hits.length === 0) return "No results.";
   return hits
@@ -45,33 +42,28 @@ function formatHits(hits: SearchHit[]): string {
 }
 
 /**
- * Merge a caller AbortSignal with a timeout. Aborts the returned signal when
- * either fires. Caller should clear the timer when the work finishes.
+ * Run `work` under a signal that aborts when the caller's does or when
+ * `timeoutMs` elapses.
  */
-function withTimeout(
+async function withTimeout(
   signal: AbortSignal | undefined,
   timeoutMs: number,
-): { signal: AbortSignal; clear: () => void } {
+  work: (signal: AbortSignal) => Promise<ToolResult>,
+): Promise<ToolResult> {
   const ctrl = new AbortController();
   const onAbort = () => ctrl.abort(signal?.reason);
-  if (signal) {
-    if (signal.aborted) {
-      ctrl.abort(signal.reason);
-      return { signal: ctrl.signal, clear: () => {} };
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (signal?.aborted) onAbort();
+  else {
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => ctrl.abort(new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs);
   }
-  const timer = setTimeout(
-    () => ctrl.abort(new Error(`Timed out after ${timeoutMs}ms`)),
-    timeoutMs,
-  );
-  return {
-    signal: ctrl.signal,
-    clear: () => {
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener("abort", onAbort);
-    },
-  };
+  try {
+    return await work(ctrl.signal);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 export interface WebToolsOptions {
@@ -99,70 +91,48 @@ export function webTools(options: WebToolsOptions = {}): ToolSpec[] {
   const maxFetchChars = options.maxFetchChars ?? DEFAULT_MAX_FETCH_CHARS;
 
   return [
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "web_search",
-          description:
-            "Search the public web (DuckDuckGo). Returns numbered titles, URLs, and snippets. Use web_fetch on a promising URL to read the full page.",
-          parameters: {
-            type: "object",
-            properties: {
-              query: { type: "string", description: "Search query." },
-              maxResults: {
-                type: "number",
-                description: `Max results to return (default ${DEFAULT_MAX_RESULTS}, max 10).`,
-              },
-            },
-            required: ["query"],
+    tool(
+      "web_search",
+      "Search the public web (DuckDuckGo). Returns numbered titles, URLs, and snippets. Use web_fetch on a promising URL to read the full page.",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search query." },
+          maxResults: {
+            type: "number",
+            description: `Max results to return (default ${DEFAULT_MAX_RESULTS}, max 10).`,
           },
         },
+        required: ["query"],
       },
-      async execute(input, signal) {
+      attempt(async (input, signal) => {
         const query = String(input.query ?? "").trim();
         if (!query) return { content: "query is required", isError: true };
         let maxResults = DEFAULT_MAX_RESULTS;
         if (typeof input.maxResults === "number" && Number.isFinite(input.maxResults)) {
           maxResults = Math.min(10, Math.max(1, Math.floor(input.maxResults)));
         }
-        const { signal: timed, clear } = withTimeout(signal, timeoutMs);
-        try {
-          const hits = await search.search(query, { maxResults, signal: timed });
-          return { content: formatHits(hits) };
-        } catch (e) {
-          if (timed.aborted && !signal.aborted) {
-            return { content: errText(e), isError: true };
-          }
-          return { content: errText(e), isError: true };
-        } finally {
-          clear();
-        }
-      },
-    },
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "web_fetch",
-          description:
-            "Fetch a public http(s) URL and return readable text (HTML stripped, truncated). Private/metadata hosts are blocked. Prefer URLs from web_search.",
-          parameters: {
-            type: "object",
-            properties: {
-              url: { type: "string", description: "Absolute http(s) URL to fetch." },
-            },
-            required: ["url"],
-          },
+        return withTimeout(signal, timeoutMs, async (timed) => ({
+          content: formatHits(await search.search(query, { maxResults, signal: timed })),
+        }));
+      }),
+    ),
+    tool(
+      "web_fetch",
+      "Fetch a public http(s) URL and return readable text (HTML stripped, truncated). Private/metadata hosts are blocked. Prefer URLs from web_search.",
+      {
+        type: "object",
+        properties: {
+          url: { type: "string", description: "Absolute http(s) URL to fetch." },
         },
+        required: ["url"],
       },
-      async execute(input, signal) {
+      attempt(async (input, signal) => {
         const raw = String(input.url ?? "").trim();
         const checked = assertSafeFetchUrl(raw);
         if (!checked.ok) return { content: checked.error, isError: true };
 
-        const { signal: timed, clear } = withTimeout(signal, timeoutMs);
-        try {
+        return withTimeout(signal, timeoutMs, async (timed) => {
           // Manual redirect following so we can re-check the host after each hop.
           let current = checked.url;
           let res: Response | null = null;
@@ -214,27 +184,15 @@ export function webTools(options: WebToolsOptions = {}): ToolSpec[] {
           const ctype = (res.headers.get("content-type") ?? "").toLowerCase();
           const isHtml = ctype.includes("html") || /^\s*</.test(buf);
           const meta = isHtml ? extractHtmlMeta(buf, current.href) : {};
-          let text: string;
-          if (isHtml) {
-            text = htmlToText(buf, maxFetchChars);
-          } else {
-            text =
-              buf.length > maxFetchChars
-                ? `${buf.slice(0, maxFetchChars)}\n\n[truncated at ${maxFetchChars} characters]`
-                : buf;
-          }
+          const text = isHtml ? htmlToText(buf, maxFetchChars) : truncateText(buf, maxFetchChars);
+          const header = formatFetchMeta(current.href, meta);
           if (!text.trim()) {
-            const header = formatFetchMeta(current.href, meta);
             return { content: meta.title || meta.icon ? header : "(empty page)" };
           }
-          return { content: `${formatFetchMeta(current.href, meta)}\n\n${text}` };
-        } catch (e) {
-          return { content: errText(e), isError: true };
-        } finally {
-          clear();
-        }
-      },
-    },
+          return { content: `${header}\n\n${text}` };
+        });
+      }),
+    ),
   ];
 }
 
@@ -245,8 +203,7 @@ async function readBodyCapped(
   signal: AbortSignal,
 ): Promise<string> {
   if (!res.body || typeof res.body.getReader !== "function") {
-    const t = await res.text();
-    return t.length > maxBytes ? t.slice(0, maxBytes) : t;
+    return (await res.text()).slice(0, maxBytes);
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -261,13 +218,11 @@ async function readBodyCapped(
       bytes += value.byteLength;
       out += decoder.decode(value, { stream: true });
       if (bytes >= maxBytes) {
-        out += decoder.decode();
         await reader.cancel().catch(() => {});
-        return out.slice(0, maxBytes);
+        break;
       }
     }
-    out += decoder.decode();
-    return out;
+    return (out + decoder.decode()).slice(0, maxBytes);
   } finally {
     try {
       reader.releaseLock();

@@ -1,4 +1,5 @@
 import type { Core, RequestOptions } from "../core/core";
+import { withSignal } from "./_internal/request";
 
 // ── Speech ─────────────────────────────────────────────────────────────────────
 
@@ -62,10 +63,11 @@ export class Audio {
       body: params,
       acceptedContentTypes: ACCEPTED_AUDIO_TYPES,
     };
-    if (options.signal) req.signal = options.signal;
-    return this.client.requestBinary("/api/v1/audio/speech", req).then((r) => ({
-      audio: r.bytes,
-      contentType: r.contentType,
-    }));
+    return this.client
+      .requestBinary("/api/v1/audio/speech", withSignal(req, options.signal))
+      .then((r) => ({
+        audio: r.bytes,
+        contentType: r.contentType,
+      }));
   }
 }

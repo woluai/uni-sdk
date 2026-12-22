@@ -1,4 +1,5 @@
-import type { Core, RequestOptions } from "../core/core";
+import type { Core } from "../core/core";
+import { withSignal } from "./_internal/request";
 
 export type ModelType = "text" | "image" | "video" | "audio" | "embedding";
 
@@ -62,11 +63,12 @@ export class Models {
   constructor(private readonly client: Core) {}
 
   list(options: ListModelsOptions = {}): Promise<ListModelsResponse> {
-    const req: RequestOptions = { method: "GET" };
-    if (options.signal) req.signal = options.signal;
     const path = options.include?.length
       ? `/api/v1/models?include=${encodeURIComponent(options.include.join(","))}`
       : "/api/v1/models";
-    return this.client.request<ListModelsResponse>(path, req);
+    return this.client.request<ListModelsResponse>(
+      path,
+      withSignal({ method: "GET" }, options.signal),
+    );
   }
 }

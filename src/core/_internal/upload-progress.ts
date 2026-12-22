@@ -28,28 +28,24 @@ const PROGRESS_BLOB_MAX_BYTES = 100 * 1024 * 1024;
  * under-estimating would defeat the cap.
  */
 function estimateFormDataBytes(form: FormData): number {
-  let total = 0;
-  let partCount = 0;
   const encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : undefined;
+  const byteLength = (s: string) => (encoder ? encoder.encode(s).length : s.length);
+  // The trailing boundary adds ~50 bytes.
+  let total = 50;
   for (const [name, value] of form.entries()) {
-    partCount += 1;
+    // ~200 bytes per part covers boundary + Content-Disposition + Content-Type
+    // headers with room to spare.
+    total += 200;
     // RFC 7578 encodes the field name into the Content-Disposition header;
     // we approximate its contribution by its UTF-8 byte length. The
     // per-part overhead added below covers the surrounding header bytes
     // (`Content-Disposition: form-data; name="..."` + CRLFs) — the goal is
     // an over-estimate, not an exact match.
-    total += encoder ? encoder.encode(name).length : name.length;
-    if (typeof value === "string") {
-      total += encoder ? encoder.encode(value).length : value.length;
-    } else {
-      // FormDataEntryValue = string | File; the else branch is a File but
-      // tsc's `for...of` narrowing loses that without an explicit cast.
-      total += (value as Blob).size;
-    }
+    total += byteLength(name);
+    // FormDataEntryValue = string | File; the non-string branch is a File but
+    // tsc's `for...of` narrowing loses that without an explicit cast.
+    total += typeof value === "string" ? byteLength(value) : (value as Blob).size;
   }
-  // ~200 bytes per part covers boundary + Content-Disposition + Content-Type
-  // headers with room to spare. The trailing boundary adds another ~50.
-  total += partCount * 200 + 50;
   return total;
 }
 

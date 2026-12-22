@@ -29,8 +29,6 @@ import {
 } from "./_internal/http-errors";
 import {
   type RetryAttempt,
-  type RetryConfig,
-  type RetryListener,
   isIdempotent,
   isNetworkErrorRetryable,
   isRetryableStatus,
@@ -91,6 +89,38 @@ function oauthUnavailable(reason: string): UnifiedError {
 
 export interface UnifiedAIOptions extends CoreOptions {}
 
+function isFormData(body: unknown): body is FormData {
+  return typeof FormData !== "undefined" && body instanceof FormData;
+}
+
+/** JSON-encode a request body; `raw` bodies (FormData, bytes) go to fetch untouched. */
+function encodeBody(body: unknown, raw: boolean): BodyInit | undefined {
+  if (raw) return body as BodyInit;
+  return body === undefined ? undefined : JSON.stringify(body);
+}
+
+function requestInit(
+  options: RequestOptions,
+  headers: Record<string, string>,
+  body: BodyInit | undefined,
+): RequestInit {
+  const init: RequestInit = { method: options.method ?? "GET", headers };
+  if (body !== undefined) init.body = body;
+  if (options.signal) init.signal = options.signal;
+  return init;
+}
+
+/** A response that succeeded at the HTTP level but cannot be handed to the caller. */
+function requestFailed(message: string, res: Response, body?: unknown): UnifiedAIError {
+  return new UnifiedAIError(
+    "request_failed",
+    message,
+    res.status,
+    body,
+    headersToRecord(res.headers),
+  );
+}
+
 /**
  * Browser-safe UnifiedAI client. Requires trusted-token mode (a string or
  * async callback supplied via the `token` option). For OAuth flows, see
@@ -107,67 +137,55 @@ export class UnifiedAI extends Core {
   // listeners, timers, or I/O), so deferring construction is observably
   // identical. Note this is an allocation win only — the static imports
   // remain, so all resource classes still ship in the bundle.
-  #models?: Models;
-  #usage?: Usage;
-  #users?: Users;
-  #chat?: Chat;
-  #responses?: Responses;
-  #messages?: Messages;
-  #images?: Images;
-  #files?: Files;
-  #audio?: Audio;
-  #videos?: Videos;
-  #embeddings?: Embeddings;
-  #decisions?: Decisions;
-  #helpers?: Helpers;
-  #projects?: Projects;
-  #references?: References;
-  #artifacts?: Artifacts;
-  #memory?: Memory;
-  #actions?: Actions;
-  #storage?: Storage;
-  #fs?: Fs;
-  #sync?: Sync;
-  #agent?: Agent;
+  readonly #resources = new Map<unknown, unknown>();
+
+  #resource<T>(Resource: new (client: UnifiedAI) => T): T {
+    let resource = this.#resources.get(Resource) as T | undefined;
+    if (resource === undefined) {
+      resource = new Resource(this);
+      this.#resources.set(Resource, resource);
+    }
+    return resource;
+  }
 
   get models(): Models {
-    return (this.#models ??= new Models(this));
+    return this.#resource(Models);
   }
   get usage(): Usage {
-    return (this.#usage ??= new Usage(this));
+    return this.#resource(Usage);
   }
   get users(): Users {
-    return (this.#users ??= new Users(this));
+    return this.#resource(Users);
   }
   get chat(): Chat {
-    return (this.#chat ??= new Chat(this));
+    return this.#resource(Chat);
   }
   get responses(): Responses {
-    return (this.#responses ??= new Responses(this));
+    return this.#resource(Responses);
   }
   get messages(): Messages {
-    return (this.#messages ??= new Messages(this));
+    return this.#resource(Messages);
   }
   get images(): Images {
-    return (this.#images ??= new Images(this));
+    return this.#resource(Images);
   }
   get files(): Files {
-    return (this.#files ??= new Files(this));
+    return this.#resource(Files);
   }
   get audio(): Audio {
-    return (this.#audio ??= new Audio(this));
+    return this.#resource(Audio);
   }
   get videos(): Videos {
-    return (this.#videos ??= new Videos(this));
+    return this.#resource(Videos);
   }
   get embeddings(): Embeddings {
-    return (this.#embeddings ??= new Embeddings(this));
+    return this.#resource(Embeddings);
   }
   get decisions(): Decisions {
-    return (this.#decisions ??= new Decisions(this));
+    return this.#resource(Decisions);
   }
   get helpers(): Helpers {
-    return (this.#helpers ??= new Helpers());
+    return this.#resource(Helpers);
   }
 
   /**
@@ -176,7 +194,7 @@ export class UnifiedAI extends Core {
    * or a portion of one. Requires auth (writes to unified-api).
    */
   get projects(): Projects {
-    return (this.#projects ??= new Projects(this));
+    return this.#resource(Projects);
   }
 
   /**
@@ -185,7 +203,7 @@ export class UnifiedAI extends Core {
    * a `uniref://` handle (or linkId) to a portion snapshot or a live artifact.
    */
   get references(): References {
-    return (this.#references ??= new References(this));
+    return this.#resource(References);
   }
 
   /**
@@ -198,7 +216,7 @@ export class UnifiedAI extends Core {
    * fails. Use `sdk.projects` links and `sdk.references.resolve` instead.
    */
   get artifacts(): Artifacts {
-    return (this.#artifacts ??= new Artifacts(this));
+    return this.#resource(Artifacts);
   }
 
   /**
@@ -211,7 +229,7 @@ export class UnifiedAI extends Core {
    * fails. Memory lives in app-namespaced storage (`sdk.storage`).
    */
   get memory(): Memory {
-    return (this.#memory ??= new Memory(this));
+    return this.#resource(Memory);
   }
 
   /**
@@ -221,7 +239,7 @@ export class UnifiedAI extends Core {
    * unavailable so callers can fall back to artifacts.
    */
   get actions(): Actions {
-    return (this.#actions ??= new Actions(this));
+    return this.#resource(Actions);
   }
 
   /**
@@ -233,7 +251,7 @@ export class UnifiedAI extends Core {
    * (`PlanRequiredError`).
    */
   get storage(): Storage {
-    return (this.#storage ??= new Storage(this));
+    return this.#resource(Storage);
   }
 
   /**
@@ -244,7 +262,7 @@ export class UnifiedAI extends Core {
    * an injected backend): there is no local browser fallback.
    */
   get fs(): Fs {
-    return (this.#fs ??= new Fs(this));
+    return this.#resource(Fs);
   }
 
   /**
@@ -256,7 +274,7 @@ export class UnifiedAI extends Core {
    * Cloud bootstrap/delta/apply are Pro-gated.
    */
   get sync(): Sync {
-    return (this.#sync ??= new Sync(this));
+    return this.#resource(Sync);
   }
 
   /**
@@ -268,7 +286,7 @@ export class UnifiedAI extends Core {
    * tool policy is baked in — the app orchestrates.
    */
   get agent(): Agent {
-    return (this.#agent ??= new Agent(this));
+    return this.#resource(Agent);
   }
 
   /**
@@ -366,7 +384,7 @@ export class UnifiedAI extends Core {
       if (hit !== undefined) return hit as T;
     }
     const url = this.buildUrl(path, options.query);
-    const isMultipart = typeof FormData !== "undefined" && options.body instanceof FormData;
+    const form = isFormData(options.body) ? options.body : undefined;
     const isBinaryBody =
       options.body instanceof ArrayBuffer ||
       options.body instanceof Uint8Array ||
@@ -376,49 +394,36 @@ export class UnifiedAI extends Core {
     // _internal/upload-progress.ts. `upload` is undefined when no listener
     // was supplied (or the body isn't FormData) — the request then sends the
     // FormData untouched.
-    const upload = isMultipart
-      ? await prepareUploadProgress(options.body as FormData, options.onUploadProgress)
-      : undefined;
-    const bodyInit: BodyInit | undefined = isMultipart
-      ? (options.body as FormData)
-      : isBinaryBody
-        ? (options.body as BodyInit)
-        : options.body !== undefined
-          ? JSON.stringify(options.body)
-          : undefined;
+    const upload = form ? await prepareUploadProgress(form, options.onUploadProgress) : undefined;
+    const bodyInit = encodeBody(options.body, form !== undefined || isBinaryBody);
     const send = (accessToken: string) => {
       // 0/total bookend, once per send attempt (see UploadProgress.beginAttempt
       // for why per-attempt matters on the 401-retry path).
       upload?.beginAttempt();
-      const init: RequestInit & { duplex?: "half" } = {
-        method: options.method ?? "GET",
-        // For multipart, let fetch set the Content-Type (with boundary). For
-        // binary bodies the caller supplies `contentType` (or we default to
-        // application/octet-stream below). Only JSON gets the auto-applied
-        // application/json header from buildHeaders.
-        headers: this.buildHeaders(
-          accessToken,
-          bodyInit !== undefined && !isMultipart && !isBinaryBody,
-          options.headers,
-        ),
-      };
+      // For multipart, let fetch set the Content-Type (with boundary). For
+      // binary bodies the caller supplies `contentType` (or we default to
+      // application/octet-stream below). Only JSON gets the auto-applied
+      // application/json header from buildHeaders.
+      const headers = this.buildHeaders(
+        accessToken,
+        bodyInit !== undefined && !form && !isBinaryBody,
+        options.headers,
+      );
       const wrapped = upload?.body();
-      if (wrapped) {
-        init.body = wrapped.stream;
-        // Required by the WHATWG fetch spec when body is a stream; Node 20+
-        // and Bun reject the call without it.
-        init.duplex = "half";
-        // Pre-encoded multipart bytes need the Content-Type (with boundary)
-        // set explicitly — fetch only does that for a real FormData body.
-        (init.headers as Record<string, string>)["content-type"] = wrapped.contentType;
-      } else if (bodyInit !== undefined) {
-        init.body = bodyInit;
-        if (isBinaryBody) {
-          (init.headers as Record<string, string>)["content-type"] =
-            options.contentType ?? "application/octet-stream";
-        }
+      // Pre-encoded multipart bytes need the Content-Type (with boundary)
+      // set explicitly — fetch only does that for a real FormData body.
+      if (wrapped) headers["content-type"] = wrapped.contentType;
+      else if (isBinaryBody) {
+        headers["content-type"] = options.contentType ?? "application/octet-stream";
       }
-      if (options.signal) init.signal = options.signal;
+      const init: RequestInit & { duplex?: "half" } = requestInit(
+        options,
+        headers,
+        wrapped?.stream ?? bodyInit,
+      );
+      // Required by the WHATWG fetch spec when body is a stream; Node 20+
+      // and Bun reject the call without it.
+      if (wrapped) init.duplex = "half";
       return this.options.fetch(url, init);
     };
 
@@ -452,24 +457,15 @@ export class UnifiedAI extends Core {
     headers: Readonly<Record<string, string>>;
   }> {
     const url = this.buildUrl(path, options.query);
-    const isMultipart = typeof FormData !== "undefined" && options.body instanceof FormData;
-    const bodyInit: BodyInit | undefined = isMultipart
-      ? (options.body as FormData)
-      : options.body !== undefined
-        ? JSON.stringify(options.body)
-        : undefined;
+    const isMultipart = isFormData(options.body);
+    const bodyInit = encodeBody(options.body, isMultipart);
     const send = (accessToken: string) => {
-      const init: RequestInit = {
-        method: options.method ?? "GET",
-        headers: this.buildHeaders(
-          accessToken,
-          bodyInit !== undefined && !isMultipart,
-          options.headers,
-        ),
-      };
-      if (bodyInit !== undefined) init.body = bodyInit;
-      if (options.signal) init.signal = options.signal;
-      return this.options.fetch(url, init);
+      const headers = this.buildHeaders(
+        accessToken,
+        bodyInit !== undefined && !isMultipart,
+        options.headers,
+      );
+      return this.options.fetch(url, requestInit(options, headers, bodyInit));
     };
 
     const res = await this.executeWithRetry(send, options.method ?? "GET", options);
@@ -485,12 +481,9 @@ export class UnifiedAI extends Core {
     // socket reuse on undici/Bun.
     if (res.status === 204) {
       await drainResponse(res);
-      throw new UnifiedAIError(
-        "request_failed",
+      throw requestFailed(
         `requestBinary to ${path} returned 204 No Content (no bytes to return)`,
-        204,
-        undefined,
-        headers,
+        res,
       );
     }
     // Defense against gateway error pages and provider misconfiguration: a
@@ -507,12 +500,10 @@ export class UnifiedAI extends Core {
         // Drain the body so the connection can be reused; cap the peek to
         // avoid swallowing megabytes of HTML into Error.message.
         const peek = (await readErrorBody(res)) ?? "";
-        throw new UnifiedAIError(
-          "request_failed",
+        throw requestFailed(
           `requestBinary to ${path} expected one of [${options.acceptedContentTypes.join(", ")}], got ${rawCt || "<none>"}`,
-          res.status,
+          res,
           peek,
-          headers,
         );
       }
     }
@@ -525,17 +516,11 @@ export class UnifiedAI extends Core {
     options: RequestOptions = {},
   ): Promise<ReadableStream<Uint8Array>> {
     const url = this.buildUrl(path, options.query);
-    const bodyText = options.body !== undefined ? JSON.stringify(options.body) : undefined;
+    const bodyText = encodeBody(options.body, false);
     const send = (accessToken: string) => {
       const headers = this.buildHeaders(accessToken, bodyText !== undefined, options.headers);
       headers.accept = "text/event-stream";
-      const init: RequestInit = {
-        method: options.method ?? "GET",
-        headers,
-      };
-      if (bodyText !== undefined) init.body = bodyText;
-      if (options.signal) init.signal = options.signal;
-      return this.options.fetch(url, init);
+      return this.options.fetch(url, requestInit(options, headers, bodyText));
     };
 
     const res = await this.executeWithRetry(send, options.method ?? "GET", options);
@@ -543,13 +528,7 @@ export class UnifiedAI extends Core {
       await this.throwHttpError("stream", path, res);
     }
     if (!res.body) {
-      throw new UnifiedAIError(
-        "request_failed",
-        `stream to ${path} returned no body`,
-        res.status,
-        undefined,
-        headersToRecord(res.headers),
-      );
+      throw requestFailed(`stream to ${path} returned no body`, res);
     }
     // Defence in depth: a 2xx with a non-SSE content-type (e.g. an endpoint that
     // ignored `stream: true` and returned JSON) would otherwise silently yield
@@ -557,12 +536,10 @@ export class UnifiedAI extends Core {
     const ct = res.headers.get("content-type") ?? "";
     if (!ct.toLowerCase().includes("text/event-stream")) {
       const body = await readErrorBody(res);
-      throw new UnifiedAIError(
-        "request_failed",
+      throw requestFailed(
         `stream to ${path} expected text/event-stream, got ${ct || "<none>"}`,
-        res.status,
+        res,
         body,
-        headersToRecord(res.headers),
       );
     }
     return res.body;
@@ -587,11 +564,8 @@ export class UnifiedAI extends Core {
   ): Promise<Response> {
     const cfg = resolveRetryConfig(options.retry ?? this.options.retry);
     const idempotent = isIdempotent(method, options.idempotent);
-    const listeners: RetryListener[] = [];
-    if (this.options.onRetry) listeners.push(this.options.onRetry);
-    if (options.onRetry) listeners.push(options.onRetry);
+    const listeners = [this.options.onRetry, options.onRetry];
     const startedAt = Date.now();
-    let attempt = 0;
     // Token is resolved once before the retry loop so a sign-out / refresh
     // racing the loop doesn't turn a retried 5xx into a not_bootstrapped error.
     // We track it as `currentToken` so a successful 401-refresh inside one
@@ -654,7 +628,7 @@ export class UnifiedAI extends Core {
       return res;
     };
 
-    while (true) {
+    for (let attempt = 0; ; attempt++) {
       let res: Response | undefined;
       let err: unknown;
       try {
@@ -687,34 +661,25 @@ export class UnifiedAI extends Core {
           : isNetworkErrorRetryable(err) && idempotent
         : false;
 
-      if (!retryable || !cfg) {
+      const giveUp = (): Response => {
         if (err !== undefined) throw err;
-        // biome-ignore lint/style/noNonNullAssertion: branch guards res defined
+        // biome-ignore lint/style/noNonNullAssertion: no error means res is defined
         return res!;
-      }
-
-      if (attempt >= cfg.maxRetries) {
-        if (err !== undefined) throw err;
-        // biome-ignore lint/style/noNonNullAssertion: branch guards res defined
-        return res!;
-      }
+      };
+      if (!retryable || !cfg || attempt >= cfg.maxRetries) return giveUp();
       const reason: Response | Error = res ?? (err as Error);
       const wait = nextDelay(attempt, cfg, reason);
       const elapsed = Date.now() - startedAt;
-      if (elapsed + wait > cfg.maxElapsedMs) {
-        if (err !== undefined) throw err;
-        // biome-ignore lint/style/noNonNullAssertion: branch guards res defined
-        return res!;
-      }
+      if (elapsed + wait > cfg.maxElapsedMs) return giveUp();
       const event: RetryAttempt = {
         attempt: attempt + 1,
         delayMs: wait,
         status: res?.status,
         reason,
       };
-      for (const l of listeners) {
+      for (const listener of listeners) {
         try {
-          l(event);
+          listener?.(event);
         } catch {
           // Host telemetry listeners must not break the retry loop.
         }
@@ -742,7 +707,6 @@ export class UnifiedAI extends Core {
         }
         throw abortError;
       }
-      attempt += 1;
     }
   }
 

@@ -19,10 +19,6 @@ function attr(tag: string, name: string): string | undefined {
   return decodeEntities(raw.trim());
 }
 
-function relTokens(rel: string | undefined): string[] {
-  return (rel ?? "").toLowerCase().split(/\s+/).filter(Boolean);
-}
-
 function resolveUrl(href: string, baseUrl: string): string | undefined {
   if (!href || href.startsWith("data:")) return undefined;
   try {
@@ -69,30 +65,22 @@ export function extractHtmlMeta(html: string, baseUrl: string): HtmlMeta {
   let ogLogo: string | undefined;
   let bestIcon: { href: string; rank: number } | undefined;
 
-  const metaRe = /<meta\b[^>]*>/gi;
-  let meta: RegExpExecArray | null = metaRe.exec(head);
-  while (meta) {
-    const tag = meta[0];
+  for (const [tag] of head.matchAll(/<meta\b[^>]*>/gi)) {
     const prop = (attr(tag, "property") ?? attr(tag, "name") ?? "").toLowerCase();
     const content = attr(tag, "content");
     if (content) {
       if (prop === "og:title" || prop === "twitter:title") ogTitle = collapseTitle(content);
       if (prop === "og:logo") ogLogo = content;
     }
-    meta = metaRe.exec(head);
   }
 
-  const linkRe = /<link\b[^>]*>/gi;
-  let link: RegExpExecArray | null = linkRe.exec(head);
-  while (link) {
-    const tag = link[0];
-    const rel = relTokens(attr(tag, "rel"));
+  for (const [tag] of head.matchAll(/<link\b[^>]*>/gi)) {
+    const rel = (attr(tag, "rel") ?? "").toLowerCase().split(/\s+/).filter(Boolean);
     const href = attr(tag, "href");
     const rank = iconRank(rel, attr(tag, "type"));
     if (href && rank > 0 && (!bestIcon || rank > bestIcon.rank)) {
       bestIcon = { href, rank };
     }
-    link = linkRe.exec(head);
   }
 
   const iconHref = bestIcon?.href ?? ogLogo;

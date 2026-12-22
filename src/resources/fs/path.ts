@@ -63,10 +63,8 @@ export function normalizePrefix(input: string | undefined): string {
 export function normalizeNs(input: string | undefined): string {
   const ns = (input ?? "").trim();
   if (ns === "") return "default";
-  if (ns === "." || ns === ".." || /[/\\\0]/.test(ns)) {
-    throw fsError("invalid_input", `invalid namespace: ${JSON.stringify(input)}`);
-  }
-  if (!/^[A-Za-z0-9._-]+$/.test(ns)) {
+  // The allowlist also shuts out `/`, `\` and NUL.
+  if (ns === "." || ns === ".." || !/^[A-Za-z0-9._-]+$/.test(ns)) {
     throw fsError("invalid_input", `invalid namespace: ${JSON.stringify(input)}`);
   }
   return ns.toLowerCase();

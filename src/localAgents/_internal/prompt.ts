@@ -121,24 +121,26 @@ export function sessionFor(key: string, conversationId: string): string | null {
   return loadSessions(key)[conversationId] ?? null;
 }
 
-/** Drop a stored session id — the agent no longer has that thread. */
-export function forgetSession(key: string, conversationId: string): void {
+function editSessions(key: string, edit: (sessions: Record<string, string>) => void): void {
   try {
     const sessions = loadSessions(key);
-    delete sessions[conversationId];
-    globalThis.localStorage?.setItem(key, JSON.stringify(sessions));
-  } catch {
-    // fail-soft
-  }
-}
-
-export function rememberSession(key: string, conversationId: string, sessionId: string): void {
-  if (isEphemeralConversation(conversationId)) return;
-  try {
-    const sessions = loadSessions(key);
-    sessions[conversationId] = sessionId;
+    edit(sessions);
     globalThis.localStorage?.setItem(key, JSON.stringify(sessions));
   } catch {
     // fail-soft: worst case the next turn starts a fresh agent thread
   }
+}
+
+/** Drop a stored session id — the agent no longer has that thread. */
+export function forgetSession(key: string, conversationId: string): void {
+  editSessions(key, (sessions) => {
+    delete sessions[conversationId];
+  });
+}
+
+export function rememberSession(key: string, conversationId: string, sessionId: string): void {
+  if (isEphemeralConversation(conversationId)) return;
+  editSessions(key, (sessions) => {
+    sessions[conversationId] = sessionId;
+  });
 }

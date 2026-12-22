@@ -146,17 +146,11 @@ function fromJsonValue(value: unknown): CursorModelEntry[] {
     }
     return undefined;
   };
-  let list: unknown[] | null = null;
-  if (Array.isArray(value)) list = value;
-  else if (value && typeof value === "object") {
-    const obj = value as Record<string, unknown>;
-    for (const k of ["models", "data", "items", "result"]) {
-      if (Array.isArray(obj[k])) {
-        list = obj[k] as unknown[];
-        break;
-      }
-    }
-  }
+  const list = Array.isArray(value)
+    ? value
+    : ["models", "data", "items", "result"]
+        .map((k) => (value as Record<string, unknown> | null)?.[k])
+        .find(Array.isArray);
   if (!list) return [];
   const out: CursorModelEntry[] = [];
   for (const item of list) {
@@ -195,22 +189,22 @@ function fromText(raw: string): CursorModelEntry[] {
     line = line.replace(DEFAULT_MARK_RE, "").trim();
     line = line.replace(/^[-*•>]\s+/, ""); // bullets
 
-    // "Name (id)" — id in trailing parens.
+    // "Name (id)" — id in trailing parens. Otherwise "id — Name", "id: Name",
+    // "id  Name", or bare "id".
     const paren = /^(.*?)\s*\(([a-z0-9][a-z0-9._-]*)\)\s*$/.exec(line);
-    if (paren && plausibleTextId(paren[2] as string)) {
-      const id = paren[2] as string;
-      const name = (paren[1] as string).trim() || prettifyModelId(id);
-      out.push({ id, name, ...(isDefault ? { isDefault: true } : {}) });
-      continue;
+    let id = paren?.[2];
+    let name = paren?.[1];
+    if (!id || !plausibleTextId(id)) {
+      const m = /^([^\s:—–-]+(?:-[^\s:—–]+)*)\s*(?:[—–:-]\s*|\s{2,}|\s+)?(.*)$/.exec(line);
+      id = m?.[1];
+      name = m?.[2];
+      if (!id || !plausibleTextId(id)) continue;
     }
-
-    // "id — Name", "id: Name", "id  Name", or bare "id".
-    const m = /^([^\s:—–-]+(?:-[^\s:—–]+)*)\s*(?:[—–:-]\s*|\s{2,}|\s+)?(.*)$/.exec(line);
-    if (!m) continue;
-    const id = m[1] as string;
-    if (!plausibleTextId(id)) continue;
-    const rest = (m[2] as string).trim();
-    out.push({ id, name: rest || prettifyModelId(id), ...(isDefault ? { isDefault: true } : {}) });
+    out.push({
+      id,
+      name: name?.trim() || prettifyModelId(id),
+      ...(isDefault ? { isDefault: true } : {}),
+    });
   }
   return out;
 }
@@ -227,7 +221,7 @@ export function parseCursorModelList(raw: string): CursorModelEntry[] {
     try {
       entries = fromJsonValue(JSON.parse(trimmed));
     } catch {
-      entries = [];
+      // not JSON after all — the text parse below takes it
     }
   }
   if (!entries.length) entries = fromText(trimmed);
@@ -251,22 +245,12 @@ export function parseCursorModelList(raw: string): CursorModelEntry[] {
 /** Families shown in the picker, in display order. Edit to taste. */
 export const CURSOR_FAMILIES = ["grok", "composer", "kimi"] as const;
 
-const EFFORT_TOKENS = new Set([
-  "fast",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "none",
-  "minimal",
-  "thinking",
-]);
-/** Ordered effort LEVELS (a subset of EFFORT_TOKENS — `fast`/`thinking` are mode flags). */
-const EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-const MODE_FLAGS = new Set(["fast", "thinking"]);
-/** Display order for mode toggles. */
-const MODE_ORDER = ["fast", "thinking"];
+/** Ordered effort LEVELS. */
+const EFFORT_LEVELS = EFFORT_LEVEL_LABELS.map((l) => l.id);
+/** On/off flags rather than levels, in display order. */
+const MODE_FLAGS = ["fast", "thinking"];
+/** Every trailing id token that marks a variant. */
+const EFFORT_TOKENS = new Set([...MODE_FLAGS, ...EFFORT_LEVELS]);
 
 /** Split an id into its base, effort level (if any) and mode flags. */
 export function splitVariant(id: string): { base: string; level: string | null; flags: string[] } {
@@ -275,7 +259,7 @@ export function splitVariant(id: string): { base: string; level: string | null; 
   while (toks.length > 1 && EFFORT_TOKENS.has(toks[toks.length - 1] as string))
     suffix.unshift(toks.pop() as string);
   const level = suffix.find((t) => EFFORT_LEVELS.includes(t)) ?? null;
-  const flags = suffix.filter((t) => MODE_FLAGS.has(t)).sort();
+  const flags = suffix.filter((t) => MODE_FLAGS.includes(t)).sort();
   return { base: toks.join("-"), level, flags };
 }
 const EFFORT_WORDS_RE = /\b(fast|low|medium|high|extra high|xhigh|max|none|minimal|thinking)\b/gi;
@@ -286,13 +270,6 @@ const tokensOf = (id: string) => id.split(/[-_]/).filter(Boolean);
 export function familyOf(id: string, families: readonly string[] = CURSOR_FAMILIES): string | null {
   const toks = tokensOf(id);
   return families.find((f) => toks.includes(f)) ?? null;
-}
-
-/** `cursor-grok-4.6-xhigh-fast` → `cursor-grok-4.6`; `kimi-k2.7-code` stays. */
-export function baseModelId(id: string): string {
-  const toks = tokensOf(id);
-  while (toks.length > 1 && EFFORT_TOKENS.has(toks[toks.length - 1] as string)) toks.pop();
-  return toks.join("-");
 }
 
 /** Version segments after the family token: `kimi-k2.7-code` → [2, 7]; none → []. */
@@ -332,21 +309,16 @@ export function pickLatestPerFamily(
   for (const family of families) {
     const members = entries.filter((e) => e.id !== "auto" && familyOf(e.id, families) === family);
     if (!members.length) continue;
-    // Latest base version wins.
-    let bestBase: string | null = null;
-    let bestVersion: number[] = [];
-    for (const m of members) {
-      const base = baseModelId(m.id);
-      const v = versionOf(base, family);
-      if (bestBase === null || compareVersions(v, bestVersion) > 0) {
-        bestBase = base;
-        bestVersion = v;
-      }
-    }
+    // Latest base version wins (`cursor-grok-4.6-xhigh-fast` → `cursor-grok-4.6`).
+    const bestBase = members
+      .map((m) => splitVariant(m.id).base)
+      .reduce((best, base) =>
+        compareVersions(versionOf(base, family), versionOf(best, family)) > 0 ? base : best,
+      );
     // Canonical variant of that base: fewest effort words in the name, then the
     // non-`fast` id, then the shortest id.
     const siblings = members
-      .filter((m) => baseModelId(m.id) === bestBase)
+      .filter((m) => splitVariant(m.id).base === bestBase)
       .sort(
         (a, b) =>
           effortWordCount(a.name) - effortWordCount(b.name) ||
@@ -382,7 +354,7 @@ export function pickLatestPerFamily(
         cliId: v.id,
         ...(v.id === canonical.id ? { default: true } : {}),
       }));
-    const modes = [...extras].sort((a, b) => MODE_ORDER.indexOf(a) - MODE_ORDER.indexOf(b));
+    const modes = [...extras].sort((a, b) => MODE_FLAGS.indexOf(a) - MODE_FLAGS.indexOf(b));
     out.push({
       ...canonical,
       ...(levels.length >= 2 ? { efforts: levels } : {}),

@@ -6,11 +6,8 @@
 // in `sdk.fs`, so these executors stay tiny. Apps opt in by composing the result
 // into `RunAgentOptions.tools`; they can subset, wrap, or extend it freely.
 import type { FsNamespace } from "../fs/types";
+import { attempt, tool } from "./_internal/tool";
 import type { ToolSpec } from "./types";
-
-function errText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
 
 /**
  * Build the four file tools bound to `ns` (typically `sdk.fs.namespace()` — the
@@ -19,97 +16,59 @@ function errText(e: unknown): string {
  */
 export function fsTools(ns: FsNamespace): ToolSpec[] {
   return [
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "write_file",
-          description: "Create or overwrite a file in the project directory.",
-          parameters: {
-            type: "object",
-            properties: {
-              path: { type: "string", description: "Project-relative file path." },
-              content: { type: "string", description: "Full file contents." },
-            },
-            required: ["path", "content"],
-          },
+    tool(
+      "write_file",
+      "Create or overwrite a file in the project directory.",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Project-relative file path." },
+          content: { type: "string", description: "Full file contents." },
         },
+        required: ["path", "content"],
       },
-      async execute(input) {
+      attempt(async (input) => {
         const path = String(input.path ?? "");
-        try {
-          await ns.write(path, String(input.content ?? ""));
-          return { content: `Wrote ${path}` };
-        } catch (e) {
-          return { content: errText(e), isError: true };
-        }
+        await ns.write(path, String(input.content ?? ""));
+        return { content: `Wrote ${path}` };
+      }),
+    ),
+    tool(
+      "read_file",
+      "Read a file from the project directory.",
+      {
+        type: "object",
+        properties: { path: { type: "string", description: "Project-relative file path." } },
+        required: ["path"],
       },
-    },
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "read_file",
-          description: "Read a file from the project directory.",
-          parameters: {
-            type: "object",
-            properties: { path: { type: "string", description: "Project-relative file path." } },
-            required: ["path"],
-          },
+      attempt(async (input) => ({ content: await ns.read(String(input.path ?? "")) })),
+    ),
+    tool(
+      "edit_file",
+      "Replace one exact, unique occurrence of a string in a file.",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          old_string: { type: "string" },
+          new_string: { type: "string" },
         },
+        required: ["path", "old_string", "new_string"],
       },
-      async execute(input) {
-        try {
-          return { content: await ns.read(String(input.path ?? "")) };
-        } catch (e) {
-          return { content: errText(e), isError: true };
-        }
-      },
-    },
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "edit_file",
-          description: "Replace one exact, unique occurrence of a string in a file.",
-          parameters: {
-            type: "object",
-            properties: {
-              path: { type: "string" },
-              old_string: { type: "string" },
-              new_string: { type: "string" },
-            },
-            required: ["path", "old_string", "new_string"],
-          },
-        },
-      },
-      async execute(input) {
+      attempt(async (input) => {
         const path = String(input.path ?? "");
-        try {
-          await ns.edit(path, String(input.old_string ?? ""), String(input.new_string ?? ""));
-          return { content: `Edited ${path}` };
-        } catch (e) {
-          return { content: errText(e), isError: true };
-        }
-      },
-    },
-    {
-      definition: {
-        type: "function",
-        function: {
-          name: "list_files",
-          description: "List files in the project directory.",
-          parameters: { type: "object", properties: {} },
-        },
-      },
-      async execute() {
-        try {
-          const entries = await ns.list();
-          return { content: entries.length ? entries.map((e) => e.path).join("\n") : "(empty)" };
-        } catch (e) {
-          return { content: errText(e), isError: true };
-        }
-      },
-    },
+        await ns.edit(path, String(input.old_string ?? ""), String(input.new_string ?? ""));
+        return { content: `Edited ${path}` };
+      }),
+    ),
+    tool(
+      "list_files",
+      "List files in the project directory.",
+      { type: "object", properties: {} },
+      attempt(async () => {
+        const entries = await ns.list();
+        return { content: entries.length ? entries.map((e) => e.path).join("\n") : "(empty)" };
+      }),
+    ),
   ];
 }

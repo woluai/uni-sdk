@@ -33,32 +33,61 @@ function claudeToolName(name: string): string {
   return name.startsWith(MCP_TOOL_PREFIX) ? name.slice(MCP_TOOL_PREFIX.length) : name;
 }
 
-/** A tool result's `content` is a string or a list of content blocks. */
-function stringifyToolResult(content: unknown): string {
-  let text: string;
-  if (typeof content === "string") {
-    text = content;
-  } else if (Array.isArray(content)) {
-    text = content
-      .map((block) => {
-        const b = block as Record<string, unknown>;
-        return typeof b?.text === "string" ? b.text : JSON.stringify(block);
-      })
-      .join("\n");
-  } else {
-    try {
-      text = JSON.stringify(content ?? "");
-    } catch {
-      text = "[unserializable tool result]";
-    }
+function safeStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? {});
+  } catch {
+    return "[unserializable tool result]";
   }
+}
+
+function truncate(text: string): string {
   return text.length > TOOL_RESULT_MAX_CHARS ? `${text.slice(0, TOOL_RESULT_MAX_CHARS)}…` : text;
 }
 
-export interface ClaudeCodeStreamResult {
+/** A tool result's `content` is a string or a list of content blocks. */
+function stringifyToolResult(content: unknown): string {
+  if (typeof content === "string") return truncate(content);
+  if (!Array.isArray(content)) return truncate(safeStringify(content ?? ""));
+  const texts = content.map((block) => {
+    const b = block as Record<string, unknown>;
+    return typeof b?.text === "string" ? b.text : JSON.stringify(block);
+  });
+  return truncate(texts.join("\n"));
+}
+
+export interface StreamResult {
   isError: boolean;
   text: string;
   sessionId?: string;
+}
+
+/** What both translators expose; `handle` sees each line that parses as JSON. */
+function createStream(
+  onEvent: (event: AgentEvent) => void,
+  handle: (ev: Record<string, unknown>) => void,
+) {
+  const stream = {
+    allText: "",
+    toolActivity: false,
+    sessionId: undefined as string | undefined,
+    result: null as StreamResult | null,
+    emitText(delta: string) {
+      if (!delta) return;
+      stream.allText += delta;
+      onEvent({ type: "text_delta", delta });
+    },
+    handleLine(line: string) {
+      let ev: Record<string, unknown>;
+      try {
+        ev = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return; // non-JSON noise on stdout — ignore
+      }
+      handle(ev);
+    },
+  };
+  return stream;
 }
 
 /**
@@ -72,33 +101,21 @@ export interface ClaudeCodeStreamResult {
  * the suffix is the entire message.
  */
 export function createClaudeCodeStreamTranslator(onEvent: (event: AgentEvent) => void) {
-  let allText = "";
   /** Text/thinking already emitted for the CURRENT assistant message. */
   let seenText = "";
   let seenThinking = "";
   /** The last aggregated message, so a re-announcement isn't emitted again. */
   let lastAggregate = "";
-  let toolActivity = false;
-  let sessionId: string | undefined;
-  let result: ClaudeCodeStreamResult | null = null;
   /** content-block index → the in-flight tool call it is streaming arguments for. */
   const partialTools = new Map<number, { name: string; args: string }>();
 
-  const emitText = (delta: string) => {
-    if (!delta) return;
-    allText += delta;
-    onEvent({ type: "text_delta", delta });
-  };
+  const emitThinking = (delta: string) => onEvent({ type: "thinking_delta", delta });
 
   /** Emit only what `full` adds beyond `seen`; returns the new `seen`. */
   const emitSuffix = (full: string, seen: string, emit: (d: string) => void): string => {
-    if (full.startsWith(seen)) {
-      const suffix = full.slice(seen.length);
-      if (suffix.trim()) emit(suffix);
-      return full;
-    }
-    // No deltas were streamed for this message (or they belonged to an earlier one).
-    emit(full);
+    // Not a prefix: no deltas were streamed for this message (or they were an earlier one's).
+    if (!full.startsWith(seen)) emit(full);
+    else if (full.slice(seen.length).trim()) emit(full.slice(seen.length));
     return full;
   };
 
@@ -121,10 +138,10 @@ export function createClaudeCodeStreamTranslator(onEvent: (event: AgentEvent) =>
         const delta = (event.delta ?? {}) as Record<string, unknown>;
         if (delta.type === "text_delta" && typeof delta.text === "string") {
           seenText += delta.text;
-          emitText(delta.text);
+          stream.emitText(delta.text);
         } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
           seenThinking += delta.thinking;
-          onEvent({ type: "thinking_delta", delta: delta.thinking });
+          emitThinking(delta.thinking);
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
           // Live progress while a long tool call streams its arguments; the
           // dispatched `tool_use` still comes from the aggregated message.
@@ -154,31 +171,27 @@ export function createClaudeCodeStreamTranslator(onEvent: (event: AgentEvent) =>
     // so rendering it here too would print the failure twice.
     if (message.model === "<synthetic>") return;
     const content = Array.isArray(message.content) ? message.content : [];
-    const textBlocks = content.filter(
-      (b) => (b as Record<string, unknown>)?.type === "text",
-    ) as Array<{ text?: string }>;
-    const thinkingBlocks = content.filter(
-      (b) => (b as Record<string, unknown>)?.type === "thinking",
-    ) as Array<{ thinking?: string }>;
+    /** Every `{type: T, T: "…"}` block's payload, concatenated. */
+    const joined = (type: "text" | "thinking") =>
+      (content as Array<Record<string, unknown> | null>)
+        .filter((b) => b?.type === type)
+        .map((b) => b?.[type])
+        .join("");
 
-    const fullThinking = thinkingBlocks.map((b) => b.thinking ?? "").join("");
-    if (fullThinking) {
-      seenThinking = emitSuffix(fullThinking, seenThinking, (d) =>
-        onEvent({ type: "thinking_delta", delta: d }),
-      );
-    }
+    const fullThinking = joined("thinking");
+    if (fullThinking) seenThinking = emitSuffix(fullThinking, seenThinking, emitThinking);
 
-    const fullText = textBlocks.map((b) => b.text ?? "").join("");
+    const fullText = joined("text");
     // A message the CLI re-announces verbatim is not new text.
     if (fullText && fullText.trim() !== lastAggregate.trim()) {
-      seenText = emitSuffix(fullText, seenText, emitText);
+      seenText = emitSuffix(fullText, seenText, stream.emitText);
       lastAggregate = fullText;
     }
 
     for (const block of content) {
       const b = block as Record<string, unknown>;
       if (b?.type !== "tool_use" || typeof b.name !== "string") continue;
-      toolActivity = true;
+      stream.toolActivity = true;
       onEvent({
         type: "tool_use",
         id: typeof b.id === "string" ? b.id : crypto.randomUUID(),
@@ -191,14 +204,8 @@ export function createClaudeCodeStreamTranslator(onEvent: (event: AgentEvent) =>
     }
   };
 
-  const handleLine = (line: string) => {
-    let ev: Record<string, unknown>;
-    try {
-      ev = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      return; // non-JSON noise on stdout — ignore
-    }
-    if (typeof ev.session_id === "string" && ev.session_id) sessionId = ev.session_id;
+  const stream = createStream(onEvent, (ev) => {
+    if (typeof ev.session_id === "string" && ev.session_id) stream.sessionId = ev.session_id;
     // Subagent (Task tool) internals: not forwarded unless asked for, and not the
     // main thread's content when they are.
     if (ev.parent_tool_use_id) return;
@@ -233,35 +240,20 @@ export function createClaudeCodeStreamTranslator(onEvent: (event: AgentEvent) =>
         if (inputTokens || outputTokens) {
           onEvent({ type: "usage", usage: { inputTokens, outputTokens } });
         }
-        result = {
+        stream.result = {
           // `subtype` is "success" even for an API failure — `is_error` is the flag.
           isError: ev.is_error === true,
           text: typeof ev.result === "string" ? ev.result : "",
-          ...(sessionId !== undefined ? { sessionId } : {}),
+          ...(stream.sessionId !== undefined ? { sessionId: stream.sessionId } : {}),
         };
         break;
       }
       // "system" (init / status / compact_boundary) carries nothing the UI renders;
       // its session_id is captured above.
     }
-  };
+  });
 
-  return {
-    handleLine,
-    emitText,
-    get allText() {
-      return allText;
-    },
-    get toolActivity() {
-      return toolActivity;
-    },
-    get sessionId() {
-      return sessionId;
-    },
-    get result() {
-      return result;
-    },
-  };
+  return stream;
 }
 
 /**
@@ -309,14 +301,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function safeStringify(value: unknown): string {
-  try {
-    return JSON.stringify(value ?? {});
-  } catch {
-    return "[unserializable tool result]";
-  }
-}
-
 /** Joined text blocks from an MCP CallToolResult's `content` array, when
  *  present — null when there's nothing text-shaped to show, so the caller
  *  falls back to a full JSON dump. */
@@ -345,18 +329,11 @@ function cursorToolName(toolCall: Record<string, unknown>): {
   };
 }
 
-export interface CursorStreamResult {
-  isError: boolean;
-  text: string;
-  sessionId?: string;
-}
-
 /**
  * Stateful translator from cursor-agent stream-json NDJSON lines to AgentEvents.
  * Pure w.r.t. IPC — exported separately from runCursorTurn so it's unit-testable.
  */
 export function createCursorStreamTranslator(onEvent: (event: AgentEvent) => void) {
-  let allText = "";
   // Text already emitted for the CURRENT assistant segment. With
   // --stream-partial-output each segment arrives as incremental deltas followed
   // by one aggregated message repeating the whole segment; emitting only the
@@ -365,22 +342,8 @@ export function createCursorStreamTranslator(onEvent: (event: AgentEvent) => voi
   // The last aggregated segment, so a re-announcement is recognised even when it
   // differs only in trailing whitespace.
   let lastAggregate = "";
-  let toolActivity = false;
-  let result: CursorStreamResult | null = null;
 
-  const emitText = (delta: string) => {
-    if (!delta) return;
-    allText += delta;
-    onEvent({ type: "text_delta", delta });
-  };
-
-  const handleLine = (line: string) => {
-    let ev: Record<string, unknown>;
-    try {
-      ev = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      return; // non-JSON noise on stdout — ignore
-    }
+  const stream = createStream(onEvent, (ev) => {
     switch (ev.type) {
       case "assistant": {
         const message = ev.message as { content?: Array<{ type?: string; text?: string }> };
@@ -399,7 +362,7 @@ export function createCursorStreamTranslator(onEvent: (event: AgentEvent) => voi
         if (isDelta) {
           // Streaming delta: incremental text.
           segmentText += text;
-          emitText(text);
+          stream.emitText(text);
         } else {
           // Aggregated segment. `segmentText` holds everything already shown for
           // this segment and is NOT cleared here — clearing it was the duplicate
@@ -411,12 +374,12 @@ export function createCursorStreamTranslator(onEvent: (event: AgentEvent) => voi
             // whitespace-only suffix is a re-announcement that differs just in
             // trailing newlines — never worth emitting.
             const suffix = text.slice(segmentText.length);
-            if (suffix.trim()) emitText(suffix);
+            if (suffix.trim()) stream.emitText(suffix);
             segmentText = text;
           } else if (text.trim() !== lastAggregate.trim()) {
             // A CLI that sends whole segments and no deltas: this is the next
             // segment, not a repeat of the last one.
-            emitText(text);
+            stream.emitText(text);
             segmentText += text;
           }
           lastAggregate = text;
@@ -443,7 +406,7 @@ export function createCursorStreamTranslator(onEvent: (event: AgentEvent) => voi
           if (typeof a.name === "string") name = a.name.replace(/^unifiedapp-/, "");
           args = a.args;
         }
-        toolActivity = true;
+        stream.toolActivity = true;
         // A tool call ends the current text segment and opens a new one, so the
         // next aggregate is new text even if it repeats the previous segment.
         segmentText = "";
@@ -481,15 +444,12 @@ export function createCursorStreamTranslator(onEvent: (event: AgentEvent) => voi
             isError = true;
             content = safeStringify(res);
           }
-          if (content.length > TOOL_RESULT_MAX_CHARS) {
-            content = `${content.slice(0, TOOL_RESULT_MAX_CHARS)}…`;
-          }
-          onEvent({ type: "tool_result", toolUseId: callId, content, isError });
+          onEvent({ type: "tool_result", toolUseId: callId, content: truncate(content), isError });
         }
         break;
       }
       case "result": {
-        result = {
+        stream.result = {
           isError: ev.is_error === true,
           text: typeof ev.result === "string" ? ev.result : "",
           ...(typeof ev.session_id === "string" ? { sessionId: ev.session_id } : {}),
@@ -498,19 +458,7 @@ export function createCursorStreamTranslator(onEvent: (event: AgentEvent) => voi
       }
       // "system" (init) and "user" echoes carry nothing the UI renders.
     }
-  };
+  });
 
-  return {
-    handleLine,
-    emitText,
-    get allText() {
-      return allText;
-    },
-    get toolActivity() {
-      return toolActivity;
-    },
-    get result() {
-      return result;
-    },
-  };
+  return stream;
 }

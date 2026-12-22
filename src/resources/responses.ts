@@ -1,7 +1,9 @@
 import { createSSEStream } from "../core/_internal/sse-stream";
 import type { UnifiedStream } from "../core/_internal/stream";
-import type { Core, RequestOptions } from "../core/core";
+import type { Core } from "../core/core";
 import { UnifiedAIError } from "../core/errors";
+import { frameType, generationPost, streamUsage } from "./_internal/generation";
+import { withSignal } from "./_internal/request";
 
 // ── Input content parts (OpenAI Responses, mirrored from unified-api) ─────────
 
@@ -209,12 +211,10 @@ export class Responses {
     if (params.stream) {
       return this.createStream(params as ResponseCreateParams & { stream: true }, options);
     }
-    const req: RequestOptions = {
-      method: "POST",
-      body: { ...params, compression: params.compression ?? this.client.defaultCompression },
-    };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<ResponseObject>("/api/v1/responses", req);
+    return this.client.request<ResponseObject>(
+      "/api/v1/responses",
+      withSignal(generationPost(this.client, params), options.signal),
+    );
   }
 
   private createStream(
@@ -227,7 +227,7 @@ export class Responses {
       params,
       signal: options.signal,
       interpret: (parsed, eventName) => {
-        const type = eventName ?? (typeof parsed.type === "string" ? parsed.type : undefined);
+        const type = frameType(parsed, eventName);
         if (!type) return null;
         if (type === "error") {
           // unified-api emits `{type:"error", error:{message, type}}`; accept either
@@ -245,11 +245,7 @@ export class Responses {
         if (ev.type !== "response.completed") return null;
         const u = (ev as { response?: { usage?: ResponseObject["usage"] } }).response?.usage;
         if (!u) return null;
-        return {
-          input_tokens: u.input_tokens ?? 0,
-          output_tokens: u.output_tokens ?? 0,
-          total_tokens: u.total_tokens ?? (u.input_tokens ?? 0) + (u.output_tokens ?? 0),
-        };
+        return streamUsage(u.input_tokens, u.output_tokens, u.total_tokens);
       },
     });
   }

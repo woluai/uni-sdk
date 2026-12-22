@@ -12,7 +12,7 @@ export interface RevokeArgs {
    * Defaults to 5000ms — long enough for any healthy endpoint, short enough
    * not to wedge a logout UI on a slow/black-holed network.
    */
-  readonly timeoutMs?: number;
+  readonly timeoutMs?: number | undefined;
 }
 
 const DEFAULT_REVOKE_TIMEOUT_MS = 5000;

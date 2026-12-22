@@ -8,8 +8,10 @@
 //
 // A reference handle is a compact `uniref://<projectId>/<linkId>` URI an app can
 // embed inline (a doc link, a design reference card) and resolve later.
-import { base64ToBytes, bytesToBase64 } from "../core/_internal/base64";
+import { base64ToBytes } from "../core/_internal/base64";
 import type { Core, RequestOptions } from "../core/core";
+import { encodeSnapshot } from "./_internal/encode";
+import { withSignal } from "./_internal/request";
 import type { TargetKind } from "./projects";
 
 const SCHEME = "uniref://";
@@ -94,8 +96,20 @@ function decode(w: WireResolved): ResolvedReference {
 
 function linkIdOf(ref: string | ReferenceHandle): string {
   if (typeof ref !== "string") return ref.linkId;
-  if (ref.startsWith(SCHEME)) return References.parse(ref).linkId;
-  return ref; // a bare linkId
+  return ref.startsWith(SCHEME) ? References.parse(ref).linkId : ref; // else a bare linkId
+}
+
+async function linkRequest(
+  core: Core,
+  linkId: string,
+  action: "resolve" | "resync",
+  req: RequestOptions,
+): Promise<ResolvedReference> {
+  const { reference } = await core.request<{ reference: WireResolved }>(
+    `/api/v1/references/${encodeURIComponent(linkId)}/${action}`,
+    req,
+  );
+  return decode(reference);
 }
 
 export interface ResolveOptions {
@@ -138,13 +152,12 @@ export class References {
     options: ResolveOptions = {},
   ): Promise<ResolvedReference> {
     const linkId = linkIdOf(ref);
-    const req: RequestOptions = { method: "GET" };
-    if (options.signal) req.signal = options.signal;
-    const { reference } = await this.client.request<{ reference: WireResolved }>(
-      `/api/v1/references/${encodeURIComponent(linkId)}/resolve`,
-      req,
+    return linkRequest(
+      this.client,
+      linkId,
+      "resolve",
+      withSignal({ method: "GET" }, options.signal),
     );
-    return decode(reference);
   }
 
   /**
@@ -156,31 +169,9 @@ export class References {
     snapshot: { content: string | Uint8Array | ArrayBuffer; preview?: string },
   ): Promise<ResolvedReference> {
     const linkId = linkIdOf(ref);
-    const c = snapshot.content;
-    let bytes: Uint8Array;
-    let encoding: string;
-    if (typeof c === "string") {
-      bytes = new TextEncoder().encode(c);
-      encoding = "utf8";
-    } else if (c instanceof Uint8Array) {
-      bytes = c;
-      encoding = "binary";
-    } else {
-      bytes = new Uint8Array(c);
-      encoding = "arraybuffer";
-    }
-    const snapshotB64 = bytesToBase64(bytes);
-    const { reference } = await this.client.request<{ reference: WireResolved }>(
-      `/api/v1/references/${encodeURIComponent(linkId)}/resync`,
-      {
-        method: "POST",
-        body: {
-          snapshotB64,
-          snapshotEncoding: encoding,
-          ...(snapshot.preview !== undefined ? { snapshotPreview: snapshot.preview } : {}),
-        },
-      },
-    );
-    return decode(reference);
+    return linkRequest(this.client, linkId, "resync", {
+      method: "POST",
+      body: encodeSnapshot(snapshot),
+    });
   }
 }

@@ -246,18 +246,9 @@ export class DeprecatedModelError extends UnifiedAIError {
   }
 }
 
-/**
- * Derive `RateLimitError.retryAfter` (whole SECONDS) from the shared
- * Retry-After parser in `_internal/retry.ts` (which returns milliseconds and
- * guards against empty/whitespace-only headers — `Number("   ")` is 0, which
- * would otherwise read as "retry immediately"). Kept as a thin wrapper so the
- * retry loop's delay and this public field can never diverge.
- */
-function parseRetryAfter(
-  headers: Readonly<Record<string, string>> | undefined,
-): number | undefined {
-  const ms = parseRetryAfterValue(headers?.["retry-after"]);
-  return ms === undefined ? undefined : Math.ceil(ms / 1000);
+/** An error body's fields; `{}` when the body is not an object. */
+function fields(body: unknown): Record<string, unknown> {
+  return body && typeof body === "object" ? (body as Record<string, unknown>) : {};
 }
 
 /**
@@ -284,7 +275,11 @@ export class RateLimitError extends UnifiedAIError {
   ) {
     super("rate_limited", message, status, body, headers);
     this.name = "RateLimitError";
-    this.retryAfter = parseRetryAfter(headers);
+    // Whole SECONDS, from the same parser the retry loop uses for its delay so
+    // the two can never diverge. It also guards against whitespace-only
+    // headers: `Number("   ")` is 0, which would read as "retry immediately".
+    const ms = parseRetryAfterValue(headers?.["retry-after"]);
+    this.retryAfter = ms === undefined ? undefined : Math.ceil(ms / 1000);
   }
 }
 
@@ -343,9 +338,9 @@ export class PlanRequiredError extends UnifiedAIError {
   ) {
     super("plan_required", message, status, body, headers);
     this.name = "PlanRequiredError";
-    const parsed = parsePlanRequiredFields(body);
-    this.requiredPlan = parsed.requiredPlan;
-    this.currentPlanId = parsed.currentPlanId;
+    const { required_plan: plan, current_plan_id: planId } = fields(body);
+    this.requiredPlan = typeof plan === "string" && plan ? plan : "Pro";
+    this.currentPlanId = typeof planId === "number" && Number.isFinite(planId) ? planId : undefined;
   }
 }
 
@@ -361,68 +356,31 @@ export class ServerError extends UnifiedAIError {
   }
 }
 
-function parsePlanRequiredFields(body: unknown): {
-  requiredPlan: string;
-  currentPlanId: number | undefined;
-} {
-  let requiredPlan = "Pro";
-  let currentPlanId: number | undefined;
-  if (body && typeof body === "object") {
-    const obj = body as Record<string, unknown>;
-    if (typeof obj.required_plan === "string" && obj.required_plan) {
-      requiredPlan = obj.required_plan;
-    }
-    if (typeof obj.current_plan_id === "number" && Number.isFinite(obj.current_plan_id)) {
-      currentPlanId = obj.current_plan_id;
-    }
-  }
-  return { requiredPlan, currentPlanId };
-}
-
 /** Body `{ code: "plan_required" }` — keyed on the code, not the 403 status. */
 export function isPlanRequiredBody(body: unknown): boolean {
-  if (!body || typeof body !== "object") return false;
-  return (body as Record<string, unknown>).code === "plan_required";
+  return fields(body).code === "plan_required";
 }
 
 const NOT_GRANTED_CODES = new Set(["storage_not_granted", "sync_not_granted", "fs_not_granted"]);
 
-function notGrantedCodeFromBody(body: unknown): UnifiedAIHttpErrorCode | undefined {
-  if (!body || typeof body !== "object") return undefined;
-  const code = (body as Record<string, unknown>).code;
-  if (typeof code === "string" && NOT_GRANTED_CODES.has(code)) {
-    return code as UnifiedAIHttpErrorCode;
-  }
-  return undefined;
-}
-
-function parseUsageFields(body: unknown): {
-  periodCost: number | undefined;
-  limit: number | undefined;
-  resetAt: string | undefined;
-} {
-  let periodCost: number | undefined;
-  let limit: number | undefined;
-  let resetAt: string | undefined;
-  if (body && typeof body === "object") {
-    const obj = body as Record<string, unknown>;
-    if (typeof obj.period_cost === "number") periodCost = obj.period_cost;
-    if (typeof obj.limit === "number") limit = obj.limit;
-    if (typeof obj.reset_at === "string") resetAt = obj.reset_at;
-    const msg = typeof obj.message === "string" ? obj.message : undefined;
-    if (msg && (periodCost === undefined || limit === undefined)) {
-      // Anchored to the "Window cost: $X / $Y" phrasing that unified-api
-      // emits today (src/lib/auth.ts → enforceUsageLimit). Unanchored
-      // matching would mis-extract from any prior "$X / $Y" substring in
-      // a future message wording.
-      const m = msg.match(
-        /Window\s+cost:\s*\$([0-9]+(?:\.[0-9]+)?)\s*\/\s*\$([0-9]+(?:\.[0-9]+)?)/i,
-      );
-      if (m) {
-        if (periodCost === undefined) periodCost = Number(m[1]);
-        if (limit === undefined) limit = Number(m[2]);
-      }
-    }
+function parseUsageFields(body: unknown) {
+  const obj = fields(body);
+  let periodCost = typeof obj.period_cost === "number" ? obj.period_cost : undefined;
+  let limit = typeof obj.limit === "number" ? obj.limit : undefined;
+  const resetAt = typeof obj.reset_at === "string" ? obj.reset_at : undefined;
+  // Anchored to the "Window cost: $X / $Y" phrasing that unified-api
+  // emits today (src/lib/auth.ts → enforceUsageLimit). Unanchored
+  // matching would mis-extract from any prior "$X / $Y" substring in
+  // a future message wording.
+  const m =
+    typeof obj.message === "string"
+      ? obj.message.match(
+          /Window\s+cost:\s*\$([0-9]+(?:\.[0-9]+)?)\s*\/\s*\$([0-9]+(?:\.[0-9]+)?)/i,
+        )
+      : null;
+  if (m) {
+    periodCost ??= Number(m[1]);
+    limit ??= Number(m[2]);
   }
   return { periodCost, limit, resetAt };
 }
@@ -444,25 +402,13 @@ function parseUsageFields(body: unknown): {
  * per window), and that should stay a `RateLimitError`.
  */
 export function isUsageLimitBody(body: unknown): boolean {
-  if (!body || typeof body !== "object") return false;
-  const obj = body as Record<string, unknown>;
+  const obj = fields(body);
   if (obj.code === "usage_limit_exceeded") return true;
   if (typeof obj.period_cost === "number" && typeof obj.limit === "number") return true;
   if (typeof obj.message === "string" && /^\s*usage limit exceeded\b/i.test(obj.message)) {
     return true;
   }
   return false;
-}
-
-/**
- * A retired model. unified-api emits `{code: "model_deprecated"}` (HTTP 410)
- * for call-time requests against a deprecated model id. Keyed on the explicit
- * `code` rather than the status, because 410 is also used for expired upload
- * sessions — those must stay generic, not surface as a DeprecatedModelError.
- */
-function isDeprecatedModelBody(body: unknown): boolean {
-  if (!body || typeof body !== "object") return false;
-  return (body as Record<string, unknown>).code === "model_deprecated";
 }
 
 export function httpErrorCodeFromStatus(status: number): UnifiedAIHttpErrorCode {
@@ -502,8 +448,9 @@ export function buildHttpError(
 ): UnifiedAIError {
   // Checked before the status branches: a deprecated-model error is identified
   // by its body code (it arrives as 410, which otherwise has no dedicated class
-  // and is shared with expired upload sessions).
-  if (isDeprecatedModelBody(body)) {
+  // and is shared with expired upload sessions — those must stay generic).
+  const { code } = fields(body);
+  if (code === "model_deprecated") {
     return new DeprecatedModelError(message, status, body, headers);
   }
   // Upgrade-shaped 403: Free caller hit a Pro-gated cloud path. Sibling of
@@ -512,9 +459,8 @@ export function buildHttpError(
   if (isPlanRequiredBody(body)) {
     return new PlanRequiredError(message, status, body, headers);
   }
-  const notGranted = notGrantedCodeFromBody(body);
-  if (notGranted) {
-    return new ForbiddenError(message, status, body, headers, notGranted);
+  if (typeof code === "string" && NOT_GRANTED_CODES.has(code)) {
+    return new ForbiddenError(message, status, body, headers, code as UnifiedAIHttpErrorCode);
   }
   if (status === 400) return new BadRequestError(message, status, body, headers);
   if (status === 401) return new AuthenticationError(message, status, body, headers);

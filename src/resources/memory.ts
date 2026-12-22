@@ -3,6 +3,7 @@
 // standalone app's writes land as `proposed` (surfaced for confirmation in the owning
 // app) while the user's own credentials `apply` directly. Retrieval is lexical in v1.
 import type { Core, RequestOptions } from "../core/core";
+import { withSignal } from "./_internal/request";
 
 export interface MemoryEvent {
   id: string;
@@ -68,10 +69,9 @@ export class Memory {
     if (options.since !== undefined) query.since = String(options.since);
     if (options.projectId) query.projectId = options.projectId;
     if (Object.keys(query).length) req.query = query;
-    if (options.signal) req.signal = options.signal;
     return this.client.request<{ events: MemoryEvent[]; cursor: number }>(
       "/api/v1/memory/events",
-      req,
+      withSignal(req, options.signal),
     );
   }
 

@@ -10,7 +10,7 @@
 
 import { bytesToBase64 } from "../core/_internal/base64";
 import { UnifiedError } from "../core/errors";
-import { detectMime, filenameOf } from "./_internal/mime";
+import { detectMime, filenameOf, isBlobLike } from "./_internal/mime";
 
 function inputError(message: string): UnifiedError {
   return new UnifiedError("invalid_input", message);
@@ -119,6 +119,16 @@ interface Normalised {
 }
 
 async function normaliseSource(source: MultimodalSource, opts: PartOptions): Promise<Normalised> {
+  const reference = (
+    key: "base64" | "url" | "fileId",
+    value: string,
+    mimeType: string | undefined,
+  ): Normalised => ({
+    [key]: value,
+    mimeType: opts.mimeType ?? mimeType,
+    filename: opts.filename,
+  });
+
   // Plain string — treat as URL (http(s) or data URL). Raw base64 strings are
   // ambiguous, so callers must pass them as { data, mimeType }.
   if (typeof source === "string") {
@@ -132,25 +142,19 @@ async function normaliseSource(source: MultimodalSource, opts: PartOptions): Pro
             "URL-encoded data URLs are not supported.",
         );
       }
-      return {
-        url: source,
-        mimeType: opts.mimeType ?? mimeFromDataUrl(source),
-        filename: opts.filename,
-      };
+      return reference("url", source, mimeFromDataUrl(source));
     }
-    if (isHttpUrl(source) || isGsUrl(source)) {
-      return { url: source, mimeType: opts.mimeType, filename: opts.filename };
-    }
+    if (/^(?:https?|gs):\/\//.test(source)) return reference("url", source, undefined);
     throw inputError(
       "string source must be an http(s) URL, data URL, or gs:// URL. " +
         "Pass raw base64 as `{ data, mimeType }` instead.",
     );
   }
   // fetch Response/Request expose both a string `.url` and an `arrayBuffer()`
-  // method, so they'd otherwise satisfy isUrlInput (taking the URL-passthrough
-  // path with the fetched/request URL) or sneak past the duck-typed binary
-  // branch. Reject them explicitly with a useful message rather than silently
-  // emitting a URL part the caller didn't intend.
+  // method, so they'd otherwise take the URL-passthrough path (with the
+  // fetched/request URL) or sneak past the duck-typed binary branch. Reject
+  // them explicitly with a useful message rather than silently emitting a URL
+  // part the caller didn't intend (or draining the body).
   if (typeof Response !== "undefined" && source instanceof Response) {
     throw inputError(
       "fetch Response is not a supported multimodal source. Convert it first " +
@@ -167,47 +171,24 @@ async function normaliseSource(source: MultimodalSource, opts: PartOptions): Pro
   // one transport (e.g. { url, fileId }) so callers don't silently get a
   // different wire shape than they expected.
   if (typeof source === "object" && source !== null && !isBinaryLike(source)) {
-    const hits: string[] = [];
-    if (typeof (source as { fileId?: unknown }).fileId === "string") hits.push("fileId");
-    if (typeof (source as { url?: unknown }).url === "string") hits.push("url");
-    if (typeof (source as { data?: unknown }).data === "string") hits.push("data");
+    const s = source as { fileId?: string; url?: string; data?: string; mimeType?: string };
+    const hits = (["fileId", "url", "data"] as const).filter((key) => typeof s[key] === "string");
     if (hits.length > 1) {
       throw inputError(
         `multimodal source has overlapping transports (${hits.join(", ")}); set exactly one of fileId / url / data`,
       );
     }
-    if (hits.length === 0) {
+    const [hit] = hits;
+    if (!hit) {
       throw inputError(
         "multimodal object source must set one of `fileId`, `url`, or `data` (with `mimeType`)",
       );
     }
-    if (isFileIdInput(source)) {
-      return {
-        fileId: source.fileId,
-        mimeType: opts.mimeType ?? source.mimeType,
-        filename: opts.filename,
-      };
-    }
-    if (isUrlInput(source)) {
-      return {
-        url: source.url,
-        mimeType: opts.mimeType ?? source.mimeType,
-        filename: opts.filename,
-      };
-    }
-    if (isRawBase64Input(source)) {
-      return {
-        base64: source.data,
-        mimeType: opts.mimeType ?? source.mimeType,
-        filename: opts.filename,
-      };
-    }
-    // hits === 1 but no discriminator matched: only realistic case is
-    // `{ data }` without `mimeType`. Give a specific message rather than
-    // letting the input fall through to the generic toBytes() error.
-    if (typeof (source as { data?: unknown }).data === "string") {
+    if (hit !== "data") return reference(hit, s[hit] as string, s.mimeType);
+    if (typeof s.mimeType !== "string") {
       throw inputError("raw base64 source requires `mimeType` (got `{ data }` without `mimeType`)");
     }
+    return reference("base64", s.data as string, s.mimeType);
   }
 
   // Binary inputs from here down.
@@ -221,40 +202,7 @@ async function normaliseSource(source: MultimodalSource, opts: PartOptions): Pro
 }
 
 function isBinaryLike(s: unknown): boolean {
-  if (s instanceof Uint8Array) return true;
-  if (s instanceof ArrayBuffer) return true;
-  if (typeof Blob !== "undefined" && s instanceof Blob) return true;
-  // Reject fetch Response/Request explicitly — they expose arrayBuffer() but
-  // are not what the caller meant; silently draining them would consume the
-  // body and surprise the user. They must explicitly do `await res.blob()`.
-  if (typeof Response !== "undefined" && s instanceof Response) return false;
-  if (typeof Request !== "undefined" && s instanceof Request) return false;
-  // Cross-realm Blob / Blob-polyfill: require BOTH arrayBuffer() AND a numeric
-  // `size` property (Blob interface) so arbitrary objects with an arrayBuffer
-  // method (e.g. ORM rows, mocks, fetch bodies) don't accidentally match.
-  return (
-    typeof s === "object" &&
-    s !== null &&
-    typeof (s as { arrayBuffer?: unknown }).arrayBuffer === "function" &&
-    typeof (s as { size?: unknown }).size === "number"
-  );
-}
-
-function isFileIdInput(s: unknown): s is { fileId: string; mimeType?: string } {
-  return (
-    typeof s === "object" && s !== null && typeof (s as { fileId?: unknown }).fileId === "string"
-  );
-}
-function isUrlInput(s: unknown): s is { url: string; mimeType?: string } {
-  return typeof s === "object" && s !== null && typeof (s as { url?: unknown }).url === "string";
-}
-function isRawBase64Input(s: unknown): s is { data: string; mimeType: string } {
-  return (
-    typeof s === "object" &&
-    s !== null &&
-    typeof (s as { data?: unknown }).data === "string" &&
-    typeof (s as { mimeType?: unknown }).mimeType === "string"
-  );
+  return s instanceof Uint8Array || s instanceof ArrayBuffer || isBlobLike(s);
 }
 
 // ─── Binary → bytes → base64 ──────────────────────────────────────────────────
@@ -262,21 +210,7 @@ function isRawBase64Input(s: unknown): s is { data: string; mimeType: string } {
 async function toBytes(source: unknown): Promise<Uint8Array> {
   if (source instanceof Uint8Array) return source;
   if (source instanceof ArrayBuffer) return new Uint8Array(source);
-  // Blob/File. Use instanceof when both ends share a realm; isBinaryLike's
-  // duck-type gate already ensures any non-instanceof object has both
-  // arrayBuffer() and .size (i.e. is Blob-shaped, not a fetch Response).
-  if (typeof Blob !== "undefined" && source instanceof Blob) {
-    return new Uint8Array(await source.arrayBuffer());
-  }
-  if (
-    typeof source === "object" &&
-    source !== null &&
-    typeof (source as { arrayBuffer?: unknown }).arrayBuffer === "function" &&
-    typeof (source as { size?: unknown }).size === "number"
-  ) {
-    const buf = await (source as { arrayBuffer: () => Promise<ArrayBuffer> }).arrayBuffer();
-    return new Uint8Array(buf);
-  }
+  if (isBlobLike(source)) return new Uint8Array(await source.arrayBuffer());
   throw inputError(
     "unsupported multimodal source; expected Blob/File/Buffer/Uint8Array/ArrayBuffer",
   );
@@ -293,38 +227,28 @@ function isBase64DataUrl(s: string): boolean {
   // `data:image/png;charset=utf-8;base64,...` still resolves.
   return /;base64(?:;|$)/i.test(s.slice(5, i));
 }
-function isHttpUrl(s: string): boolean {
-  return s.startsWith("http://") || s.startsWith("https://");
-}
-function isGsUrl(s: string): boolean {
-  return s.startsWith("gs://");
-}
 function mimeFromDataUrl(s: string): string | undefined {
-  if (!isDataUrl(s)) return undefined;
-  const m = s.match(/^data:([^;,]+)[;,]/);
-  return m ? m[1] : undefined;
+  return s.match(/^data:([^;,]+)[;,]/)?.[1];
 }
 
-function dataUrlFor(n: Normalised, kind: "image" | "audio" | "video" | "file"): string {
+/** The URL to pass through as a hosted reference; data URLs travel inline instead. */
+function hostedUrl(n: Normalised): string | undefined {
+  return n.url && !isDataUrl(n.url) ? n.url : undefined;
+}
+
+const DEFAULT_MIME = {
+  image: "application/octet-stream",
+  audio: "audio/mpeg",
+  video: "video/mp4",
+  file: "application/octet-stream",
+};
+
+function dataUrlFor(n: Normalised, kind: keyof typeof DEFAULT_MIME): string {
   if (n.url) return n.url;
   if (n.base64 === undefined) {
     throw inputError(`cannot build ${kind} part: source had no bytes or URL`);
   }
-  const mime = n.mimeType ?? defaultMimeFor(kind);
-  return `data:${mime};base64,${n.base64}`;
-}
-
-function defaultMimeFor(kind: "image" | "audio" | "video" | "file"): string {
-  switch (kind) {
-    case "image":
-      return "application/octet-stream";
-    case "audio":
-      return "audio/mpeg";
-    case "video":
-      return "video/mp4";
-    case "file":
-      return "application/octet-stream";
-  }
+  return `data:${n.mimeType ?? DEFAULT_MIME[kind]};base64,${n.base64}`;
 }
 
 // ─── Chat completions parts ───────────────────────────────────────────────────
@@ -385,8 +309,9 @@ export async function toChatFilePart(
 ): Promise<ChatFilePart> {
   const n = await normaliseSource(source, opts);
   const file: ChatFilePart["file"] = {};
+  const url = hostedUrl(n);
   if (n.fileId) file.file_id = n.fileId;
-  else if (n.url && !isDataUrl(n.url)) file.file_url = n.url;
+  else if (url) file.file_url = url;
   else file.file_data = dataUrlFor(n, "file");
   if (n.filename) file.filename = n.filename;
   return { type: "file", file };
@@ -423,8 +348,9 @@ export async function toResponsesVideoPart(
 ): Promise<ResponsesVideoPart> {
   const n = await normaliseSource(source, opts);
   const part: ResponsesVideoPart = { type: "input_video" };
+  const url = hostedUrl(n);
   if (n.fileId) part.file_id = n.fileId;
-  else if (n.url && !isDataUrl(n.url)) part.video_url = n.url;
+  else if (url) part.video_url = url;
   else part.file_data = dataUrlFor(n, "video");
   return part;
 }
@@ -435,8 +361,9 @@ export async function toResponsesFilePart(
 ): Promise<ResponsesFilePart> {
   const n = await normaliseSource(source, opts);
   const part: ResponsesFilePart = { type: "input_file" };
+  const url = hostedUrl(n);
   if (n.fileId) part.file_id = n.fileId;
-  else if (n.url && !isDataUrl(n.url)) part.file_url = n.url;
+  else if (url) part.file_url = url;
   else part.file_data = dataUrlFor(n, "file");
   if (n.filename) part.filename = n.filename;
   return part;
@@ -457,7 +384,8 @@ export async function toMessagesImagePart(
 ): Promise<MessagesImagePart> {
   const n = await normaliseSource(source, opts);
   if (n.fileId) return { type: "image", source: { type: "file", file_id: n.fileId } };
-  if (n.url && !isDataUrl(n.url)) return { type: "image", source: { type: "url", url: n.url } };
+  const url = hostedUrl(n);
+  if (url) return { type: "image", source: { type: "url", url } };
   // base64 path (covers both binary inputs and data URLs).
   const data = n.base64 ?? base64FromDataUrl(n.url);
   const mime = (n.mimeType ?? mimeFromDataUrl(n.url ?? "")) as MessagesImageMediaType | undefined;
@@ -478,7 +406,8 @@ export async function toMessagesDocumentPart(
 ): Promise<MessagesDocumentPart> {
   const n = await normaliseSource(source, opts);
   if (n.fileId) return { type: "document", source: { type: "file", file_id: n.fileId } };
-  if (n.url && !isDataUrl(n.url)) return { type: "document", source: { type: "url", url: n.url } };
+  const url = hostedUrl(n);
+  if (url) return { type: "document", source: { type: "url", url } };
   const data = n.base64 ?? base64FromDataUrl(n.url);
   const mime = n.mimeType ?? mimeFromDataUrl(n.url ?? "");
   if (mime !== "application/pdf") {

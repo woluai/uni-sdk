@@ -91,15 +91,16 @@ export async function discoverLocalEcosystem(
   const record = await readRecord(opts.path ?? defaultEcosystemDiscoveryPath());
   if (!record) return null;
 
+  const timeoutMs = opts.timeoutMs ?? 500;
   try {
-    return await withTimeoutSignal(opts.timeoutMs ?? 500, async (signal) => {
+    return await withTimeoutSignal(timeoutMs, async (signal) => {
       const res = await fetch(`${record.url}/health`, { signal });
       if (!res.ok) return null;
       const body = (await res.json()) as { service?: string };
       if (body?.service !== "ecosystem") return null;
       // Class-4: upgrade the powerless anonymous discovery token to a scoped one.
       if (opts.oauthToken) {
-        const scoped = await enrollLocal(record.url, opts.oauthToken, opts.timeoutMs ?? 500);
+        const scoped = await enrollLocal(record.url, opts.oauthToken, timeoutMs);
         if (scoped) return { baseUrl: record.url, token: scoped };
       }
       return { baseUrl: record.url, token: record.token };

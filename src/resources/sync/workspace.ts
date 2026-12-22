@@ -16,9 +16,10 @@ import type { Core } from "../../core/core";
 import { cpkOf, pkOf } from "../_kv/keys";
 import type { SyncedRecordFields } from "../_kv/records";
 import { SyncDoc } from "./doc";
+import { emit } from "./emit";
 import { isEpochMismatch, syncError } from "./errors";
 import { LiveSocket } from "./live";
-import { mergePatch } from "./merge";
+import { nextMetadata } from "./merge";
 import { type SyncSnapshot, decodeSnapshot, encodeSnapshot } from "./snapshot";
 import type {
   DocRef,
@@ -103,41 +104,25 @@ function cloneRecord(rec: SyncRecord): SyncRecord {
   return { ...rec, metadata: { ...rec.metadata } };
 }
 
-/**
- * Equality-only `where` matching for the local materialized view (`collection().list()`
- * above). Every `where` field must strict-equal the record's metadata field. This is a
- * purely local, in-memory read model with a much smaller filter contract than
- * `sdk.storage`'s predicates (which are compiled and pushed down to SQL), so it keeps
- * plain JS strict-equality semantics on purpose rather than mirroring Postgres semantics.
- */
-function matchesEquality(
-  metadata: Record<string, unknown>,
-  where: Record<string, unknown> | undefined,
-): boolean {
-  if (!where) return true;
-  for (const k of Object.keys(where)) {
-    if (metadata[k] !== where[k]) return false;
-  }
-  return true;
-}
-
 function toWireOp(op: SyncOp): Record<string, unknown> {
-  const w: Record<string, unknown> = { ns: op.ns, collection: op.collection, id: op.id };
-  if (op.patch !== undefined) w.patch = op.patch;
-  // The server wire models `replace` as a BOOLEAN flag with the replacement
-  // metadata riding in `patch` (app_objects_apply casts `op->>'replace'` to
-  // boolean and, when true, sets metadata = strip(patch)). The SDK's ergonomic
-  // `SyncOp.replace` is the object itself, so translate here — emitting the
-  // object verbatim makes the RPC throw `invalid input syntax for type boolean`.
-  if (op.replace !== undefined) {
-    w.replace = true;
-    w.patch = op.replace;
-  }
-  if (op.delete !== undefined) w.delete = op.delete;
-  if (op.blobHash !== undefined) w.blob_hash = op.blobHash;
-  if (op.blobEncoding !== undefined) w.blob_encoding = op.blobEncoding;
-  if (op.bytes !== undefined) w.bytes = bytesToBase64(op.bytes);
-  return w;
+  const { ns, collection, id, replace, bytes } = op;
+  // Spread order is the body's key order; `JSON.stringify` drops the undefined ones.
+  return {
+    ns,
+    collection,
+    id,
+    ...(op.patch !== undefined ? { patch: op.patch } : {}),
+    // The server wire models `replace` as a BOOLEAN flag with the replacement
+    // metadata riding in `patch` (app_objects_apply casts `op->>'replace'` to
+    // boolean and, when true, sets metadata = strip(patch)). The SDK's ergonomic
+    // `SyncOp.replace` is the object itself, so translate here — emitting the
+    // object verbatim makes the RPC throw `invalid input syntax for type boolean`.
+    ...(replace !== undefined ? { replace: true, patch: replace } : {}),
+    delete: op.delete,
+    blob_hash: op.blobHash,
+    blob_encoding: op.blobEncoding,
+    bytes: bytes === undefined ? undefined : bytesToBase64(bytes),
+  };
 }
 
 /**
@@ -157,7 +142,7 @@ export class WorkspaceSync {
   private readonly seenSyncId = new Map<string, number>();
   // cpk → collection-change listeners.
   private readonly collectionListeners = new Map<string, Set<() => void>>();
-  private readonly statusObs: Observable<SyncStatus>;
+  private readonly statusObs = new Observable<SyncStatus>({ state: "idle" });
 
   private cursor: string | null = null;
   private bootstrapped = false;
@@ -187,7 +172,6 @@ export class WorkspaceSync {
       ...(opts.wsBaseUrl !== undefined ? { wsBaseUrl: opts.wsBaseUrl } : {}),
       ...(opts.webSocket !== undefined ? { webSocket: opts.webSocket } : {}),
     };
-    this.statusObs = new Observable<SyncStatus>({ state: "idle" });
     this.status = this.statusObs;
   }
 
@@ -200,7 +184,7 @@ export class WorkspaceSync {
    * continue in the BACKGROUND after this resolves ("hydrate-then-delta").
    */
   start(): Promise<void> {
-    if (!this.startPromise) this.startPromise = this.doStart();
+    this.startPromise ??= this.doStart();
     return this.startPromise;
   }
 
@@ -234,11 +218,9 @@ export class WorkspaceSync {
    * re-bootstrap runs).
    */
   sync(): Promise<void> {
-    if (!this.syncInflight) {
-      this.syncInflight = this.runCatchUp().finally(() => {
-        this.syncInflight = null;
-      });
-    }
+    this.syncInflight ??= this.runCatchUp().finally(() => {
+      this.syncInflight = null;
+    });
     return this.syncInflight;
   }
 
@@ -260,13 +242,12 @@ export class WorkspaceSync {
   private socket(): LiveSocket {
     if (!this.liveSocket) {
       this.liveSocket = new LiveSocket(this.client, this.workspaceId, this.socketOpts);
+      const syncIf = (changed: boolean) => {
+        if (changed && this.running) void this.sync().catch(() => {});
+      };
       // A poke means records changed somewhere; a (re)connect may have missed some.
-      this.liveSocket.onFrame((f) => {
-        if (f.type === "poke" && this.running) void this.sync().catch(() => {});
-      });
-      this.liveSocket.onConnection((up) => {
-        if (up && this.running) void this.sync().catch(() => {});
-      });
+      this.liveSocket.onFrame((f) => syncIf(f.type === "poke"));
+      this.liveSocket.onConnection(syncIf);
     }
     return this.liveSocket;
   }
@@ -282,17 +263,19 @@ export class WorkspaceSync {
       list: (filter?: SyncListFilter): SyncRecord[] => {
         const rows = this.listCollection(ns, collection).map(cloneRecord);
         const where = filter?.where;
-        return where ? rows.filter((r) => matchesEquality(r.metadata, where)) : rows;
+        // A purely local read model with a much smaller filter contract than
+        // `sdk.storage`'s predicates (compiled to SQL), so plain JS strict
+        // equality on purpose rather than mirroring Postgres semantics.
+        return where
+          ? rows.filter((r) => Object.keys(where).every((k) => r.metadata[k] === where[k]))
+          : rows;
       },
       subscribe: (listener: () => void): (() => void) => {
-        let set = this.collectionListeners.get(cpk);
-        if (!set) {
-          set = new Set();
-          this.collectionListeners.set(cpk, set);
-        }
+        const set = this.collectionListeners.get(cpk) ?? new Set();
+        this.collectionListeners.set(cpk, set);
         set.add(listener);
         return () => {
-          set?.delete(listener);
+          set.delete(listener);
         };
       },
     };
@@ -309,31 +292,25 @@ export class WorkspaceSync {
     if (ops.length < 1 || ops.length > 200) {
       throw syncError("invalid_input", "apply() expects between 1 and 200 ops");
     }
-    // Capture pre-images (one per touched id) for exact rollback.
-    const pre: Array<{
-      ns: string;
-      collection: string;
-      id: string;
-      record: SyncRecord | null;
-      seen: number | undefined;
-    }> = [];
-    const seenPk = new Set<string>();
+    // One exact rollback per touched id, captured before its first op.
+    const undo = new Map<string, () => void>();
     const touched = new Set<string>();
     for (const op of ops) {
-      const pk = pkOf(op.ns, op.collection, op.id);
-      if (!seenPk.has(pk)) {
-        seenPk.add(pk);
-        const cur = this.getRecord(op.ns, op.collection, op.id);
-        pre.push({
-          ns: op.ns,
-          collection: op.collection,
-          id: op.id,
-          record: cur ? cloneRecord(cur) : null,
-          seen: this.seenSyncId.get(pk),
+      const { ns, collection, id } = op;
+      const pk = pkOf(ns, collection, id);
+      if (!undo.has(pk)) {
+        const current = this.getRecord(ns, collection, id);
+        const record = current && cloneRecord(current);
+        const seen = this.seenSyncId.get(pk);
+        undo.set(pk, () => {
+          if (record) this.setRecord(record);
+          else this.removeRecord(ns, collection, id);
+          if (seen === undefined) this.seenSyncId.delete(pk);
+          else this.seenSyncId.set(pk, seen);
         });
       }
       this.applyOpLocally(op);
-      touched.add(cpkOf(op.ns, op.collection));
+      touched.add(cpkOf(ns, collection));
     }
     this.notifyCollections(touched);
     try {
@@ -354,13 +331,7 @@ export class WorkspaceSync {
       this.scheduleSnapshotSave();
       return res.results;
     } catch (err) {
-      for (const e of pre) {
-        if (e.record) this.setRecord(e.record);
-        else this.removeRecord(e.ns, e.collection, e.id);
-        const pk = pkOf(e.ns, e.collection, e.id);
-        if (e.seen === undefined) this.seenSyncId.delete(pk);
-        else this.seenSyncId.set(pk, e.seen);
-      }
+      for (const restore of undo.values()) restore();
       this.notifyCollections(touched);
       throw err;
     }
@@ -405,12 +376,11 @@ export class WorkspaceSync {
       }
       if (!this.running) break;
       if (ok) {
-        const recovered = wasOffline;
         this.failures = 0;
         this.setStatus({ state: "live", lastSyncAt: this.timing.now() });
         backoff = this.pollIntervalMs;
         // On recovery, poll again immediately instead of waiting out the interval.
-        await this.timing.sleep(recovered ? 0 : this.pollIntervalMs, this.abort.signal);
+        await this.timing.sleep(wasOffline ? 0 : this.pollIntervalMs, this.abort.signal);
       } else {
         const delay = backoff;
         backoff = Math.min(backoff * 2, BACKOFF_CAP_MS);
@@ -472,11 +442,11 @@ export class WorkspaceSync {
       this.allLiveRecords().map((r) => pkOf(r.ns, r.collection, r.id)),
     );
     const seenKeys = new Set<string>();
-    let cursor: string | undefined;
-    for (;;) {
-      const res = await this.client.request<BootstrapResponse>(this.path("/bootstrap"), {
+    let res: BootstrapResponse | undefined;
+    do {
+      res = await this.client.request<BootstrapResponse>(this.path("/bootstrap"), {
         method: "GET",
-        query: { ...(cursor !== undefined ? { cursor } : {}), limit: PAGE_LIMIT },
+        query: { cursor: res?.cursor, limit: PAGE_LIMIT },
         retry: false,
       });
       // Track every key the snapshot lists, independent of dedupe (a hydrated
@@ -484,15 +454,11 @@ export class WorkspaceSync {
       // count as "seen" so reconcile does not drop it).
       for (const rec of res.records) seenKeys.add(pkOf(rec.ns, rec.collection, rec.id));
       this.ingest(res.records, touched);
-      cursor = res.cursor;
-      if (res.complete) {
-        // On completion the cursor becomes the delta cursor.
-        this.cursor = res.cursor;
-        this.bootstrapped = true;
-        this.reconcileStale(staleCandidates, seenKeys, touched);
-        break;
-      }
-    }
+    } while (!res.complete);
+    // On completion the cursor becomes the delta cursor.
+    this.cursor = res.cursor;
+    this.bootstrapped = true;
+    this.reconcileStale(staleCandidates, seenKeys, touched);
   }
 
   /**
@@ -501,7 +467,6 @@ export class WorkspaceSync {
    * tombstone to signal it). Touched collections are recorded for notification.
    */
   private reconcileStale(candidates: Set<string>, seen: Set<string>, touched: Set<string>): void {
-    if (candidates.size === 0) return;
     for (const rec of this.allLiveRecords()) {
       const key = pkOf(rec.ns, rec.collection, rec.id);
       if (candidates.has(key) && !seen.has(key)) {
@@ -513,16 +478,16 @@ export class WorkspaceSync {
   }
 
   private async deltaDrain(touched: Set<string>): Promise<void> {
-    for (;;) {
-      const res = await this.client.request<DeltaResponse>(this.path("/delta"), {
+    let res: DeltaResponse;
+    do {
+      res = await this.client.request<DeltaResponse>(this.path("/delta"), {
         method: "GET",
-        query: { ...(this.cursor !== null ? { cursor: this.cursor } : {}), limit: PAGE_LIMIT },
+        query: { cursor: this.cursor ?? undefined, limit: PAGE_LIMIT },
         retry: false,
       });
       this.ingest(res.records, touched);
       this.cursor = res.cursor;
-      if (!res.hasMore) break;
-    }
+    } while (res.hasMore);
   }
 
   // ─── Ingest + dedupe ─────────────────────────────────────────────────────────
@@ -556,10 +521,7 @@ export class WorkspaceSync {
     }
     const existing = this.getRecord(op.ns, op.collection, op.id);
     const now = this.timing.now();
-    let metadata: Record<string, unknown>;
-    if (op.replace !== undefined) metadata = { ...op.replace };
-    else if (op.patch !== undefined) metadata = mergePatch(existing?.metadata ?? {}, op.patch);
-    else metadata = existing ? { ...existing.metadata } : {};
+    const metadata = nextMetadata(existing?.metadata, op.replace, op.patch);
     const hasBlob =
       op.blobHash !== undefined || op.bytes !== undefined ? true : (existing?.hasBlob ?? false);
     const blobEncoding = op.blobEncoding ?? existing?.blobEncoding;
@@ -625,8 +587,8 @@ export class WorkspaceSync {
     const status: SyncStatus = {
       state: next.state,
       ...(lastSyncAt !== undefined ? { lastSyncAt } : {}),
-      // Clear the error once we're back to `live`.
-      ...(next.error !== undefined && next.state !== "live" ? { error: next.error } : {}),
+      // Never carried over from `cur`, so it clears on the next state.
+      ...(next.error !== undefined ? { error: next.error } : {}),
     };
     this.statusObs.set(status);
   }
@@ -652,14 +614,11 @@ export class WorkspaceSync {
   }
 
   private listCollection(ns: string, collection: string): SyncRecord[] {
-    const m = this.store.get(cpkOf(ns, collection));
-    return m ? [...m.values()] : [];
+    return [...(this.store.get(cpkOf(ns, collection))?.values() ?? [])];
   }
 
   private allLiveRecords(): SyncRecord[] {
-    const out: SyncRecord[] = [];
-    for (const m of this.store.values()) for (const rec of m.values()) out.push(rec);
-    return out;
+    return [...this.store.values()].flatMap((m) => [...m.values()]);
   }
 
   private clearStore(): void {
@@ -678,15 +637,7 @@ export class WorkspaceSync {
   }
 
   private fireCollection(cpk: string): void {
-    const set = this.collectionListeners.get(cpk);
-    if (!set) return;
-    for (const listener of set) {
-      try {
-        listener();
-      } catch {
-        // A host listener must never break the engine or the other listeners.
-      }
-    }
+    emit(this.collectionListeners.get(cpk) ?? []);
   }
 
   private path(suffix: string): string {

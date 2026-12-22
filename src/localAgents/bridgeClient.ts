@@ -23,6 +23,7 @@
 // `localAgentsConfig` supplies the DISPLAY name; `unifiedToken` supplies the
 // caller's account credential, which is what lets pairing skip the consent
 // prompt entirely (see `pairBridge`).
+import { dispatchRunEvent } from "./_internal/runEvents";
 import { localAgentsConfig, unifiedToken } from "./config";
 import { type LocalAgentDirListing, normalizeDirListing } from "./dirListing";
 
@@ -189,8 +190,8 @@ export function createBridgeClient(options?: BridgeClientOptions) {
    * Returns null when nothing is listening.
    */
   async function discover(force = false): Promise<number | null> {
+    if (!force && cachedPort !== null) return cachedPort;
     if (options) {
-      if (!force && cachedPort !== null) return cachedPort;
       try {
         cachedPort = typeof options.port === "function" ? await options.port(force) : options.port;
       } catch {
@@ -198,7 +199,6 @@ export function createBridgeClient(options?: BridgeClientOptions) {
       }
       return cachedPort;
     }
-    if (!force && cachedPort !== null) return cachedPort;
     // "Nothing is listening" is an answer worth remembering too. Every port in the
     // range has to time out before we can conclude it, and resolving a source is a
     // per-surface call — so without this, a page with no desktop pays the whole
@@ -238,8 +238,8 @@ export function createBridgeClient(options?: BridgeClientOptions) {
     return { ok: port !== null, port };
   }
 
-  async function requirePort(): Promise<number> {
-    const port = await discover();
+  async function requirePort(force = false): Promise<number> {
+    const port = await discover(force);
     if (port === null) throw new Error("The desktop app isn't running on this machine.");
     return port;
   }
@@ -261,17 +261,20 @@ export function createBridgeClient(options?: BridgeClientOptions) {
    * An instance made with its own `pair` asks that instead, every time.
    */
   async function pair(name = defaultPairName(), silent = false): Promise<string> {
-    const port = await discover(true);
-    if (port === null) throw new Error("The desktop app isn't running on this machine.");
-    if (options?.pair) {
-      const minted = await options.pair(bridgeOrigin(port));
-      if (typeof minted !== "string" || !minted) throw new Error("Pairing returned no token.");
-      setToken(minted);
-      return minted;
-    }
+    const origin = bridgeOrigin(await requirePort(true));
+    const minted = options?.pair
+      ? await options.pair(origin)
+      : await pairByAccount(origin, name, silent);
+    if (typeof minted !== "string" || !minted) throw new Error("Pairing returned no token.");
+    setToken(minted);
+    return minted;
+  }
+
+  /** The default `POST /pair`; returns whatever the host put in `token`. */
+  async function pairByAccount(origin: string, name: string, silent: boolean): Promise<unknown> {
     // Best effort: a signed-out surface simply pairs the old way.
     const account = await unifiedToken();
-    const res = await fetch(`${bridgeOrigin(port)}/pair`, {
+    const res = await fetch(`${origin}/pair`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -282,11 +285,7 @@ export function createBridgeClient(options?: BridgeClientOptions) {
     });
     if (res.status === 403) throw new Error("The desktop app declined this connection.");
     if (!res.ok) throw new Error(`Pairing failed (HTTP ${res.status}).`);
-    const body = (await res.json()) as { token?: unknown };
-    if (typeof body?.token !== "string" || !body.token)
-      throw new Error("Pairing returned no token.");
-    setToken(body.token);
-    return body.token;
+    return ((await res.json()) as { token?: unknown })?.token;
   }
 
   /**
@@ -321,29 +320,33 @@ export function createBridgeClient(options?: BridgeClientOptions) {
   }
 
   /**
-   * One authenticated round-trip, retried once through a silent re-pair when the
+   * Make one authenticated request, retried once through a silent re-pair when the
    * host restarted (tokens are in-memory server-side, so a restart 401s every
    * client that was paired before it). An instance with its own `pair` has no
    * stored approval to wait for, so it pairs on first use too.
    */
-  async function authed(path: string, opts: RequestOptions = {}): Promise<Response> {
+  async function withRetry(attempt: (bearer: string) => Promise<Response>): Promise<Response> {
     const bearer = token() ?? (options?.pair ? await ensureToken() : null);
     if (!bearer) throw new Error("Not connected to the desktop app.");
     let res: Response;
     try {
-      res = await send(path, opts, bearer);
+      res = await attempt(bearer);
     } catch {
       // Network-level failure (fetch itself rejected, not an HTTP status): the
-      // cached port may be stale — e.g. the desktop restarted on a different
-      // port. Re-probe the range once and retry once; do not loop.
+      // cached port may be stale — the desktop restarted on another port, or a
+      // forwarded port's machine stopped. Re-probe once and retry once; do not loop.
+      // A run opens its event stream first, so without this every run fails until
+      // something else refreshes the port.
       invalidatePort();
       await discover(true);
-      res = await send(path, opts, bearer);
+      res = await attempt(bearer);
     }
-    if (res.status === 401) {
-      const fresh = await ensureToken();
-      res = await send(path, opts, fresh);
-    }
+    return res.status === 401 ? await attempt(await ensureToken()) : res;
+  }
+
+  /** `withRetry` over a plain route; any non-2xx throws. */
+  async function authed(path: string, opts: RequestOptions = {}): Promise<Response> {
+    const res = await withRetry((bearer) => send(path, opts, bearer));
     if (!res.ok) throw new Error(`Agent bridge request failed (HTTP ${res.status}).`);
     return res;
   }
@@ -374,27 +377,12 @@ export function createBridgeClient(options?: BridgeClientOptions) {
     handlers: BridgeRunHandlers,
   ): Promise<BridgeEventStream> {
     const controller = new AbortController();
-    const bearer = token() ?? (options?.pair ? await ensureToken() : null);
-    if (!bearer) throw new Error("Not connected to the desktop app.");
-
-    const attach = async (b: string): Promise<Response> =>
-      await fetch(`${bridgeOrigin(await requirePort())}/runs/${encodeURIComponent(runId)}/events`, {
-        headers: { Authorization: `Bearer ${b}`, Accept: "text/event-stream" },
+    const res = await withRetry(async (bearer) =>
+      fetch(`${bridgeOrigin(await requirePort())}/runs/${encodeURIComponent(runId)}/events`, {
+        headers: { Authorization: `Bearer ${bearer}`, Accept: "text/event-stream" },
         signal: controller.signal,
-      });
-
-    let res: Response;
-    try {
-      res = await attach(bearer);
-    } catch {
-      // As in `authed`: the cached port may be stale (the desktop restarted on another
-      // port, or a forwarded port's machine stopped). A run opens this stream first, so
-      // without this every run fails until something else refreshes the port.
-      invalidatePort();
-      await discover(true);
-      res = await attach(bearer);
-    }
-    if (res.status === 401) res = await attach(await ensureToken());
+      }),
+    );
     if (!res.ok || !res.body) {
       controller.abort();
       throw new Error(`Could not open the run stream (HTTP ${res.status}).`);
@@ -552,24 +540,5 @@ export function dispatchFrame(frame: string, handlers: BridgeRunHandlers): void 
   } catch {
     return;
   }
-  switch (name) {
-    case "line":
-      if (typeof data.line === "string") handlers.onLine(data.line);
-      break;
-    case "exit":
-      handlers.onExit({
-        code: typeof data.code === "number" ? data.code : null,
-        canceled: data.canceled === true,
-        stderr: typeof data.stderr === "string" ? data.stderr : "",
-      });
-      break;
-    case "mcp-list":
-      if (typeof data.id === "string") handlers.onMcpList?.(data.id);
-      break;
-    case "mcp-call":
-      if (typeof data.id === "string" && typeof data.name === "string") {
-        handlers.onMcpCall?.(data.id, data.name, data.arguments);
-      }
-      break;
-  }
+  dispatchRunEvent(name, data, handlers);
 }

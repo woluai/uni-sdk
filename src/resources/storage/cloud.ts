@@ -41,9 +41,9 @@ async function gzip(text: string): Promise<Uint8Array> {
   return new Uint8Array(await new Response(packed).arrayBuffer());
 }
 
-/** unified-api answered 404: with this `code` in the body, or (none given) at all. */
-function notFound(err: unknown, code?: string): boolean {
-  if (!(err instanceof UnifiedError) || err.status !== 404) return false;
+/** unified-api answered `status`: with this `code` in the body, or (none given) any. */
+function answered(err: unknown, status: number, code?: string): err is UnifiedError {
+  if (!(err instanceof UnifiedError) || err.status !== status) return false;
   return !code || (err as { body?: { code?: unknown } }).body?.code === code;
 }
 
@@ -51,7 +51,7 @@ function notFound(err: unknown, code?: string): boolean {
 interface WriteLane {
   sentAt: number;
   busy: boolean;
-  queue: Array<{ save: QueuedSave } | { run: () => Promise<void> }>;
+  queue: Array<QueuedSave | (() => Promise<void>)>;
 }
 
 /** The `/put-v2` body of one save. Written out when `put` is called, so a caller
@@ -102,16 +102,16 @@ export class CloudStorageBackend implements StorageBackend {
     if (lane.busy) return;
     lane.busy = true;
     for (let next = lane.queue[0]; next; next = lane.queue[0]) {
-      if ("run" in next) {
+      if (typeof next === "function") {
         lane.queue.shift();
-        await next.run();
+        await next();
         continue;
       }
       const wait = lane.sentAt + SAVE_GAP_MS - Date.now();
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       // Taken after the wait, so it is the newest value put by then.
       lane.queue.shift();
-      const { json, settle } = next.save;
+      const { json, settle } = next;
       lane.sentAt = Date.now();
       try {
         const ref = await this.send(json);
@@ -132,14 +132,12 @@ export class CloudStorageBackend implements StorageBackend {
   ): Promise<T> {
     const lane = this.lane(ns, collection, id);
     return new Promise<T>((resolve, reject) => {
-      lane.queue.push({
-        run: async () => {
-          try {
-            resolve(await send());
-          } catch (err) {
-            reject(err);
-          }
-        },
+      lane.queue.push(async () => {
+        try {
+          resolve(await send());
+        } catch (err) {
+          reject(err);
+        }
       });
       void this.drain(lane);
     });
@@ -185,24 +183,18 @@ export class CloudStorageBackend implements StorageBackend {
     // conditional save must reach the server as written, never stand in for another.
     if (req.versioned || req.expectVersion !== undefined) {
       return this.inTurn(req.ns, req.collection, req.id, () => this.send(json)).catch((err) => {
-        if (
-          err instanceof UnifiedError &&
-          err.status === 409 &&
-          (err as { body?: { code?: unknown } }).body?.code === "version_conflict"
-        ) {
-          throw storageError("conflict", err.message);
-        }
+        if (answered(err, 409, "version_conflict")) throw storageError("conflict", err.message);
         throw err;
       });
     }
     const lane = this.lane(req.ns, req.collection, req.id);
     return new Promise<StoredRef>((resolve, reject) => {
       const last = lane.queue.at(-1);
-      if (last && "save" in last) {
-        last.save.json = json;
-        last.save.settle.push({ resolve, reject });
+      if (last && typeof last !== "function") {
+        last.json = json;
+        last.settle.push({ resolve, reject });
       } else {
-        lane.queue.push({ save: { json, settle: [{ resolve, reject }] } });
+        lane.queue.push({ json, settle: [{ resolve, reject }] });
       }
       void this.drain(lane);
     });
@@ -228,7 +220,7 @@ export class CloudStorageBackend implements StorageBackend {
           headers: { "content-encoding": "gzip" },
         });
       } catch (err) {
-        if (!notFound(err)) throw err;
+        if (!answered(err, 404)) throw err;
         this.putV2 = false;
       }
     }
@@ -251,7 +243,7 @@ export class CloudStorageBackend implements StorageBackend {
     const body = JSON.parse(JSON.stringify({ ns, collection, id, patch: fields }));
     return this.inTurn(ns, collection, id, () => this.post<StoredRef>("/patch", body)).catch(
       (err) => {
-        if (notFound(err, "record_not_found")) return null;
+        if (answered(err, 404, "record_not_found")) return null;
         throw err;
       },
     );

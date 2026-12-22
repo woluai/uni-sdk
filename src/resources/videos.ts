@@ -1,5 +1,6 @@
 import type { Core, RequestOptions } from "../core/core";
 import { pollUntil } from "./_internal/poll";
+import { appendDefined, withSignal } from "./_internal/request";
 
 // ── Shared types ───────────────────────────────────────────────────────────────
 
@@ -75,8 +76,8 @@ const ACCEPTED_VIDEO_TYPES = ["video/"] as const;
  * as a single path segment so it survives transport without being parsed by
  * the gateway router as multiple segments.
  */
-function encodeVideoId(id: string): string {
-  return encodeURIComponent(id);
+function videoPath(id: string): string {
+  return `/api/v1/videos/${encodeURIComponent(id)}`;
 }
 
 export class Videos {
@@ -100,11 +101,7 @@ export class Videos {
     const form = new FormData();
     form.append("prompt", params.prompt);
     form.append("model", params.model);
-    if (params.seconds !== undefined) form.append("seconds", params.seconds);
-    if (params.size !== undefined) form.append("size", params.size);
-    if (params.generate_audio !== undefined) {
-      form.append("generate_audio", String(params.generate_audio));
-    }
+    appendDefined(form, params, ["seconds", "size", "generate_audio"]);
     if (params.input_reference) {
       // `||` (not `??`) so empty-string filenames also fall back — synthesized
       // browser Blobs commonly produce `name === ""`.
@@ -114,15 +111,17 @@ export class Videos {
         params.input_reference_filename || "reference.png",
       );
     }
-    const req: RequestOptions = { method: "POST", body: form };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<VideoObject>("/api/v1/videos", req);
+    return this.client.request<VideoObject>(
+      "/api/v1/videos",
+      withSignal({ method: "POST", body: form }, options.signal),
+    );
   }
 
   retrieve(videoId: string, options: VideoRequestOptions = {}): Promise<VideoObject> {
-    const req: RequestOptions = { method: "GET" };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<VideoObject>(`/api/v1/videos/${encodeVideoId(videoId)}`, req);
+    return this.client.request<VideoObject>(
+      videoPath(videoId),
+      withSignal({ method: "GET" }, options.signal),
+    );
   }
 
   /**
@@ -135,9 +134,8 @@ export class Videos {
     // Rejecting non-video content types defends against gateway error pages
     // being returned as bytes (see requestBinary acceptedContentTypes).
     const req: RequestOptions = { method: "GET", acceptedContentTypes: ACCEPTED_VIDEO_TYPES };
-    if (options.signal) req.signal = options.signal;
     return this.client
-      .requestBinary(`/api/v1/videos/${encodeVideoId(videoId)}/content`, req)
+      .requestBinary(`${videoPath(videoId)}/content`, withSignal(req, options.signal))
       .then((r) => ({ bytes: r.bytes, mimeType: r.contentType || "video/mp4" }));
   }
 
@@ -155,11 +153,7 @@ export class Videos {
       timeoutMs,
       intervalMs: options.pollIntervalMs ?? 5_000,
       ...(options.signal && { signal: options.signal }),
-      poll: () => {
-        const reqOpts: VideoRequestOptions = {};
-        if (options.signal) reqOpts.signal = options.signal;
-        return this.retrieve(videoId, reqOpts);
-      },
+      poll: () => this.retrieve(videoId, withSignal({}, options.signal)),
       isDone: (v) => v.status === "completed" || v.status === "failed",
       // eagerDeadline: check the deadline BEFORE issuing a retrieve. Otherwise
       // a slow retrieve (or any retrieve at all when timeoutMs <= retrieve

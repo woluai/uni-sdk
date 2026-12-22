@@ -1,4 +1,5 @@
-import type { Core, RequestOptions } from "../core/core";
+import type { Core } from "../core/core";
+import { appendDefined, withSignal } from "./_internal/request";
 
 // ── Shared types ───────────────────────────────────────────────────────────────
 
@@ -158,16 +159,16 @@ export class Images {
   constructor(private readonly client: Core) {}
 
   generate(params: ImageGenerateParams, options: ImageRequestOptions = {}): Promise<ImageResponse> {
-    const req: RequestOptions = { method: "POST", body: params, idempotent: true };
-    if (options.signal) req.signal = options.signal;
+    const req = withSignal({ method: "POST", body: params, idempotent: true }, options.signal);
     if (options.cache) req.cache = true;
     return this.client.request<ImageResponse>("/api/v1/images/generations", req);
   }
 
   edit(params: ImageEditParams, options: ImageRequestOptions = {}): Promise<ImageResponse> {
-    const req: RequestOptions = { method: "POST", body: params };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<ImageResponse>("/api/v1/images/edits", req);
+    return this.client.request<ImageResponse>(
+      "/api/v1/images/edits",
+      withSignal({ method: "POST", body: params }, options.signal),
+    );
   }
 
   upload(
@@ -179,9 +180,10 @@ export class Images {
     // some browser File sources (clipboard paste, drag-drop synth Blobs) produce
     // `name === ""`, which would otherwise send a multipart part with no name.
     form.append("file", params.file, params.filename || "image.png");
-    const req: RequestOptions = { method: "POST", body: form };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<ImageUploadResponse>("/api/v1/images/uploads", req);
+    return this.client.request<ImageUploadResponse>(
+      "/api/v1/images/uploads",
+      withSignal({ method: "POST", body: form }, options.signal),
+    );
   }
 
   createVariation(
@@ -190,15 +192,10 @@ export class Images {
   ): Promise<ImageResponse> {
     const form = new FormData();
     form.append("image", params.image, params.filename ?? "image.png");
-    if (params.n !== undefined) form.append("n", String(params.n));
-    if (params.size !== undefined) form.append("size", params.size);
-    if (params.response_format !== undefined)
-      form.append("response_format", params.response_format);
-    if (params.user !== undefined) form.append("user", params.user);
-    if (params.conversation_id !== undefined)
-      form.append("conversation_id", params.conversation_id);
-    const req: RequestOptions = { method: "POST", body: form };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<ImageResponse>("/api/v1/images/variations", req);
+    appendDefined(form, params, ["n", "size", "response_format", "user", "conversation_id"]);
+    return this.client.request<ImageResponse>(
+      "/api/v1/images/variations",
+      withSignal({ method: "POST", body: form }, options.signal),
+    );
   }
 }

@@ -130,6 +130,7 @@ function runAttempt(
   onEvent: (event: AgentEvent) => void,
   resume: string | null,
   scope: string,
+  sessionsKey: string,
 ): Promise<Attempt> {
   const modelId = opts.model;
   const runId = crypto.randomUUID();
@@ -144,7 +145,6 @@ function runAttempt(
     lane === "claude-code"
       ? createClaudeCodeStreamTranslator(onEvent)
       : createCursorStreamTranslator(onEvent);
-  const sessionsKey = lane === "claude-code" ? CLAUDE_CODE_SESSIONS_KEY : CURSOR_SESSIONS_KEY;
 
   return new Promise<Attempt>((resolve) => {
     let settled = false;
@@ -164,6 +164,9 @@ function runAttempt(
 
     const produced = () => translator.allText.length > 0 || translator.toolActivity;
 
+    const cancel = (producedOutput: boolean) =>
+      finish({ ok: false, canceled: true, model: modelId, producedOutput, messages });
+
     const fail = (error: string, sessionMissing = false) =>
       finish({
         ok: false,
@@ -176,19 +179,16 @@ function runAttempt(
 
     void (async () => {
       try {
-        if (signal.aborted) {
-          finish({ ok: false, canceled: true, model: modelId, producedOutput: false, messages });
-          return;
-        }
+        if (signal.aborted) return cancel(false);
         handle = await startAgentRun(
           lane,
           {
             runId,
             prompt,
             model: lane === "claude-code" ? claudeCodeCliModel(modelId) : cursorCliModel(modelId),
-            ...(lane === "claude-code"
-              ? { effort: opts.effort ?? null, systemPrompt: system || null }
-              : {}),
+            // The transport sends these two on the Claude Code lane only.
+            effort: opts.effort ?? null,
+            systemPrompt: system || null,
             resume,
             workspace: opts.workspace ?? null,
             trustWorkspace: opts.trustWorkspace ?? false,
@@ -200,24 +200,13 @@ function runAttempt(
             onMcpList: () => tools.list(),
             onMcpCall: (name, args) => tools.call(name, args),
             onExit({ code, canceled, stderr }) {
-              if (canceled || signal.aborted) {
-                finish({
-                  ok: false,
-                  canceled: true,
-                  model: modelId,
-                  producedOutput: produced(),
-                  messages,
-                });
-                return;
-              }
+              if (canceled || signal.aborted) return cancel(produced());
               // Remember the session even on failure: the CLI already persisted
               // it, and a retry should continue the same thread rather than
               // start a new one.
               // Claude Code's translator also tracks a session id seen on any
               // line (Cursor only reports one on `result`).
-              const sessionId =
-                translator.result?.sessionId ??
-                (translator as { sessionId?: string | undefined }).sessionId;
+              const sessionId = translator.result?.sessionId ?? translator.sessionId;
               if (sessionId) rememberSession(sessionsKey, scope, sessionId);
 
               const result = translator.result;
@@ -303,24 +292,8 @@ export async function runLocalAgent(opts: RunLocalAgentOptions): Promise<RunAgen
   // of a composed request is an O(messages) scan plus a copy of all of them.
   const system = opts.system ?? systemText(messages);
 
-  const attempt = await runAttempt(
-    lane,
-    opts,
-    messages,
-    promptText,
-    system,
-    signal,
-    onEvent,
-    resume,
-    scope,
-  );
-
-  // A pruned session store would otherwise wedge this conversation forever:
-  // every later turn replays an id the CLI no longer knows. Nothing was rendered
-  // yet, so starting a fresh session (history folded back in) is invisible.
-  if (resume && attempt.sessionMissing && !attempt.producedOutput && !signal.aborted) {
-    forgetSession(sessionsKey, scope);
-    const retry = await runAttempt(
+  const run = (resume: string | null) =>
+    runAttempt(
       lane,
       opts,
       messages,
@@ -328,10 +301,18 @@ export async function runLocalAgent(opts: RunLocalAgentOptions): Promise<RunAgen
       system,
       signal,
       onEvent,
-      null,
+      resume,
       scope,
+      sessionsKey,
     );
-    return published(retry);
+  let attempt = await run(resume);
+
+  // A pruned session store would otherwise wedge this conversation forever:
+  // every later turn replays an id the CLI no longer knows. Nothing was rendered
+  // yet, so starting a fresh session (history folded back in) is invisible.
+  if (resume && attempt.sessionMissing && !attempt.producedOutput && !signal.aborted) {
+    forgetSession(sessionsKey, scope);
+    attempt = await run(null);
   }
   return published(attempt);
 }

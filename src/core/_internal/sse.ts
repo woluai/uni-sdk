@@ -20,20 +20,18 @@ export async function* parseSSE(
       const { value, done } = await reader.read();
       if (done) {
         buffer += decoder.decode();
-        const tail = flush(buffer);
+        const tail = parseFrame(buffer);
         if (tail) yield tail;
         return;
       }
       buffer += decoder.decode(value, { stream: true });
 
       // SSE frames are separated by a blank line. Support both \n\n and \r\n\r\n.
-      let sep = findFrameBoundary(buffer);
-      while (sep !== -1) {
+      for (let sep = findFrameBoundary(buffer); sep !== -1; sep = findFrameBoundary(buffer)) {
         const frame = buffer.slice(0, sep);
         buffer = buffer.slice(sep + (buffer[sep] === "\r" ? 4 : 2));
         const msg = parseFrame(frame);
         if (msg) yield msg;
-        sep = findFrameBoundary(buffer);
       }
     }
   } finally {
@@ -51,11 +49,6 @@ function findFrameBoundary(buf: string): number {
   if (a === -1) return b;
   if (b === -1) return a;
   return Math.min(a, b);
-}
-
-function flush(buf: string): SSEMessage | null {
-  if (!buf.trim()) return null;
-  return parseFrame(buf);
 }
 
 function parseFrame(raw: string): SSEMessage | null {

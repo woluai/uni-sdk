@@ -1,7 +1,8 @@
-import { type Server, createServer } from "node:http";
+import { type Server, type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { LoopbackHandle, LoopbackServer } from "../../auth/browser-sign-in";
 import { UnifiedError } from "../../core/errors";
+import { coerceTimeoutMs } from "./fetch-timeout";
 
 // A browser sign-in is a human-speed operation: five minutes is generous for
 // typing a password + MFA, while still guaranteeing that an abandoned flow
@@ -17,15 +18,15 @@ export interface NodeLoopbackOptions {
    * forever on a flow the user abandoned. Only finite positive numbers are
    * honored; anything else falls back to the default (5 minutes).
    */
-  readonly timeoutMs?: number;
+  readonly timeoutMs?: number | undefined;
+}
+
+function sendPage(res: ServerResponse, status: number, html: string): void {
+  res.writeHead(status, { "content-type": "text/html" }).end(html);
 }
 
 export function createNodeLoopback(options: NodeLoopbackOptions = {}): LoopbackServer {
-  const requested = options.timeoutMs;
-  const timeoutMs =
-    typeof requested === "number" && Number.isFinite(requested) && requested > 0
-      ? requested
-      : DEFAULT_SIGN_IN_TIMEOUT_MS;
+  const timeoutMs = coerceTimeoutMs(options.timeoutMs, DEFAULT_SIGN_IN_TIMEOUT_MS);
 
   let server: Server | null = null;
   let codePromise: Promise<{ code: string; state: string }> | null = null;
@@ -81,9 +82,7 @@ export function createNodeLoopback(options: NodeLoopbackOptions = {}): LoopbackS
         }
         const err = url.searchParams.get("error");
         if (err) {
-          res
-            .writeHead(200, { "content-type": "text/html" })
-            .end("<h1>Sign-in cancelled</h1><p>You can close this window.</p>");
+          sendPage(res, 200, "<h1>Sign-in cancelled</h1><p>You can close this window.</p>");
           settle(() => rejectCode(new UnifiedError("auth_user_cancelled", `oauth error: ${err}`)));
           return;
         }
@@ -105,14 +104,14 @@ export function createNodeLoopback(options: NodeLoopbackOptions = {}): LoopbackS
         // wins. Callbacks arriving before waitForCode registers its state
         // fall through to the post-await check there.
         if (expectedState !== null && state !== expectedState) {
-          res
-            .writeHead(400, { "content-type": "text/html" })
-            .end("<h1>Invalid sign-in callback</h1><p>State mismatch; still waiting.</p>");
+          sendPage(
+            res,
+            400,
+            "<h1>Invalid sign-in callback</h1><p>State mismatch; still waiting.</p>",
+          );
           return;
         }
-        res
-          .writeHead(200, { "content-type": "text/html" })
-          .end("<h1>Signed in</h1><p>You can close this window.</p>");
+        sendPage(res, 200, "<h1>Signed in</h1><p>You can close this window.</p>");
         settle(() => resolveCode({ code, state }));
       });
       const s = server;

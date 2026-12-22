@@ -56,11 +56,7 @@ function clone<T>(value: T): T {
  */
 export class LruCache {
   private readonly store = new Map<string, Entry>();
-  private readonly cfg: CacheConfig;
-
-  constructor(cfg: CacheConfig) {
-    this.cfg = cfg;
-  }
+  constructor(private readonly cfg: CacheConfig) {}
 
   get(key: string): unknown | undefined {
     const entry = this.store.get(key);
@@ -76,7 +72,7 @@ export class LruCache {
   }
 
   set(key: string, value: unknown): void {
-    if (this.store.has(key)) this.store.delete(key);
+    this.store.delete(key);
     this.store.set(key, { value: clone(value), expiresAt: Date.now() + this.cfg.ttlMs });
     while (this.store.size > this.cfg.maxEntries) {
       // Map iteration order is insertion order; the first key is the LRU.

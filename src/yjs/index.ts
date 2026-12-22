@@ -18,6 +18,7 @@
 // marker re-read the log from the start.
 import * as Y from "yjs";
 import type { SyncDoc } from "../resources/sync/doc";
+import type { SyncDocLoad } from "../resources/sync/types";
 
 /** The transaction origin of updates that came from the server. */
 export const REMOTE_ORIGIN: unique symbol = Symbol("unifiedai.sync.remote");
@@ -54,14 +55,16 @@ export interface YDocBinding {
 
 const isMarker = (u: Uint8Array) => u.length === 2 && u[0] === 0 && u[1] === 0;
 
-function applyAll(ydoc: Y.Doc, snapshot: Uint8Array | null, updates: Uint8Array[]): void {
-  const parts = [...(snapshot ? [snapshot] : []), ...updates.filter((u) => !isMarker(u))];
-  if (parts.length)
-    Y.applyUpdate(
-      ydoc,
-      parts.length === 1 ? (parts[0] as Uint8Array) : Y.mergeUpdates(parts),
-      REMOTE_ORIGIN,
-    );
+/** A read as Yjs updates: the snapshot, then what follows it, without resync markers. */
+const contentOf = ({ snapshot, updates }: SyncDocLoad) => [
+  ...(snapshot ? [snapshot] : []),
+  ...updates.filter((u) => !isMarker(u)),
+];
+
+function applyMerged(ydoc: Y.Doc, updates: Uint8Array[]): void {
+  if (!updates.length) return;
+  const update = updates.length === 1 ? (updates[0] as Uint8Array) : Y.mergeUpdates(updates);
+  Y.applyUpdate(ydoc, update, REMOTE_ORIGIN);
 }
 
 const RESYNC_TRIES = 8;
@@ -92,22 +95,14 @@ export async function bindYDoc(
       return;
     }
     opts.beforeRemote?.();
-    Y.applyUpdate(
-      ydoc,
-      updates.length === 1 ? (updates[0] as Uint8Array) : Y.mergeUpdates(updates),
-      REMOTE_ORIGIN,
-    );
+    applyMerged(ydoc, updates);
   };
 
   // Re-read everything. After a marker at `seq`, the writer stores its
   // snapshot a moment later, so wait (briefly) until the snapshot covers it.
   const resync = async (seq = 0) => {
     for (let i = 0; i < RESYNC_TRIES && bound; i++) {
-      const all = await doc.readFrom(0);
-      applyRemote([
-        ...(all.snapshot ? [all.snapshot] : []),
-        ...all.updates.filter((u) => !isMarker(u)),
-      ]);
+      applyRemote(contentOf(await doc.readFrom(0)));
       if (doc.snapshotSeq >= seq) return;
       await new Promise((r) => setTimeout(r, RESYNC_WAIT_MS));
     }
@@ -118,18 +113,19 @@ export async function bindYDoc(
     applyRemote([data]);
   });
 
-  const append = async (update: Uint8Array, expectSeq?: number) => {
+  // `state` is the snapshot for an over-cap update; by default the Y.Doc as it is by then.
+  const append = async (update: Uint8Array, expectSeq?: number, state?: Uint8Array) => {
     const o = expectSeq !== undefined ? { expectSeq } : {};
     if (update.length > MAX_UPDATE_BYTES) {
       const { seq } = await doc.append(RESYNC_MARKER, o);
-      await doc.snapshot(Y.encodeStateAsUpdate(ydoc), seq);
+      await doc.snapshot(state ?? Y.encodeStateAsUpdate(ydoc), seq);
     } else {
       await doc.append(update, o);
     }
   };
 
   const loaded = await doc.load();
-  applyAll(ydoc, loaded.snapshot, loaded.updates);
+  applyMerged(ydoc, contentOf(loaded));
   if (loaded.updates.some(isMarker)) await resync(loaded.seq);
 
   if (opts.seed && loaded.seq === 0 && !loaded.snapshot) {
@@ -137,12 +133,7 @@ export async function bindYDoc(
     opts.seed(scratch);
     const update = Y.encodeStateAsUpdate(scratch);
     try {
-      if (update.length > MAX_UPDATE_BYTES) {
-        const { seq } = await doc.append(RESYNC_MARKER, { expectSeq: 0 });
-        await doc.snapshot(update, seq);
-      } else {
-        await doc.append(update, { expectSeq: 0 });
-      }
+      await append(update, 0, update);
       Y.applyUpdate(ydoc, update, REMOTE_ORIGIN);
     } catch (err) {
       if ((err as { code?: string }).code !== "doc_seq_conflict") throw err;
