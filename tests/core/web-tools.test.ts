@@ -43,6 +43,88 @@ describe("ssrf guards", () => {
   });
 });
 
+describe("ssrf guards: disguised private addresses", () => {
+  const BLOCKED = [
+    // A trailing dot is the same host.
+    "localhost.",
+    "foo.localhost.",
+    "127.0.0.1.",
+    // Other IPv4 spellings, normalised by the URL parser.
+    "2130706433",
+    "0x7f.1",
+    // IPv6 forms that carry an IPv4 address.
+    "[::ffff:127.0.0.1]",
+    "[::ffff:7f00:1]",
+    "[0:0:0:0:0:ffff:a9fe:a9fe]",
+    "[::ffff:169.254.169.254]",
+    "[::ffff:10.0.0.1]",
+    "[::ffff:0:192.168.1.1]",
+    "[::127.0.0.1]",
+    "[64:ff9b::169.254.169.254]",
+    "[2002:7f00:1::]",
+    // IPv6's own private ranges.
+    "[::]",
+    "[0:0:0:0:0:0:0:1]",
+    "[fe80::1]",
+    "[febf::1]",
+    "[fc00::1]",
+    "[fd12:3456::1]",
+  ];
+  const ALLOWED = [
+    "example.com",
+    "example.com.",
+    "notlocalhost",
+    "fd.example.com",
+    "8.8.8.8",
+    "172.32.0.1",
+    "[2606:4700:4700::1111]",
+    "[2001:4860:4860:0:0:0:0:8888]",
+    "[::ffff:8.8.8.8]",
+    "[64:ff9b::8.8.8.8]",
+    "[2002:808:808::]",
+  ];
+
+  test.each(BLOCKED)("web_fetch never requests %s", async (host) => {
+    const requested: string[] = [];
+    const fetchTool = webTools({
+      fetch: async (input) => {
+        requested.push(String(input));
+        return new Response("secret");
+      },
+    }).find((t) => t.definition.function.name === "web_fetch");
+    const r = await fetchTool?.execute({ url: `http://${host}/` }, new AbortController().signal);
+    expect(r?.isError).toBe(true);
+    expect(r?.content).toContain("Blocked host");
+    expect(requested).toEqual([]);
+  });
+
+  test.each(BLOCKED)("web_fetch does not follow a redirect to %s", async (host) => {
+    const requested: string[] = [];
+    const fetchTool = webTools({
+      fetch: async (input) => {
+        requested.push(String(input));
+        return new Response(null, { status: 302, headers: { location: `http://${host}/` } });
+      },
+    }).find((t) => t.definition.function.name === "web_fetch");
+    const r = await fetchTool?.execute(
+      { url: "https://example.com/" },
+      new AbortController().signal,
+    );
+    expect(r?.isError).toBe(true);
+    expect(r?.content).toContain("Blocked host");
+    expect(requested).toEqual(["https://example.com/"]);
+  });
+
+  test.each(ALLOWED)("still allows %s", (host) => {
+    expect(assertSafeFetchUrl(`http://${host}/`).ok).toBe(true);
+  });
+
+  test("an unparseable IPv6 host is blocked", () => {
+    expect(isPrivateOrMetadataHost("fe80::1%en0")).toBe(true);
+    expect(isPrivateOrMetadataHost("1:2:3")).toBe(true);
+  });
+});
+
 describe("extractHtmlMeta", () => {
   test("prefers og:title and apple-touch-icon, resolves relative hrefs", () => {
     const html = `

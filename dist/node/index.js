@@ -1468,19 +1468,48 @@ function parseIpv4(host) {
   }
   return parts;
 }
+function parseIpv6(host) {
+  let canonical;
+  try {
+    canonical = new URL(`http://[${host}]/`).hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+  const [head = [], tail = []] = canonical.split("::").map((s) => s ? s.split(":") : []);
+  const zeros = Array(8 - head.length - tail.length).fill("0");
+  return [...head, ...zeros, ...tail].map((g) => Number.parseInt(g, 16));
+}
+function embeddedIpv4(g) {
+  const prefix = g.slice(0, 6).map((n) => n.toString(16)).join(":");
+  let at;
+  if (prefix === "0:0:0:0:0:ffff" || prefix === "0:0:0:0:ffff:0" || prefix === "0:0:0:0:0:0" || prefix === "64:ff9b:0:0:0:0") {
+    at = 6;
+  } else if (g[0] === 8194) {
+    at = 1;
+  } else {
+    return null;
+  }
+  const [hi = 0, lo = 0] = g.slice(at, at + 2);
+  return [hi >> 8, hi & 255, lo >> 8, lo & 255];
+}
 function isPrivateOrMetadataHost(host) {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0")
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (h === "localhost" || h.endsWith(".localhost"))
     return true;
-  if (h === "::1" || h === "::")
-    return true;
-  if (h.startsWith("fe80:"))
-    return true;
-  if (/^f[cd][0-9a-f]{0,2}:/i.test(h))
-    return true;
-  if (h === "0:0:0:0:0:0:0:1" || h === "0000:0000:0000:0000:0000:0000:0000:0001")
-    return true;
-  const ip = parseIpv4(h);
+  let ip;
+  if (h.includes(":")) {
+    const groups = parseIpv6(h);
+    if (!groups)
+      return true;
+    const [first = 0] = groups;
+    if ((first & 65472) === 65152)
+      return true;
+    if ((first & 65024) === 64512)
+      return true;
+    ip = embeddedIpv4(groups);
+  } else {
+    ip = parseIpv4(h);
+  }
   if (!ip)
     return false;
   const [a, b] = ip;
@@ -11025,5 +11054,5 @@ export {
   Actions
 };
 
-//# debugId=72C7357C74879D0F64756E2164756E21
+//# debugId=789A116A877B28F864756E2164756E21
 //# sourceMappingURL=index.js.map

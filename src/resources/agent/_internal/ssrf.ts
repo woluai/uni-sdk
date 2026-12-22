@@ -16,23 +16,70 @@ function parseIpv4(host: string): [number, number, number, number] | null {
   return parts as [number, number, number, number];
 }
 
+/** The eight 16-bit groups of an IPv6 literal (no brackets), or null if invalid. */
+function parseIpv6(host: string): number[] | null {
+  let canonical: string;
+  try {
+    // The URL parser validates, compresses, and turns a dotted IPv4 tail into hex groups.
+    canonical = new URL(`http://[${host}]/`).hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+  const [head = [], tail = []] = canonical.split("::").map((s) => (s ? s.split(":") : []));
+  const zeros = Array<string>(8 - head.length - tail.length).fill("0");
+  return [...head, ...zeros, ...tail].map((g) => Number.parseInt(g, 16));
+}
+
+/** The IPv4 address an IPv6 address stands for, or null when it carries none. */
+function embeddedIpv4(g: number[]): [number, number, number, number] | null {
+  const prefix = g
+    .slice(0, 6)
+    .map((n) => n.toString(16))
+    .join(":");
+  let at: number;
+  if (
+    prefix === "0:0:0:0:0:ffff" || // ::ffff:a.b.c.d (IPv4-mapped)
+    prefix === "0:0:0:0:ffff:0" || // ::ffff:0:a.b.c.d (IPv4-translated)
+    prefix === "0:0:0:0:0:0" || // ::a.b.c.d (IPv4-compatible); also :: and ::1, as 0.0.0.x
+    prefix === "64:ff9b:0:0:0:0" // 64:ff9b::a.b.c.d (NAT64)
+  ) {
+    at = 6;
+  } else if (g[0] === 0x2002) {
+    at = 1; // 2002:aabb:ccdd:: (6to4)
+  } else {
+    return null;
+  }
+  const [hi = 0, lo = 0] = g.slice(at, at + 2);
+  return [hi >> 8, hi & 255, lo >> 8, lo & 255];
+}
+
 /**
- * True when `host` (lowercased, no brackets) is loopback, RFC1918, link-local,
- * or cloud metadata. Also rejects bare `localhost` and IPv6 loopback/ULA/link-local.
+ * True when `host` is loopback, RFC1918, link-local, or cloud metadata, in any
+ * spelling: a trailing dot, or an IPv6 address that carries a private IPv4 one.
+ * Also rejects `localhost` and IPv6 loopback/ULA/link-local.
+ *
+ * Checks the name only: a public hostname whose DNS record points at a private
+ * address is not detected here.
  */
 export function isPrivateOrMetadataHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  const h = host
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
 
-  if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0") return true;
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
 
-  // IPv6 loopback / unspecified / link-local / ULA (fc00::/7)
-  if (h === "::1" || h === "::") return true;
-  if (h.startsWith("fe80:")) return true;
-  if (/^f[cd][0-9a-f]{0,2}:/i.test(h)) return true;
-  // Compressed forms that resolve to loopback
-  if (h === "0:0:0:0:0:0:0:1" || h === "0000:0000:0000:0000:0000:0000:0000:0001") return true;
-
-  const ip = parseIpv4(h);
+  let ip: [number, number, number, number] | null;
+  if (h.includes(":")) {
+    const groups = parseIpv6(h);
+    if (!groups) return true; // not an address we can vouch for
+    const [first = 0] = groups;
+    if ((first & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+    if ((first & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+    ip = embeddedIpv4(groups);
+  } else {
+    ip = parseIpv4(h);
+  }
   if (!ip) return false;
   const [a, b] = ip;
 
