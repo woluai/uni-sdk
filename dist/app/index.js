@@ -236,29 +236,29 @@ function aggregateUsageHistory(rows, { now = Date.now(), days = 7 } = {}) {
   return history;
 }
 export {
-  truncateOnWord,
-  toSearchHit,
-  storageUnavailable,
-  scoreFields,
-  safeRegisterActions,
-  requiredParam,
-  queryBySearchText,
-  notFound,
-  matchKind,
-  makeOpenArtifactAdapter,
-  isHinted,
-  escapeHtml,
-  createLatchedFallback,
-  compareHits,
-  clampWithEllipsis,
-  calculateUsagePace,
-  aggregateUsageHistory,
-  SEARCH_TEXT_MAX,
-  SEARCH_PROTOCOL_VERSION,
-  PREVIEW_MAX,
+  HINTS_FLOOR,
   HOST_LIMITS,
-  HINTS_FLOOR
+  PREVIEW_MAX,
+  SEARCH_PROTOCOL_VERSION,
+  SEARCH_TEXT_MAX,
+  aggregateUsageHistory,
+  calculateUsagePace,
+  clampWithEllipsis,
+  compareHits,
+  createLatchedFallback,
+  escapeHtml,
+  isHinted,
+  makeOpenArtifactAdapter,
+  matchKind,
+  notFound,
+  queryBySearchText,
+  requiredParam,
+  safeRegisterActions,
+  scoreFields,
+  storageUnavailable,
+  toSearchHit,
+  truncateOnWord
 };
 
-//# debugId=028798E274E29F0164756E2164756E21
+//# debugId=A6604E835444400664756E2164756E21
 //# sourceMappingURL=index.js.map
