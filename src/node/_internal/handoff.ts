@@ -23,7 +23,7 @@ export interface HandoffArgs {
    * from its EnvReader (UNIFIEDAI_HANDOFF_TOKEN by default) so hosts/tests
    * can inject it. Absent → no header (back-compat with older desktops).
    */
-  readonly handoffToken?: string;
+  readonly handoffToken?: string | undefined;
 }
 
 const DEFAULT_HANDOFF_TIMEOUT_MS = 3000;
@@ -78,7 +78,7 @@ export async function requestHandoff(args: HandoffArgs): Promise<TokenSet> {
       try {
         body = await res.json();
       } catch {
-        throw new UnifiedError("handoff_unreachable", "desktop handoff returned malformed payload");
+        // An unreadable body stays undefined and fails the check below.
       }
       if (!isTokenSet(body)) {
         throw new UnifiedError("handoff_unreachable", "desktop handoff returned malformed payload");

@@ -16,8 +16,3 @@ export function pkOf(ns: string, collection: string, id: string): string {
 export function cpkOf(ns: string, collection: string): string {
   return JSON.stringify([ns, collection]);
 }
-
-/** Identity key for one version snapshot: ["ns","collection","id",version]. */
-export function vpkOf(ns: string, collection: string, id: string, version: number): string {
-  return JSON.stringify([ns, collection, id, version]);
-}

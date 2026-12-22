@@ -4,9 +4,10 @@
 // It is what the main chat, other apps, and external agents (over MCP) consume. Versions
 // are whole snapshots; `text` is required (the uniform searchable projection). The
 // producing `appId`/`contributedBy` are SERVER-attributed — never sent by the client.
-import { bytesToBase64 } from "../core/_internal/base64";
 import type { Core, RequestOptions } from "../core/core";
 import { NotFoundError } from "../core/errors";
+import { encodeContent } from "./_internal/encode";
+import { withSignal } from "./_internal/request";
 
 /** An optional rendered preview (server stores it; fetch a signed URL via `previewUrl`). */
 export interface PreviewRef {
@@ -75,17 +76,19 @@ export interface ListArtifactsOptions {
 }
 
 function encodePreview(p: PreviewInput): { previewB64: string; previewMime?: string } {
-  const c = p.content;
-  const bytes =
-    typeof c === "string"
-      ? new TextEncoder().encode(c)
-      : c instanceof Uint8Array
-        ? c
-        : new Uint8Array(c);
   return {
-    previewB64: bytesToBase64(bytes),
+    previewB64: encodeContent(p.content).b64,
     ...(p.mime !== undefined ? { previewMime: p.mime } : {}),
   };
+}
+
+async function nullIfNotFound<T>(work: () => Promise<T>): Promise<T | null> {
+  try {
+    return await work();
+  } catch (err) {
+    if (err instanceof NotFoundError) return null;
+    throw err;
+  }
 }
 
 /** @deprecated `/api/v1/artifacts` is removed server-side; use `sdk.projects` links and `sdk.references.resolve`. */
@@ -112,10 +115,9 @@ export class Artifacts {
     if (options.projectId) query.projectId = options.projectId;
     if (options.kind) query.kind = options.kind;
     if (Object.keys(query).length) req.query = query;
-    if (options.signal) req.signal = options.signal;
     const { artifacts } = await this.client.request<{ artifacts: Artifact[] }>(
       "/api/v1/artifacts",
-      req,
+      withSignal(req, options.signal),
     );
     return artifacts;
   }
@@ -140,31 +142,25 @@ export class Artifacts {
 
   /** Fetch a specific version, or null if that version doesn't exist. */
   async getVersion(id: string, version: number): Promise<ArtifactVersion | null> {
-    try {
+    return nullIfNotFound(async () => {
       const res = await this.client.request<{ version: ArtifactVersion }>(
         `/api/v1/artifacts/${encodeURIComponent(id)}/versions/${version}`,
         { method: "GET" },
       );
       return res.version;
-    } catch (err) {
-      if (err instanceof NotFoundError) return null;
-      throw err;
-    }
+    });
   }
 
   /** A short-lived signed URL to a version's preview, or null when there is none. */
   async previewUrl(id: string, version?: number): Promise<{ url: string; mime: string } | null> {
-    try {
+    return nullIfNotFound(() => {
       const req: RequestOptions = { method: "GET" };
       if (version !== undefined) req.query = { v: String(version) };
-      return await this.client.request<{ url: string; mime: string }>(
+      return this.client.request<{ url: string; mime: string }>(
         `/api/v1/artifacts/${encodeURIComponent(id)}/preview`,
         req,
       );
-    } catch (err) {
-      if (err instanceof NotFoundError) return null;
-      throw err;
-    }
+    });
   }
 
   /**
@@ -180,7 +176,7 @@ export class Artifacts {
     } catch {
       return null;
     }
-    try {
+    return nullIfNotFound(async () => {
       if (m[2]) {
         const version = await this.getVersion(id, Number(m[2]));
         if (!version) return null;
@@ -189,9 +185,6 @@ export class Artifacts {
       }
       const { artifact, latest } = await this.get(id);
       return latest ? { artifact, version: latest } : null;
-    } catch (err) {
-      if (err instanceof NotFoundError) return null;
-      throw err;
-    }
+    });
   }
 }

@@ -1,4 +1,5 @@
-import type { Core, RequestOptions } from "../core/core";
+import type { Core } from "../core/core";
+import { withSignal } from "./_internal/request";
 
 /**
  * `plans.id` (and `users.me().account_type`) for the Free row. Confirmed by
@@ -90,8 +91,7 @@ export class Usage {
   constructor(private readonly client: Core) {}
 
   get(options: GetUsageOptions = {}): Promise<UsageResponse> {
-    const req: RequestOptions = { method: "GET" };
-    if (options.signal) req.signal = options.signal;
+    const req = withSignal({ method: "GET" }, options.signal);
     if (options.scope) req.query = { scope: options.scope };
     return this.client.request<UsageResponse>("/api/v1/usage", req);
   }

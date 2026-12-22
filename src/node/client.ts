@@ -30,6 +30,27 @@ function abortedSignInError(cause?: unknown): UnifiedError {
   );
 }
 
+/** RFC 7009 revoke of a token set's whole refresh family. */
+function revokeFamily(
+  revokeUrl: string,
+  tokens: TokenSet,
+  fetch: typeof globalThis.fetch,
+  timeoutMs: number | undefined,
+): Promise<void> {
+  return revokeToken({
+    revokeUrl,
+    clientId: tokens.client_id,
+    token: tokens.refresh_token,
+    tokenTypeHint: "refresh_token",
+    fetch,
+    timeoutMs,
+  });
+}
+
+function isKeychainUnavailable(err: unknown): boolean {
+  return err instanceof UnifiedError && err.code === "keychain_unavailable";
+}
+
 // Refresh this many seconds before the access token's expiry by default. One
 // minute gives an ample window for the refresh round-trip while keeping the
 // token live for in-flight requests.
@@ -160,11 +181,7 @@ export class UnifiedAI extends BaseUnifiedAI {
     this.discovery = options.discovery ?? createDefaultDiscoveryReader();
     this.keychain = options.keychain ?? createDefaultKeychain();
     this.openUrl = options.openUrl ?? defaultOpenUrl;
-    this.loopback =
-      options.loopback ??
-      createNodeLoopback(
-        options.signInTimeoutMs !== undefined ? { timeoutMs: options.signInTimeoutMs } : {},
-      );
+    this.loopback = options.loopback ?? createNodeLoopback({ timeoutMs: options.signInTimeoutMs });
     this.revokeTimeoutMs = options.revokeTimeoutMs;
     this.refreshSkewSeconds = options.refreshSkewSeconds ?? DEFAULT_REFRESH_SKEW_SECONDS;
     this.onAuthEvent = options.onAuthEvent;
@@ -262,7 +279,7 @@ export class UnifiedAI extends BaseUnifiedAI {
     if (!this.tokens) {
       throw new UnifiedError("not_bootstrapped", "call bootstrap() before identity()");
     }
-    return { user_id: this.tokens.user_id, client_id: this.tokens.client_id };
+    return this.identityFromTokens(this.tokens);
   }
 
   override async signOut(): Promise<void> {
@@ -319,15 +336,13 @@ export class UnifiedAI extends BaseUnifiedAI {
     // otherwise a keychain malfunction would leave the refresh-token family
     // live on the server, which is the worse failure direction.
     //
-    // Boolean sentinel + value so a cursed `throw undefined` from the
-    // adapter can't be swallowed by an `=== undefined` check at rethrow.
-    let clearFailed = false;
-    let clearError: unknown;
+    // Collected in an array so a cursed `throw undefined` from the adapter
+    // can't be swallowed by an `=== undefined` check at rethrow.
+    const failures: unknown[] = [];
     try {
       await this.clearLocalSession(clientId, { throwOnKeychain: true });
     } catch (err) {
-      clearFailed = true;
-      clearError = err;
+      failures.push(err);
     }
 
     // In-memory tokens are cleared by clearLocalSession before its (possibly
@@ -336,8 +351,6 @@ export class UnifiedAI extends BaseUnifiedAI {
     // best-effort revoke that may take seconds.
     this.session.markSignedOut();
 
-    let revokeError: unknown;
-    let revokeFailed = false;
     if (snapshot) {
       // Best-effort: server-side family revoke. Failure (or a hung endpoint)
       // must not block local sign-out — revokeToken has its own AbortSignal
@@ -348,19 +361,11 @@ export class UnifiedAI extends BaseUnifiedAI {
       //
       // revokeToken is contracted to never throw, but defend against future
       // regressions / custom fetch adapters that throw synchronously: if it
-      // somehow rejects, capture but don't drop a pre-existing clearError.
+      // somehow rejects, capture but don't drop a pre-existing clear failure.
       try {
-        await revokeToken({
-          revokeUrl: this.revokeUrl,
-          clientId: snapshot.client_id,
-          token: snapshot.refresh_token,
-          tokenTypeHint: "refresh_token",
-          fetch: this.options.fetch,
-          ...(this.revokeTimeoutMs !== undefined ? { timeoutMs: this.revokeTimeoutMs } : {}),
-        });
+        await revokeFamily(this.revokeUrl, snapshot, this.options.fetch, this.revokeTimeoutMs);
       } catch (err) {
-        revokeFailed = true;
-        revokeError = err;
+        failures.push(err);
       }
     }
 
@@ -370,14 +375,10 @@ export class UnifiedAI extends BaseUnifiedAI {
     // caller can inspect `.errors` to recover each — fabricating a synthetic
     // Error from the thrown value would lose the original identity (e.g.
     // `Error('undefined')` instead of the actual undefined).
-    if (clearFailed && revokeFailed) {
-      throw new AggregateError(
-        [clearError, revokeError],
-        "signOut: keychain.clear and revoke both failed",
-      );
+    if (failures.length === 2) {
+      throw new AggregateError(failures, "signOut: keychain.clear and revoke both failed");
     }
-    if (clearFailed) throw clearError;
-    if (revokeFailed) throw revokeError;
+    if (failures.length === 1) throw failures[0];
   }
 
   // ─── Hooks: defer to base in trusted-token mode, OAuth path otherwise ──
@@ -518,7 +519,7 @@ export class UnifiedAI extends BaseUnifiedAI {
       await this.keychain.clear(clientId);
     } catch (err) {
       if (!opts.throwOnKeychain) return;
-      if (err instanceof UnifiedError && err.code === "keychain_unavailable") return;
+      if (isKeychainUnavailable(err)) return;
       throw err;
     }
   }
@@ -543,11 +544,8 @@ export class UnifiedAI extends BaseUnifiedAI {
       cached = await this.keychain.get(clientId);
       lookup = cached ? "hit" : "miss";
     } catch (err) {
-      if (err instanceof UnifiedError && err.code === "keychain_unavailable") {
-        lookup = "unavailable";
-      } else {
-        throw err;
-      }
+      if (!isKeychainUnavailable(err)) throw err;
+      lookup = "unavailable";
     }
     this.emitAuthEvent({ type: "keychain_lookup", result: lookup });
     if (cached) {
@@ -565,32 +563,25 @@ export class UnifiedAI extends BaseUnifiedAI {
 
     const envSnapshot = this.env.read();
     const handoffToken = envSnapshot.handoffToken;
+    let tokens: TokenSet | null = null;
     if (envSnapshot.handoffPort !== undefined) {
-      const tokens = await this.tryHandoff(envSnapshot.handoffPort, clientId, "env", handoffToken);
-      if (tokens) {
-        await this.persistBootstrapTokens(clientId, tokens, generationAtStart);
-        return;
-      }
+      tokens = await this.tryHandoff(envSnapshot.handoffPort, clientId, "env", handoffToken);
     }
-
-    const disc = await this.discovery.read();
-    if (disc) {
-      const tokens = await this.tryHandoff(disc.port, clientId, "discovery", handoffToken);
-      if (tokens) {
-        await this.persistBootstrapTokens(clientId, tokens, generationAtStart);
-        return;
-      }
+    if (!tokens) {
+      const disc = await this.discovery.read();
+      if (disc) tokens = await this.tryHandoff(disc.port, clientId, "discovery", handoffToken);
     }
-
-    this.emitAuthEvent({ type: "browser_pkce_start" });
-    const tokens = await runBrowserPkce({
-      clientId,
-      authorizeUrl: this.authorizeUrl,
-      tokenUrl: this.tokenUrl,
-      fetch: this.options.fetch,
-      openUrl: this.openUrl,
-      loopback: this.loopback,
-    });
+    if (!tokens) {
+      this.emitAuthEvent({ type: "browser_pkce_start" });
+      tokens = await runBrowserPkce({
+        clientId,
+        authorizeUrl: this.authorizeUrl,
+        tokenUrl: this.tokenUrl,
+        fetch: this.options.fetch,
+        openUrl: this.openUrl,
+        loopback: this.loopback,
+      });
+    }
     await this.persistBootstrapTokens(clientId, tokens, generationAtStart);
   }
 
@@ -636,14 +627,7 @@ export class UnifiedAI extends BaseUnifiedAI {
    */
   private async revokeAbandonedTokens(tokens: TokenSet): Promise<void> {
     try {
-      await revokeToken({
-        revokeUrl: this.revokeUrl,
-        clientId: tokens.client_id,
-        token: tokens.refresh_token,
-        tokenTypeHint: "refresh_token",
-        fetch: this.options.fetch,
-        ...(this.revokeTimeoutMs !== undefined ? { timeoutMs: this.revokeTimeoutMs } : {}),
-      });
+      await revokeFamily(this.revokeUrl, tokens, this.options.fetch, this.revokeTimeoutMs);
     } catch {
       // revokeToken is contracted never to throw; defend against custom fetch
       // adapters anyway — an abort cleanup must not mask the abort itself.
@@ -693,23 +677,21 @@ export class UnifiedAI extends BaseUnifiedAI {
         port,
         clientId,
         fetch: this.options.fetch,
-        ...(handoffToken !== undefined ? { handoffToken } : {}),
+        handoffToken,
       });
       this.emitAuthEvent({ type: "handoff_result", source, result: "success" });
       return tokens;
     } catch (err) {
-      if (err instanceof UnifiedError && err.code === "handoff_unreachable") {
-        this.emitAuthEvent({ type: "handoff_result", source, result: "unreachable" });
+      const code = err instanceof UnifiedError ? err.code : undefined;
+      let result: "unreachable" | "not_installed" | "error" = "error";
+      if (code === "handoff_unreachable") result = "unreachable";
+      else if (code === "app_not_installed") result = "not_installed";
+      this.emitAuthEvent({ type: "handoff_result", source, result });
+      // A 404 is authoritative only for source "env" (see the doc comment
+      // above); a stale discovery port answering 404 falls through instead.
+      if (result === "unreachable" || (result === "not_installed" && source === "discovery")) {
         return null;
       }
-      if (err instanceof UnifiedError && err.code === "app_not_installed") {
-        this.emitAuthEvent({ type: "handoff_result", source, result: "not_installed" });
-        // Authoritative only for source "env" (see the doc comment above);
-        // a stale discovery port answering 404 falls through instead.
-        if (source === "discovery") return null;
-        throw err;
-      }
-      this.emitAuthEvent({ type: "handoff_result", source, result: "error" });
       throw err;
     }
   }
@@ -737,11 +719,8 @@ export class UnifiedAI extends BaseUnifiedAI {
     try {
       await this.keychain.set(clientId, tokens);
     } catch (err) {
-      if (err instanceof UnifiedError && err.code === "keychain_unavailable") {
-        wroteKeychain = false;
-      } else {
-        throw err;
-      }
+      if (!isKeychainUnavailable(err)) throw err;
+      wroteKeychain = false;
     }
     if (this.sessionGeneration !== generationAtStart) {
       // signOut (or some other clearLocalSession) ran during this flow. Roll

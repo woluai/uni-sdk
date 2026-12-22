@@ -14,8 +14,8 @@ export declare function resolveCacheConfig(override: false | Partial<CacheConfig
  * the bounded-size use case here).
  */
 export declare class LruCache {
-    private readonly store;
     private readonly cfg;
+    private readonly store;
     constructor(cfg: CacheConfig);
     get(key: string): unknown | undefined;
     set(key: string, value: unknown): void;

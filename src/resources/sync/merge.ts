@@ -5,19 +5,23 @@
 // key) is enforced by both sides calling the same function.
 
 /**
- * Shallow-merge `patch` over `base`. A JSON `null` value REMOVES that key (the
- * documented delete-a-field convention); any other value overwrites. `base` is
- * not mutated.
+ * The metadata a write leaves behind. `replace` swaps it wholesale; otherwise
+ * `patch` is shallow-merged over `current`, where a JSON `null` value REMOVES
+ * that key (the documented delete-a-field convention). `current` is not mutated.
  */
-export function mergePatch(
-  base: Record<string, unknown>,
-  patch: Record<string, unknown>,
+export function nextMetadata(
+  current: Record<string, unknown> | undefined,
+  replace: Record<string, unknown> | undefined,
+  patch: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...base };
-  for (const key of Object.keys(patch)) {
-    const value = patch[key];
-    if (value === null) delete out[key];
-    else out[key] = value;
+  if (replace !== undefined) return { ...replace };
+  const out: Record<string, unknown> = { ...current };
+  if (patch !== undefined) {
+    for (const key of Object.keys(patch)) {
+      const value = patch[key];
+      if (value === null) delete out[key];
+      else out[key] = value;
+    }
   }
   return out;
 }

@@ -3,7 +3,7 @@
 // `serve(handlers)` polls for work, runs the handler, and posts the result — so a CLI
 // behind NAT needs no reachable endpoint. The invoker side (`invoke` + `awaitResult`)
 // mirrors it. App identity is server-derived from the credential.
-import type { Core, RequestOptions } from "../core/core";
+import type { Core } from "../core/core";
 import { pollUntil } from "./_internal/poll";
 
 /** An action declaration. `id` is the actionId; the rest is the opaque, shell-owned spec. */
@@ -92,11 +92,9 @@ export class Actions {
 
   /** List registered actions (optionally one app), each with liveness. */
   async list(appId?: string): Promise<RegisteredAction[]> {
-    const req: RequestOptions = { method: "GET" };
-    if (appId) req.query = { appId };
     const res = await this.client.request<{ actions: RegisteredAction[] }>(
       "/api/v1/registry/actions",
-      req,
+      appId ? { method: "GET", query: { appId } } : { method: "GET" },
     );
     return res.actions;
   }

@@ -1,5 +1,5 @@
 import type { AgentEvent } from "../../resources/agent/types.js";
-export interface ClaudeCodeStreamResult {
+export interface StreamResult {
     isError: boolean;
     text: string;
     sessionId?: string;
@@ -15,12 +15,12 @@ export interface ClaudeCodeStreamResult {
  * the suffix is the entire message.
  */
 export declare function createClaudeCodeStreamTranslator(onEvent: (event: AgentEvent) => void): {
-    handleLine: (line: string) => void;
-    emitText: (delta: string) => void;
-    readonly allText: string;
-    readonly toolActivity: boolean;
-    readonly sessionId: string | undefined;
-    readonly result: ClaudeCodeStreamResult | null;
+    allText: string;
+    toolActivity: boolean;
+    sessionId: string | undefined;
+    result: StreamResult | null;
+    emitText(delta: string): void;
+    handleLine(line: string): void;
 };
 /** Turn a raw CLI failure into something the user can act on, keeping the detail. */
 export declare function explainFailure(detail: string): string;
@@ -29,20 +29,16 @@ export declare function explainFailure(detail: string): string;
  * it. The message only ever appears on stderr; the `result` event carries no text.
  */
 export declare function isMissingSession(stderr: string): boolean;
-export interface CursorStreamResult {
-    isError: boolean;
-    text: string;
-    sessionId?: string;
-}
 /**
  * Stateful translator from cursor-agent stream-json NDJSON lines to AgentEvents.
  * Pure w.r.t. IPC — exported separately from runCursorTurn so it's unit-testable.
  */
 export declare function createCursorStreamTranslator(onEvent: (event: AgentEvent) => void): {
-    handleLine: (line: string) => void;
-    emitText: (delta: string) => void;
-    readonly allText: string;
-    readonly toolActivity: boolean;
-    readonly result: CursorStreamResult | null;
+    allText: string;
+    toolActivity: boolean;
+    sessionId: string | undefined;
+    result: StreamResult | null;
+    emitText(delta: string): void;
+    handleLine(line: string): void;
 };
 //# sourceMappingURL=translators.d.ts.map

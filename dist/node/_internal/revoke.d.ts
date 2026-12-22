@@ -10,7 +10,7 @@ export interface RevokeArgs {
      * Defaults to 5000ms — long enough for any healthy endpoint, short enough
      * not to wedge a logout UI on a slow/black-holed network.
      */
-    readonly timeoutMs?: number;
+    readonly timeoutMs?: number | undefined;
 }
 export declare function revokeToken(args: RevokeArgs): Promise<void>;
 export declare function deriveRevokeUrl(tokenUrl: string): string;

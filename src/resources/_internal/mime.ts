@@ -104,6 +104,20 @@ export function detectMime(source: unknown, bytes: Uint8Array): string | null {
   return sniffMime(bytes);
 }
 
+/**
+ * Cross-realm Blob / Blob-polyfill shape. Requires BOTH `arrayBuffer()` and a
+ * numeric `size`, so arbitrary objects with an `arrayBuffer` method (ORM rows,
+ * mocks, fetch bodies) don't match.
+ */
+export function isBlobLike(source: unknown): source is { arrayBuffer(): Promise<ArrayBuffer> } {
+  return (
+    typeof source === "object" &&
+    source !== null &&
+    typeof (source as { arrayBuffer?: unknown }).arrayBuffer === "function" &&
+    typeof (source as { size?: unknown }).size === "number"
+  );
+}
+
 function matchMagic(bytes: Uint8Array, sig: number[], offset: number): boolean {
   if (bytes.length < offset + sig.length) return false;
   for (let i = 0; i < sig.length; i++) if (bytes[offset + i] !== sig[i]) return false;

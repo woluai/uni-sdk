@@ -16,6 +16,7 @@ import {
   type ChatCompletionStream,
   ChatCompletions,
 } from "../chat";
+import { errText } from "./_internal/tool";
 import { ToolArgumentsStream, parseToolArguments } from "./tool-arguments";
 import type { AgentEvent, AgentUsage, RunAgentOptions, RunAgentResult, ToolSpec } from "./types";
 
@@ -113,16 +114,11 @@ async function consumeChatStream(
         // `args` carries the raw arguments-JSON accrued so far (possibly truncated
         // mid-value) so a host can render a streaming preview of, e.g., the file a
         // `write_file` is emitting — see RunAgentOptions.onEvent consumers.
-        let name = "";
-        let chars = 0;
-        let args = "";
-        for (const acc of toolAcc.values())
-          if (acc.name) {
-            name = acc.name;
-            chars = acc.arguments.text.length;
-            args = acc.arguments.text;
-          }
-        if (name) emit({ type: "tool_partial", name, chars, args });
+        const live = [...toolAcc.values()].findLast((acc) => acc.name);
+        if (live?.name) {
+          const { text } = live.arguments;
+          emit({ type: "tool_partial", name: live.name, chars: text.length, args: text });
+        }
       }
     }
     if (choice?.finish_reason) finishReason = choice.finish_reason;
@@ -186,17 +182,18 @@ export class Agent {
     // request's prompt size (= real context occupancy). Stays undefined when
     // the gateway never emits usage, so the result omits the field entirely.
     let usageTotal: RunAgentResult["usage"];
+    /** Every exit: the outcome plus what the run has accumulated so far. */
+    const finish = (outcome: Omit<RunAgentResult, "producedOutput" | "messages">) => ({
+      ...outcome,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(usageTotal ? { usage: usageTotal } : {}),
+      producedOutput,
+      messages,
+    });
+    const canceled = () => finish({ ok: false, canceled: true });
 
     for (let step = 0; step < maxSteps; step++) {
-      if (signal.aborted)
-        return {
-          ok: false,
-          canceled: true,
-          ...(resolvedModel ? { model: resolvedModel } : {}),
-          ...(usageTotal ? { usage: usageTotal } : {}),
-          producedOutput,
-          messages,
-        };
+      if (signal.aborted) return canceled();
 
       // Host guidance that arrived since the last step rides in front of this
       // request, after the tool results the model is waiting on.
@@ -231,24 +228,8 @@ export class Agent {
           producedOutput = true;
         });
       } catch (err) {
-        if (signal.aborted)
-          return {
-            ok: false,
-            canceled: true,
-            ...(resolvedModel ? { model: resolvedModel } : {}),
-            ...(usageTotal ? { usage: usageTotal } : {}),
-            producedOutput,
-            messages,
-          };
-        return {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-          ...errorDetail(err),
-          ...(resolvedModel ? { model: resolvedModel } : {}),
-          ...(usageTotal ? { usage: usageTotal } : {}),
-          producedOutput,
-          messages,
-        };
+        if (signal.aborted) return canceled();
+        return finish({ ok: false, error: errText(err), ...errorDetail(err) });
       }
 
       // Last-turn-wins: the served model that produced the final output.
@@ -307,39 +288,23 @@ export class Agent {
         // visible text or tool call — which otherwise looks like a clean-but-empty
         // turn. Flag it so the caller can tell the user (vs. a silent no-op).
         if (turn.finishReason === "length" && !turn.assistantText.trim()) {
-          return {
+          return finish({
             ok: false,
             error:
               "The model's reply was cut off at the output-token limit before it produced any result — it likely spent the budget on internal reasoning. Retry, or switch to a different (non-reasoning) model.",
             errorCode: "response_truncated",
-            ...(resolvedModel ? { model: resolvedModel } : {}),
-            ...(usageTotal ? { usage: usageTotal } : {}),
-            producedOutput,
-            messages,
-          };
+          });
         }
-        return {
+        return finish({
           ok: true,
-          ...(resolvedModel ? { model: resolvedModel } : {}),
-          ...(usageTotal ? { usage: usageTotal } : {}),
           ...(lastFinishReason ? { finishReason: lastFinishReason } : {}),
-          producedOutput,
-          messages,
-        };
+        });
       }
 
       // Dispatch each requested tool to the app-supplied executor, feeding
       // results back for the next turn.
       for (const tc of turn.toolCalls) {
-        if (signal.aborted)
-          return {
-            ok: false,
-            canceled: true,
-            ...(resolvedModel ? { model: resolvedModel } : {}),
-            ...(usageTotal ? { usage: usageTotal } : {}),
-            producedOutput,
-            messages,
-          };
+        if (signal.aborted) return canceled();
         const input: Record<string, unknown> = parseToolArguments(tc.arguments);
         producedOutput = true;
         emit({ type: "tool_use", id: tc.id, name: tc.name, input, raw: tc.arguments });
@@ -352,7 +317,7 @@ export class Agent {
             const r = await spec.execute(input, signal);
             result = { content: r.content, isError: r.isError === true };
           } catch (err) {
-            result = { content: err instanceof Error ? err.message : String(err), isError: true };
+            result = { content: errText(err), isError: true };
           }
         }
         emit({
@@ -366,22 +331,12 @@ export class Agent {
     }
 
     // Hit the step cap — successful-but-truncated if anything was produced.
-    if (producedOutput)
-      return {
+    if (producedOutput) {
+      return finish({
         ok: true,
-        ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(lastFinishReason ? { finishReason: lastFinishReason } : {}),
-        ...(usageTotal ? { usage: usageTotal } : {}),
-        producedOutput,
-        messages,
-      };
-    return {
-      ok: false,
-      error: "Reached the tool-call limit without output.",
-      ...(resolvedModel ? { model: resolvedModel } : {}),
-      ...(usageTotal ? { usage: usageTotal } : {}),
-      producedOutput,
-      messages,
-    };
+      });
+    }
+    return finish({ ok: false, error: "Reached the tool-call limit without output." });
   }
 }

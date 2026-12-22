@@ -1,7 +1,9 @@
 import { createSSEStream } from "../core/_internal/sse-stream";
 import { UnifiedStream } from "../core/_internal/stream";
-import type { Core, RequestOptions } from "../core/core";
+import type { Core } from "../core/core";
 import { UnifiedAIError } from "../core/errors";
+import { frameType, generationPost, streamUsage } from "./_internal/generation";
+import { withSignal } from "./_internal/request";
 
 // ── Content blocks (Anthropic Messages, mirrored from unified-api) ────────────
 
@@ -132,7 +134,7 @@ export class MessageStream extends UnifiedStream<MessageStreamEvent> {
   private finalPromise: Promise<AnthropicMessageResponse> | null = null;
 
   finalMessage(): Promise<AnthropicMessageResponse> {
-    if (!this.finalPromise) this.finalPromise = aggregateFinalMessage(this);
+    this.finalPromise ??= aggregateFinalMessage(this);
     return this.finalPromise;
   }
 }
@@ -143,26 +145,27 @@ async function aggregateFinalMessage(
   let message: AnthropicMessageResponse | null = null;
   const partialJson: Record<number, string> = {};
   for await (const ev of stream) {
+    if (ev.type === "message_start") {
+      const m = ev.message;
+      message = {
+        id: m.id,
+        type: "message",
+        role: m.role,
+        model: m.model,
+        content: [],
+        stop_reason: m.stop_reason ?? null,
+        stop_sequence: m.stop_sequence ?? null,
+        usage: {
+          input_tokens: m.usage?.input_tokens ?? 0,
+          output_tokens: m.usage?.output_tokens ?? 0,
+        },
+      };
+      continue;
+    }
+    // Everything else mutates the message, so it is ignored until one has started.
+    if (!message) continue;
     switch (ev.type) {
-      case "message_start": {
-        const m = ev.message;
-        message = {
-          id: m.id,
-          type: "message",
-          role: m.role,
-          model: m.model,
-          content: [],
-          stop_reason: m.stop_reason ?? null,
-          stop_sequence: m.stop_sequence ?? null,
-          usage: {
-            input_tokens: m.usage?.input_tokens ?? 0,
-            output_tokens: m.usage?.output_tokens ?? 0,
-          },
-        };
-        break;
-      }
       case "content_block_start": {
-        if (!message) break;
         // Clone the seed block so subsequent deltas mutate our copy, not the event.
         const block = JSON.parse(JSON.stringify(ev.content_block)) as AnthropicContentBlock;
         if (block.type === "tool_use") {
@@ -173,7 +176,6 @@ async function aggregateFinalMessage(
         break;
       }
       case "content_block_delta": {
-        if (!message) break;
         const block = message.content[ev.index];
         if (!block) break;
         const d = ev.delta;
@@ -189,11 +191,10 @@ async function aggregateFinalMessage(
         break;
       }
       case "content_block_stop": {
-        if (!message) break;
         const block = message.content[ev.index];
         if (block?.type === "tool_use") {
           const raw = partialJson[ev.index];
-          if (raw && raw.length > 0) {
+          if (raw) {
             try {
               block.input = JSON.parse(raw);
             } catch {
@@ -205,7 +206,6 @@ async function aggregateFinalMessage(
         break;
       }
       case "message_delta": {
-        if (!message) break;
         if (ev.delta.stop_reason !== undefined) message.stop_reason = ev.delta.stop_reason;
         if (ev.delta.stop_sequence !== undefined) message.stop_sequence = ev.delta.stop_sequence;
         if (ev.usage?.output_tokens !== undefined) {
@@ -213,10 +213,6 @@ async function aggregateFinalMessage(
         }
         break;
       }
-      case "message_stop":
-      case "ping":
-      case "error":
-        break;
     }
   }
   if (!message) {
@@ -248,12 +244,10 @@ export class Messages {
     if (params.stream) {
       return this.createStream(params as MessageCreateParams & { stream: true }, options);
     }
-    const req: RequestOptions = {
-      method: "POST",
-      body: { ...params, compression: params.compression ?? this.client.defaultCompression },
-    };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<AnthropicMessageResponse>("/v1/messages", req);
+    return this.client.request<AnthropicMessageResponse>(
+      "/v1/messages",
+      withSignal(generationPost(this.client, params), options.signal),
+    );
   }
 
   private createStream(
@@ -271,7 +265,7 @@ export class Messages {
       signal: options.signal,
       streamClass: MessageStream,
       interpret: (parsed, eventName) => {
-        const type = eventName ?? (typeof parsed.type === "string" ? parsed.type : undefined);
+        const type = frameType(parsed, eventName);
         if (!type) return null;
         if (type === "error") {
           const err = (parsed.error ?? parsed) as { message?: string };
@@ -297,11 +291,7 @@ export class Messages {
         }
         if (ev.type === "message_delta") {
           const out = (ev as { usage?: { output_tokens?: number } }).usage?.output_tokens ?? 0;
-          return {
-            input_tokens: inputTokens,
-            output_tokens: out,
-            total_tokens: inputTokens + out,
-          };
+          return streamUsage(inputTokens, out);
         }
         return null;
       },

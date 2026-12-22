@@ -3,14 +3,8 @@ import { bytesToBase64Url } from "./base64";
 const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
 
 function randomString(len: number): string {
-  const bytes = new Uint8Array(len);
-  crypto.getRandomValues(bytes);
-  let out = "";
-  for (let i = 0; i < len; i++) {
-    const b = bytes[i] ?? 0;
-    out += ALPHABET[b % ALPHABET.length];
-  }
-  return out;
+  const bytes = crypto.getRandomValues(new Uint8Array(len));
+  return Array.from(bytes, (b) => ALPHABET[b % ALPHABET.length]).join("");
 }
 
 export function generateVerifier(): string {

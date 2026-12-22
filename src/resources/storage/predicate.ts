@@ -26,7 +26,7 @@
 //     rank; `type: "text"` hits `metadata->>field` and compares as text.
 import { base64ToBytes, bytesToBase64Url } from "../../core/_internal/base64";
 import { storageError } from "./errors";
-import type { BackendWhere, OrderType, Predicate, SortOrder, WhereOp } from "./types";
+import type { BackendWhere, OrderType, Predicate, WhereOp } from "./types";
 
 /** The one metadata field `match` (full-text) may target — the only field the
  * server derives its generated tsvector column from. */
@@ -44,7 +44,13 @@ export const DEFAULT_PAGE = 100;
 
 const OPS = new Set<string>(["eq", "neq", "in", "gt", "gte", "lt", "lte", "exists", "match"]);
 
-const RANGE_OPS = new Set<string>(["gt", "gte", "lt", "lte"]);
+/** Each range op, as a test of `compareValues(actual, operand)`. */
+const RANGE_OPS = new Map<string, (order: number) => boolean>([
+  ["gt", (order) => order > 0],
+  ["gte", (order) => order >= 0],
+  ["lt", (order) => order < 0],
+  ["lte", (order) => order <= 0],
+]);
 
 type Scalar = string | number | boolean;
 
@@ -52,12 +58,13 @@ function isScalar(v: unknown): v is Scalar {
   return typeof v === "string" || typeof v === "number" || typeof v === "boolean";
 }
 
+function needs(field: string, op: string, what: string) {
+  return storageError("invalid_input", `where.${field}.${op} needs ${what}`);
+}
+
 function assertScalar(v: unknown, field: string, op: string): Scalar {
   if (isScalar(v)) return v;
-  throw storageError(
-    "invalid_input",
-    `where.${field}.${op} needs a string, number, or boolean (got ${describe(v)})`,
-  );
+  throw needs(field, op, `a string, number, or boolean (got ${describe(v)})`);
 }
 
 function describe(v: unknown): string {
@@ -82,12 +89,11 @@ function isOperatorObject(v: unknown, field: string): v is Record<string, unknow
   if (Array.isArray(v) || v instanceof Uint8Array || v instanceof ArrayBuffer) return false;
   if (v instanceof Date) return false;
   const keys = Object.keys(v);
-  if (keys.length === 0) return false;
-  if (keys.every((k) => OPS.has(k))) return true;
+  const unknown = keys.filter((k) => !OPS.has(k));
+  if (unknown.length === 0) return keys.length > 0;
   // A PARTIAL match is almost always a typo (`{ gte: 1, ltee: 5 }`). Falling
   // through to equality would compare an object as text and fail with a
   // baffling message, so name the offending keys instead.
-  const unknown = keys.filter((k) => !OPS.has(k));
   if (unknown.length < keys.length) {
     throw storageError(
       "invalid_input",
@@ -98,32 +104,21 @@ function isOperatorObject(v: unknown, field: string): v is Record<string, unknow
   return false;
 }
 
-/** Range ops infer their cast from the RUNTIME value — a number compares
- * numerically (`metadata->f`), anything else as text (`metadata->>f`). No
- * declaration needed, and it can never disagree with the operand. */
-function rangeType(value: Scalar): OrderType {
-  return typeof value === "number" ? "number" : "text";
-}
-
 function compileOp(field: string, op: string, raw: unknown): BackendWhere {
   if (op === "exists") {
-    if (typeof raw !== "boolean") {
-      throw storageError("invalid_input", `where.${field}.exists needs a boolean`);
-    }
-    return { field, op: "exists", value: raw };
+    if (typeof raw !== "boolean") throw needs(field, op, "a boolean");
+    return { field, op, value: raw };
   }
 
   if (op === "in") {
-    if (!Array.isArray(raw)) {
-      throw storageError("invalid_input", `where.${field}.in needs an array`);
-    }
+    if (!Array.isArray(raw)) throw needs(field, op, "an array");
     if (raw.length > MAX_IN) {
       throw storageError(
         "invalid_input",
         `where.${field}.in has ${raw.length} items (max ${MAX_IN}) — split the query`,
       );
     }
-    return { field, op: "in", value: raw.map((v) => assertScalar(v, field, "in")) };
+    return { field, op, value: raw.map((v) => assertScalar(v, field, op)) };
   }
 
   if (op === "match") {
@@ -139,15 +134,17 @@ function compileOp(field: string, op: string, raw: unknown): BackendWhere {
           `searchable text in a "${SEARCH_TEXT_FIELD}" field.`,
       );
     }
-    if (typeof raw !== "string" || raw.length === 0) {
-      throw storageError("invalid_input", `where.${field}.match needs a non-empty string`);
-    }
-    return { field, op: "match", value: raw };
+    if (typeof raw !== "string" || raw.length === 0) throw needs(field, op, "a non-empty string");
+    return { field, op, value: raw };
   }
 
   const value = assertScalar(raw, field, op);
+  // Range ops infer their cast from the RUNTIME value — a number compares
+  // numerically (`metadata->f`), anything else as text (`metadata->>f`). No
+  // declaration needed, and it can never disagree with the operand.
   if (RANGE_OPS.has(op)) {
-    return { field, op: op as WhereOp, value, type: rangeType(value) };
+    const type = typeof value === "number" ? "number" : "text";
+    return { field, op: op as WhereOp, value, type };
   }
   // eq / neq — compared as text server-side regardless of cast, so no `type`.
   return { field, op: op as WhereOp, value };
@@ -167,20 +164,12 @@ export function compileWhere<T>(
   where: { [K in keyof T]?: Predicate<T[K]> } | undefined,
 ): BackendWhere[] {
   if (!where) return [];
-  const out: BackendWhere[] = [];
-  for (const field of Object.keys(where)) {
+  return Object.keys(where).flatMap((field): BackendWhere[] => {
     const raw = (where as Record<string, unknown>)[field];
-    if (raw === undefined || raw === null) {
-      out.push({ field, op: "exists", value: false });
-      continue;
-    }
-    if (isOperatorObject(raw, field)) {
-      for (const op of Object.keys(raw)) out.push(compileOp(field, op, raw[op]));
-      continue;
-    }
-    out.push(compileOp(field, "eq", raw));
-  }
-  return out;
+    if (raw === undefined || raw === null) return [{ field, op: "exists", value: false }];
+    if (!isOperatorObject(raw, field)) return [compileOp(field, "eq", raw)];
+    return Object.keys(raw).map((op) => compileOp(field, op, raw[op]));
+  });
 }
 
 // ─── In-memory evaluation (must agree with Postgres, not with JS) ────────────
@@ -239,17 +228,14 @@ function tokens(s: string): string[] {
 function websearchMatch(haystack: string, query: string): boolean {
   const hay = tokens(haystack);
   const joined = ` ${hay.join(" ")} `;
-  const phrases = [...query.matchAll(/"([^"]*)"/g)].map((m) => m[1] ?? "");
+  const phrases = [...query.matchAll(/"([^"]*)"/g)]
+    .map((m) => tokens(m[1] ?? ""))
+    .filter((p) => p.length > 0);
   const rest = query.replace(/"[^"]*"/g, " ");
-
-  for (const phrase of phrases) {
-    const p = tokens(phrase);
-    if (p.length === 0) continue;
-    if (!joined.includes(` ${p.join(" ")} `)) return false;
-  }
+  if (!phrases.every((p) => joined.includes(` ${p.join(" ")} `))) return false;
 
   const terms = rest.split(/\s+/).filter(Boolean);
-  let sawPositive = phrases.some((p) => tokens(p).length > 0);
+  let sawPositive = phrases.length > 0;
   for (const term of terms) {
     if (term.toLowerCase() === "or") continue; // OR is not modelled; treat as noise
     const negated = term.startsWith("-");
@@ -269,10 +255,8 @@ function websearchMatch(haystack: string, query: string): boolean {
 }
 
 function matchesClause(metadata: Record<string, unknown>, w: BackendWhere): boolean {
-  const present =
-    Object.hasOwn(metadata, w.field) &&
-    metadata[w.field] !== undefined &&
-    metadata[w.field] !== null;
+  const actual = Object.hasOwn(metadata, w.field) ? metadata[w.field] : undefined;
+  const present = actual !== undefined && actual !== null;
 
   if (w.op === "exists") return present === (w.value === true);
   // SQL three-valued logic: NULL <op> x is never TRUE, so an absent key fails
@@ -280,7 +264,8 @@ function matchesClause(metadata: Record<string, unknown>, w: BackendWhere): bool
   // for a JS-flavoured backend to diverge (`undefined !== "x"` is true in JS).
   if (!present) return false;
 
-  const actual = metadata[w.field];
+  const range = RANGE_OPS.get(w.op);
+  if (range) return range(compareValues(actual, w.value, w.type));
 
   switch (w.op) {
     case "eq":
@@ -289,14 +274,6 @@ function matchesClause(metadata: Record<string, unknown>, w: BackendWhere): bool
       return String(actual) !== String(w.value);
     case "in":
       return Array.isArray(w.value) && w.value.map((v) => String(v)).includes(String(actual));
-    case "gt":
-      return compareValues(actual, w.value, w.type) > 0;
-    case "gte":
-      return compareValues(actual, w.value, w.type) >= 0;
-    case "lt":
-      return compareValues(actual, w.value, w.type) < 0;
-    case "lte":
-      return compareValues(actual, w.value, w.type) <= 0;
     case "match":
       return typeof actual === "string" && websearchMatch(actual, String(w.value));
     default:
@@ -309,9 +286,7 @@ export function matchesWhere(
   metadata: Record<string, unknown>,
   clauses: readonly BackendWhere[] | undefined,
 ): boolean {
-  if (!clauses || clauses.length === 0) return true;
-  for (const w of clauses) if (!matchesClause(metadata, w)) return false;
-  return true;
+  return !clauses || clauses.every((w) => matchesClause(metadata, w));
 }
 
 // ─── Keyset cursor (byte-compatible with unified-api's queryV2.ts) ───────────
@@ -354,9 +329,8 @@ export function decodeCursor(token: string): Cursor {
 
 /** Build the cursor a page ends on. Mirrors the server's `cursorForRow`. */
 export function cursorForRow(orderValue: unknown, id: string): string {
-  const o =
-    typeof orderValue === "string" || typeof orderValue === "number" ? orderValue : undefined;
-  return encodeCursor(o === undefined ? { v: 1, i: id } : { v: 1, o, i: id });
+  const ordered = typeof orderValue === "string" || typeof orderValue === "number";
+  return encodeCursor({ v: 1, ...(ordered ? { o: orderValue } : {}), i: id });
 }
 
 /** Clamp a requested page size the way the server does. */
@@ -365,5 +339,3 @@ export function clampPage(raw: number | undefined): number {
   if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_PAGE;
   return Math.min(MAX_PAGE, Math.trunc(raw));
 }
-
-export type { SortOrder };

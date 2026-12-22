@@ -26,7 +26,7 @@ import type {
   Namespace,
   NamespaceMode,
   NamespaceOptions,
-  OrderType,
+  OrderBy,
   Page,
   PutOptions,
   PutReq,
@@ -50,12 +50,12 @@ const utf8Decoder = new TextDecoder();
  */
 const MAX_SCAN_PAGES = 100;
 
-function encodeBlob(raw: unknown): { bytes: Uint8Array; encoding: BlobEncoding } {
-  if (typeof raw === "string") return { bytes: utf8Encoder.encode(raw), encoding: "utf8" };
-  if (raw instanceof Uint8Array) return { bytes: raw, encoding: "binary" };
+function encodeBlob(raw: unknown): { blob: Uint8Array; blobEncoding: BlobEncoding } {
+  if (typeof raw === "string") return { blob: utf8Encoder.encode(raw), blobEncoding: "utf8" };
+  if (raw instanceof Uint8Array) return { blob: raw, blobEncoding: "binary" };
   // Tag ArrayBuffer separately so `get()` returns an ArrayBuffer (not a
   // Uint8Array view) — the two are not interchangeable for callers.
-  if (raw instanceof ArrayBuffer) return { bytes: new Uint8Array(raw), encoding: "arraybuffer" };
+  if (raw instanceof ArrayBuffer) return { blob: new Uint8Array(raw), blobEncoding: "arraybuffer" };
   throw storageError("invalid_input", "blob field must be a string, Uint8Array, or ArrayBuffer");
 }
 
@@ -129,15 +129,9 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
     return out as T;
   }
 
-  /** Declared cast for a sort field. Range predicates infer theirs from the
-   * operand; `orderBy` has none, so it comes from the schema (default text). */
-  private fieldType(field: string): OrderType {
-    const declared = (this.schema.fieldTypes as Record<string, OrderType> | undefined)?.[field];
-    return declared ?? "text";
-  }
-
   private toBackendQuery(q: Query<T> & { select?: readonly string[] }): BackendQuery {
-    const orderField = typeof q.orderBy === "string" ? q.orderBy : q.orderBy?.field;
+    const order: Partial<OrderBy<T>> | undefined =
+      typeof q.orderBy === "string" ? { field: q.orderBy } : q.orderBy;
     // The blob field is stored out-of-line and is absent from the queryable
     // metadata, so filtering/ordering by it can never match. Fail loud instead
     // of silently returning an empty set.
@@ -145,7 +139,7 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
       if (q.where && this.blobField in q.where) {
         throw storageError("invalid_input", `cannot filter on blob field "${this.blobField}"`);
       }
-      if (orderField === this.blobField) {
+      if (order?.field === this.blobField) {
         throw storageError("invalid_input", `cannot order by blob field "${this.blobField}"`);
       }
       if (q.select?.includes(this.blobField)) {
@@ -155,12 +149,13 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
     const out: BackendQuery = {};
     const where = compileWhere<T>(q.where);
     if (where.length > 0) out.where = where;
-    if (orderField) {
-      const explicit = typeof q.orderBy === "string" ? undefined : q.orderBy;
+    if (order?.field) {
+      // Range predicates infer their cast from the operand; `orderBy` has none,
+      // so it comes from the schema (default text).
       out.orderBy = {
-        field: orderField,
-        type: explicit?.type ?? this.fieldType(orderField),
-        dir: explicit?.dir ?? q.order ?? "asc",
+        field: order.field,
+        type: order.type ?? this.schema.fieldTypes?.[order.field] ?? "text",
+        dir: order.dir ?? q.order ?? "asc",
       };
     }
     if (q.limit !== undefined) out.limit = q.limit;
@@ -170,23 +165,28 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
   }
 
   /**
-   * Runs `run()` under an abort guard: pre-checks `signal` (redundant with the
-   * caller's own pre-check, but this is also what re-checks the signal at the
-   * top of every pagination loop iteration), then on failure prefers the
-   * abort reason over whatever error the interrupted call itself raised.
+   * The opening of every abortable read. Synchronous on purpose: an await in here
+   * would let a write called for later reach the backend first.
+   *
+   * `guard` pre-checks `signal` (which also re-checks it at the top of every
+   * pagination loop iteration), then on failure prefers the abort reason over
+   * whatever error the interrupted call itself raised.
    */
-  private async abortable<R>(
-    signal: AbortSignal | undefined,
-    what: string,
-    run: () => Promise<R>,
-  ): Promise<R> {
+  private startRead(op: string, signal: AbortSignal | undefined) {
+    this.assertReadable();
+    const what = `${op} on "${this.name}"`;
+    const backend = this.requireBackend();
     throwIfAborted(signal, what);
-    try {
-      return await run();
-    } catch (err) {
-      throwIfAborted(signal, what, err);
-      throw err;
-    }
+    const guard = async <R>(run: () => Promise<R>): Promise<R> => {
+      throwIfAborted(signal, what);
+      try {
+        return await run();
+      } catch (err) {
+        throwIfAborted(signal, what, err);
+        throw err;
+      }
+    };
+    return { backend, call: signal ? { signal } : undefined, guard };
   }
 
   async put(value: T, opts: PutOptions = {}): Promise<StoredRef> {
@@ -206,17 +206,12 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
     // ponytail: a shallow copy, so a nested object changed in that same tick is
     // still read late. Deep-copy here if that ever bites.
     const id = this.idOf(value);
-    const metadata: Record<string, unknown> = { ...(value as Record<string, unknown>) };
-    let blob: Uint8Array | undefined;
-    let blobEncoding: BlobEncoding | undefined;
+    const metadata: Record<string, unknown> = { ...value };
+    let content: Pick<PutReq, "blob" | "blobEncoding"> | undefined;
     if (this.blobField) {
       const raw = metadata[this.blobField];
       delete metadata[this.blobField];
-      if (raw !== undefined && raw !== null) {
-        const enc = encodeBlob(raw);
-        blob = enc.bytes;
-        blobEncoding = enc.encoding;
-      }
+      if (raw !== undefined && raw !== null) content = encodeBlob(raw);
     }
     const req: PutReq = {
       ns: this.ns,
@@ -225,7 +220,7 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
       metadata,
       versioned: this.versioned,
       ...(expectVersion === undefined ? {} : { expectVersion }),
-      ...(blob !== undefined && blobEncoding !== undefined ? { blob, blobEncoding } : {}),
+      ...content,
     };
     await this.ensure(backend);
     return backend.put(req);
@@ -239,27 +234,20 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
       }
     }
     const backend = this.requireBackend();
-    const sent = { ...fields } as Record<string, unknown>; // as put(): before the await
+    const sent: Record<string, unknown> = { ...fields }; // as put(): before the await
     await this.ensure(backend);
     return backend.patch(this.ns, this.name, id, sent);
   }
 
   async get(id: string, opts: StorageCallOptions = {}): Promise<T | null> {
-    this.assertReadable();
-    const signal = opts.signal;
-    const what = `get on "${this.name}"`;
-    const backend = this.requireBackend();
-    throwIfAborted(signal, what);
+    const { backend, call, guard } = this.startRead("get", opts.signal);
     await this.ensure(backend);
-    const call = signal ? { signal } : undefined;
     const withBlob = this.blobField ? { ...call, withBlob: true } : call;
-    const rec = await this.abortable(signal, what, () =>
-      backend.get(this.ns, this.name, id, withBlob),
-    );
+    const rec = await guard(() => backend.get(this.ns, this.name, id, withBlob));
     if (!rec) return null;
     const blob =
       this.blobField && rec.hasBlob && !rec.blob
-        ? await this.abortable(signal, what, () => backend.readBlob(this.ns, this.name, id, call))
+        ? await guard(() => backend.readBlob(this.ns, this.name, id, call))
         : (rec.blob ?? null);
     return this.hydrate(rec, blob);
   }
@@ -267,14 +255,9 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
   query<K extends keyof T & string>(q: SelectQuery<T, K>): Promise<Array<Pick<T, K>>>;
   query(q?: Query<T>): Promise<T[]>;
   async query(q: Query<T> = {}): Promise<T[]> {
-    this.assertReadable();
-    const signal = q.signal;
-    const what = `query on "${this.name}"`;
-    const backend = this.requireBackend();
-    throwIfAborted(signal, what);
+    const { backend, call, guard } = this.startRead("query", q.signal);
     await this.ensure(backend);
     const bq = this.toBackendQuery(q);
-    const call = signal ? { signal } : undefined;
     // The wire query is PAGED (keyset), but `query()`'s contract is "every
     // match". Walk the cursor here so callers keep the simple array they had
     // before the pushdown — a bare `query()` must not silently truncate at the
@@ -286,10 +269,10 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
     for (let pages = 0; ; pages++) {
       const remaining = want === undefined ? MAX_PAGE : want - rows.length;
       if (remaining <= 0) break;
-      // Re-checked at the top of every loop iteration via `abortable`'s
+      // Re-checked at the top of every loop iteration via `guard`'s
       // pre-check — this is what stops the walk BETWEEN pages, not just before
       // the first one.
-      const page = await this.abortable(signal, what, () =>
+      const page = await guard(() =>
         backend.query(
           this.ns,
           this.name,
@@ -323,14 +306,9 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
   page<K extends keyof T & string>(q: SelectQuery<T, K>): Promise<Page<Pick<T, K>>>;
   page(q?: Query<T>): Promise<Page<T>>;
   async page(q: Query<T> = {}): Promise<Page<T>> {
-    this.assertReadable();
-    const signal = q.signal;
-    const what = `page on "${this.name}"`;
-    const backend = this.requireBackend();
-    throwIfAborted(signal, what);
+    const { backend, call, guard } = this.startRead("page", q.signal);
     await this.ensure(backend);
-    const call = signal ? { signal } : undefined;
-    const { records, nextCursor } = await this.abortable(signal, what, () =>
+    const { records, nextCursor } = await guard(() =>
       backend.query(this.ns, this.name, this.toBackendQuery(q), call),
     );
     return {
@@ -340,17 +318,10 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
   }
 
   async count(q: Query<T> = {}): Promise<number> {
-    this.assertReadable();
-    const signal = q.signal;
-    const what = `count on "${this.name}"`;
-    const backend = this.requireBackend();
-    throwIfAborted(signal, what);
+    const { backend, call, guard } = this.startRead("count", q.signal);
     await this.ensure(backend);
-    const bq = this.toBackendQuery(q);
-    const call = signal ? { signal } : undefined;
-    return this.abortable(signal, what, () =>
-      backend.count(this.ns, this.name, bq.where ? { where: bq.where } : {}, call),
-    );
+    const { where } = this.toBackendQuery(q);
+    return guard(() => backend.count(this.ns, this.name, where ? { where } : {}, call));
   }
 
   async delete(id: string): Promise<boolean> {
@@ -448,14 +419,12 @@ export class Storage {
    * baking domain types into the SDK.
    */
   get grants(): NamespaceSharing {
-    if (!this.#sharing) {
-      this.#sharing = new NamespaceSharing({
-        resource: "storage",
-        client: this.client,
-        local: this.localGrantStore(),
-        ownNs: () => this.client.appId,
-      });
-    }
+    this.#sharing ??= new NamespaceSharing({
+      resource: "storage",
+      client: this.client,
+      local: this.localGrantStore(),
+      ownNs: () => this.client.appId,
+    });
     return this.#sharing;
   }
 

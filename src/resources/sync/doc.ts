@@ -13,6 +13,7 @@
 // That is harmless for a CRDT; a strict log should pass `expectSeq`.
 import { base64ToBytes, bytesToBase64 } from "../../core/_internal/base64";
 import type { Core } from "../../core/core";
+import { emit } from "./emit";
 import type { Listener, LiveFrame, LiveSocket } from "./live";
 import type { DocRef, DocUpdateInfo, PresencePeer, SyncDocLoad } from "./types";
 
@@ -37,6 +38,14 @@ interface Pending {
 }
 
 let refCounter = 0;
+
+function decodeRead(res: ReadResponse): SyncDocLoad {
+  return {
+    snapshot: res.snapshot ? base64ToBytes(res.snapshot) : null,
+    updates: res.updates.map((u) => base64ToBytes(u.data)),
+    seq: res.seq,
+  };
+}
 
 export class SyncDoc {
   /** Highest seq delivered (or loaded) without a gap. */
@@ -90,11 +99,7 @@ export class SyncDoc {
     this.dropAhead();
     this.drain();
     this.syncPolling();
-    return {
-      snapshot: res.snapshot ? base64ToBytes(res.snapshot) : null,
-      updates: res.updates.map((u) => base64ToBytes(u.data)),
-      seq: res.seq,
-    };
+    return decodeRead(res);
   }
 
   /**
@@ -105,11 +110,7 @@ export class SyncDoc {
   async readFrom(after = 0): Promise<SyncDocLoad> {
     const res = await this.read(after);
     this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
-    return {
-      snapshot: res.snapshot ? base64ToBytes(res.snapshot) : null,
-      updates: res.updates.map((u) => base64ToBytes(u.data)),
-      seq: res.seq,
-    };
+    return decodeRead(res);
   }
 
   /** Remote updates (and, after falling behind a compaction, a snapshot) in seq order. */
@@ -269,11 +270,9 @@ export class SyncDoc {
 
   /** Read everything after `seq` over HTTP. Single-flighted. */
   catchUp(): Promise<void> {
-    if (!this.catchingUp) {
-      this.catchingUp = this.doCatchUp().finally(() => {
-        this.catchingUp = null;
-      });
-    }
+    this.catchingUp ??= this.doCatchUp().finally(() => {
+      this.catchingUp = null;
+    });
     return this.catchingUp;
   }
 
@@ -338,14 +337,14 @@ export class SyncDoc {
           this.pending.shift();
           this.ownSeq(p, res.seq);
         } catch (err) {
-          const status = (err as { status?: number }).status;
+          const e = err as Error & { status?: number; code?: unknown; body?: { code?: unknown } };
+          const status = e.status;
           if (status !== undefined && status < 500 && status !== 429) {
             this.pending.shift();
             // Same shape as a socket nack: `code` is the server's code (e.g. doc_seq_conflict).
-            const body = (err as { body?: { code?: unknown } }).body;
             p.reject(
-              Object.assign(new Error((err as Error).message), {
-                code: typeof body?.code === "string" ? body.code : (err as { code?: unknown }).code,
+              Object.assign(new Error(e.message), {
+                code: typeof e.body?.code === "string" ? e.body.code : e.code,
                 status,
                 cause: err,
               }),
@@ -385,28 +384,16 @@ export class SyncDoc {
   }
 
   private path(suffix: string): string {
-    const r = this.ref;
-    return `/api/v1/sync/${encodeURIComponent(this.workspaceId)}/docs/${encodeURIComponent(r.ns)}/${encodeURIComponent(r.collection)}/${encodeURIComponent(r.id)}${suffix}`;
+    const { ns, collection, id } = this.ref;
+    const doc = [ns, collection, id].map(encodeURIComponent).join("/");
+    return `/api/v1/sync/${encodeURIComponent(this.workspaceId)}/docs/${doc}${suffix}`;
   }
 
   private emitUpdate(data: Uint8Array, info: DocUpdateInfo): void {
-    for (const l of this.updateListeners) {
-      try {
-        l(data, info);
-      } catch {
-        // isolated
-      }
-    }
+    emit(this.updateListeners, data, info);
   }
 
   private emitPresence(): void {
-    const peers = this.presence();
-    for (const l of this.presenceListeners) {
-      try {
-        l(peers);
-      } catch {
-        // isolated
-      }
-    }
+    emit(this.presenceListeners, this.presence());
   }
 }

@@ -47,9 +47,11 @@ export function htmlToText(html: string, maxChars = 64_000): string {
   s = s.replace(/\n[ \t]+/g, "\n");
   s = s.replace(/[ \t]+\n/g, "\n");
   s = s.replace(/\n{3,}/g, "\n\n");
-  s = s.trim();
-  if (s.length > maxChars) {
-    return `${s.slice(0, maxChars)}\n\n[truncated at ${maxChars} characters]`;
-  }
-  return s;
+  return truncateText(s.trim(), maxChars);
+}
+
+export function truncateText(s: string, maxChars: number): string {
+  return s.length > maxChars
+    ? `${s.slice(0, maxChars)}\n\n[truncated at ${maxChars} characters]`
+    : s;
 }

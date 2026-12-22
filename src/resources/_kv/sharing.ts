@@ -80,6 +80,11 @@ function validateGrantee(g: NamespaceGrantee): NamespaceGrantee {
   throw subsystemError("invalid_input", 'grantee.type must be "app" or "agent"');
 }
 
+/** A grant handed out by the store: changing it does not change the stored one. */
+function copyOf(g: NamespaceGrant): NamespaceGrant {
+  return { ...g, grantee: { ...g.grantee } };
+}
+
 /**
  * In-memory grant table. MemoryBackend owns one; tests may share a backend
  * (and therefore its grants) across two SDK clients.
@@ -92,7 +97,7 @@ export class MemoryGrantStore {
   list(ns: string): NamespaceGrant[] {
     const out: NamespaceGrant[] = [];
     for (const g of this.byId.values()) {
-      if (g.ns === ns) out.push({ ...g, grantee: { ...g.grantee } });
+      if (g.ns === ns) out.push(copyOf(g));
     }
     out.sort((a, b) => a.createdAt - b.createdAt);
     return out;
@@ -100,7 +105,7 @@ export class MemoryGrantStore {
 
   get(id: string): NamespaceGrant | undefined {
     const g = this.byId.get(id);
-    return g ? { ...g, grantee: { ...g.grantee } } : undefined;
+    return g && copyOf(g);
   }
 
   upsert(ns: string, grantee: NamespaceGrantee, mode: NamespaceGrantMode): NamespaceGrant {
@@ -108,26 +113,13 @@ export class MemoryGrantStore {
     const key = `${ns}\0${granteeKey(g)}`;
     const now = Date.now();
     const existingId = this.byNsGrantee.get(key);
-    if (existingId) {
-      const prev = this.byId.get(existingId);
-      if (prev) {
-        const next: NamespaceGrant = { ...prev, mode, updatedAt: now, grantee: g };
-        this.byId.set(existingId, next);
-        return { ...next, grantee: { ...next.grantee } };
-      }
-    }
-    const id = nextGrantId();
-    const grant: NamespaceGrant = {
-      id,
-      ns,
-      grantee: g,
-      mode,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.byId.set(id, grant);
-    this.byNsGrantee.set(key, id);
-    return { ...grant, grantee: { ...grant.grantee } };
+    const prev = existingId ? this.byId.get(existingId) : undefined;
+    const grant: NamespaceGrant = prev
+      ? { ...prev, mode, updatedAt: now, grantee: g }
+      : { id: nextGrantId(), ns, grantee: g, mode, createdAt: now, updatedAt: now };
+    this.byId.set(grant.id, grant);
+    this.byNsGrantee.set(key, grant.id);
+    return copyOf(grant);
   }
 
   delete(id: string): boolean {
@@ -157,11 +149,9 @@ export function namespaceAccess(
 ): boolean {
   const own = (caller.appId || "").trim();
   if (own && ns === own) return true;
-  for (const g of store.list(ns)) {
-    if (!granteeMatches(g.grantee, caller)) continue;
-    if (mode === "read" || g.mode === "readwrite") return true;
-  }
-  return false;
+  return store
+    .list(ns)
+    .some((g) => granteeMatches(g.grantee, caller) && (mode === "read" || g.mode === "readwrite"));
 }
 
 function granteeMatches(grantee: NamespaceGrantee, caller: SharingCaller): boolean {

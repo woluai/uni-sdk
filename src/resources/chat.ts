@@ -2,6 +2,8 @@ import { createSSEStream } from "../core/_internal/sse-stream";
 import type { UnifiedStream } from "../core/_internal/stream";
 import type { Core, RequestOptions } from "../core/core";
 import { UnifiedAIError } from "../core/errors";
+import { generationPost, streamUsage } from "./_internal/generation";
+import { withSignal } from "./_internal/request";
 
 // ── Request types (OpenAI chat.completions, mirrored from unified-api) ─────────
 
@@ -228,11 +230,7 @@ export class ChatCompletions {
     if (params.stream) {
       return this.createStream(params as ChatCompletionCreateParams & { stream: true }, options);
     }
-    const req: RequestOptions = {
-      method: "POST",
-      body: { ...params, compression: params.compression ?? this.client.defaultCompression },
-    };
-    if (options.signal) req.signal = options.signal;
+    const req: RequestOptions = withSignal(generationPost(this.client, params), options.signal);
     if (options.headers) req.headers = options.headers;
     return this.client.request<ChatCompletionResponse>("/api/v1/chat/completions", req);
   }
@@ -263,11 +261,7 @@ export class ChatCompletions {
       usage: (chunk) => {
         const u = chunk.usage;
         if (!u) return null;
-        return {
-          input_tokens: u.prompt_tokens ?? 0,
-          output_tokens: u.completion_tokens ?? 0,
-          total_tokens: u.total_tokens ?? (u.prompt_tokens ?? 0) + (u.completion_tokens ?? 0),
-        };
+        return streamUsage(u.prompt_tokens, u.completion_tokens, u.total_tokens);
       },
     });
   }

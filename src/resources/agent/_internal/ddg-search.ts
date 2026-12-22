@@ -33,8 +33,8 @@ export function parseDdgHtml(html: string, maxResults: number): SearchHit[] {
   // Each organic result is typically a <div class="result ..."> block.
   // Match result links: <a class="result__a" href="...">title</a>
   const linkRe = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  let match: RegExpExecArray | null = linkRe.exec(html);
-  while (match !== null && hits.length < maxResults) {
+  for (const match of html.matchAll(linkRe)) {
+    if (hits.length >= maxResults) break;
     let href = decodeBasicEntities(match[1] ?? "");
     const title = stripTags(match[2] ?? "");
     // DDG sometimes wraps redirects: //duckduckgo.com/l/?uddg=<encoded>&...
@@ -46,10 +46,7 @@ export function parseDdgHtml(html: string, maxResults: number): SearchHit[] {
     } catch {
       // keep raw href
     }
-    if (!href || !title) {
-      match = linkRe.exec(html);
-      continue;
-    }
+    if (!href || !title) continue;
     // Snippet: look ahead a short window for result__snippet
     const window = html.slice(match.index, match.index + 2500);
     const snipMatch = /class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|td|div)/i.exec(
@@ -57,7 +54,6 @@ export function parseDdgHtml(html: string, maxResults: number): SearchHit[] {
     );
     const snippet = snipMatch ? stripTags(snipMatch[1] ?? "") : "";
     hits.push({ title, url: href, snippet });
-    match = linkRe.exec(html);
   }
   return hits;
 }

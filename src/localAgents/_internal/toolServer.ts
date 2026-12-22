@@ -24,6 +24,11 @@ export interface McpCallResult {
   isError: boolean;
 }
 
+/** A failed `CallToolResult` carrying `message`. */
+export function errorResult(message: string): McpCallResult {
+  return { content: [{ type: "text", text: message }], isError: true };
+}
+
 /** Deterministic JSON — object keys sorted recursively, array order preserved. */
 export function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -78,21 +83,13 @@ export function createToolServer(tools: ToolSpec[] | undefined, signal: AbortSig
 
   async function execute(name: string, args: unknown): Promise<McpCallResult> {
     const spec = tools?.find((t) => t.definition.function.name === name);
-    if (!spec) {
-      return {
-        content: [{ type: "text", text: `tool "${name}" is not available` }],
-        isError: true,
-      };
-    }
+    if (!spec) return errorResult(`tool "${name}" is not available`);
     const input = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
     try {
       const result = await spec.execute(input, signal);
       return { content: [{ type: "text", text: result.content }], isError: !!result.isError };
     } catch (err) {
-      return {
-        content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
-        isError: true,
-      };
+      return errorResult(err instanceof Error ? err.message : String(err));
     }
   }
 

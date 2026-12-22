@@ -88,9 +88,7 @@ export function isIdempotent(method: string, explicit: boolean | undefined): boo
  * on `isIdempotent()`, and handles 429 on its own path. See the module header.
  */
 export function isRetryableStatus(status: number): boolean {
-  if (status === 408 || status === 429) return true;
-  if (status >= 500 && status < 600) return true;
-  return false;
+  return status === 408 || status === 429 || (status >= 500 && status < 600);
 }
 
 /**
@@ -171,20 +169,15 @@ export function delay(ms: number, signal?: AbortSignal): Promise<void> {
       resolve();
       return;
     }
-    let onAbort: (() => void) | undefined;
-    const t = setTimeout(() => {
+    const done = () => {
+      clearTimeout(t);
       // Detach the abort listener so a long-lived signal reused across
       // many requests doesn't accumulate dead listeners (V8 warns past 10).
-      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      signal?.removeEventListener("abort", done);
       resolve();
-    }, ms);
-    if (signal) {
-      onAbort = () => {
-        clearTimeout(t);
-        resolve();
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
+    };
+    const t = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
   });
 }
 

@@ -117,24 +117,36 @@ export function claudeCodeModelName(alias: string): string {
   return CLAUDE_MODELS.find((m) => m.alias === alias)?.name ?? `Claude ${alias}`;
 }
 
-// What Claude Code itself assumes for an unrecognized model; only gates
-// client-side history folding, since the CLI manages its own context window.
-const CLAUDE_CODE_CONTEXT_SIZE = 200_000;
-// Cursor manages its context server-side; same caveat.
-const CURSOR_CONTEXT_SIZE = 200_000;
+// What Claude Code itself assumes for an unrecognized model, and the same for
+// Cursor; only gates client-side history folding, since both CLIs manage their
+// own context window.
+const CONTEXT_SIZE = 200_000;
+
+/** The fields every listed row of one provider shares. */
+function catalogRow(
+  prefix: string,
+  slug: string,
+  name: string,
+  author: string,
+  ownedBy: string,
+): LocalAgentModel {
+  return {
+    id: `${prefix}${slug}`,
+    "model-id": `${prefix}${slug}`,
+    name,
+    author,
+    type: "text",
+    owned_by: ownedBy,
+    context_size: CONTEXT_SIZE,
+  };
+}
 
 function claudeCodeModels(): LocalAgentModel[] {
   return CLAUDE_MODELS.map((m) => ({
-    id: `${CLAUDE_CODE_MODEL_PREFIX}${m.alias}`,
-    "model-id": `${CLAUDE_CODE_MODEL_PREFIX}${m.alias}`,
-    name: m.name,
     // `author` is the picker's group label AND what the SDK keys the brand logo
     // off (SLUG_ALIASES in resources/logos.ts maps both "Claude Code" and
     // "claude-code" onto claude.svg) — renaming either drops the neutral mark.
-    author: "Claude Code",
-    type: "text",
-    owned_by: "claude-code",
-    context_size: CLAUDE_CODE_CONTEXT_SIZE,
+    ...catalogRow(CLAUDE_CODE_MODEL_PREFIX, m.alias, m.name, "Claude Code", "claude-code"),
     // No `variants`: effort is a request-time flag here, not a sibling model.
     ...(m.effort ? { efforts: CLAUDE_EFFORTS } : {}),
   }));
@@ -229,13 +241,13 @@ async function cursorModels(pref?: LocalAgentSourcePref): Promise<LocalAgentMode
   // one canonical, latest entry per family.
   const ordered = pickLatestPerFamily(await listCursorModels(pref));
   return ordered.map((m) => ({
-    id: `${CURSOR_MODEL_PREFIX}${m.id}`,
-    "model-id": `${CURSOR_MODEL_PREFIX}${m.id}`,
-    name: m.id === "auto" ? "Cursor Agent" : m.name,
-    author: "Cursor",
-    type: "text",
-    owned_by: "cursor",
-    context_size: CURSOR_CONTEXT_SIZE,
+    ...catalogRow(
+      CURSOR_MODEL_PREFIX,
+      m.id,
+      m.id === "auto" ? "Cursor Agent" : m.name,
+      "Cursor",
+      "cursor",
+    ),
     // Effort levels and modes are sibling CLI ids: a selection swaps the model
     // sent, resolved through the `variants` matrix.
     ...(m.efforts

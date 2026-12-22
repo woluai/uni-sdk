@@ -1,5 +1,6 @@
-import type { Core, RequestOptions } from "../core/core";
+import type { Core } from "../core/core";
 import { UnifiedError } from "../core/errors";
+import { withSignal } from "./_internal/request";
 
 export interface MeUser {
   readonly id: string;
@@ -58,9 +59,10 @@ export class Users {
    * `email` may be `null` when the provider didn't supply one.
    */
   me(options: GetMeOptions = {}): Promise<MeResponse> {
-    const req: RequestOptions = { method: "GET" };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<MeResponse>("/api/v1/me", req);
+    return this.client.request<MeResponse>(
+      "/api/v1/me",
+      withSignal({ method: "GET" }, options.signal),
+    );
   }
 
   /**
@@ -71,9 +73,10 @@ export class Users {
    * "not_found"`) for an unknown id.
    */
   get(id: string, options: GetUserOptions = {}): Promise<PublicUserResponse> {
-    const req: RequestOptions = { method: "GET" };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<PublicUserResponse>(`/api/v1/users/${encodeURIComponent(id)}`, req);
+    return this.client.request<PublicUserResponse>(
+      `/api/v1/users/${encodeURIComponent(id)}`,
+      withSignal({ method: "GET" }, options.signal),
+    );
   }
 
   /**
@@ -100,8 +103,9 @@ export class Users {
         `users.list accepts at most ${MAX_LIST_IDS} ids, got ${deduped.length}`,
       );
     }
-    const req: RequestOptions = { method: "GET", query: { ids: deduped.join(",") } };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<PublicUsersResponse>("/api/v1/users", req);
+    return this.client.request<PublicUsersResponse>(
+      "/api/v1/users",
+      withSignal({ method: "GET", query: { ids: deduped.join(",") } }, options.signal),
+    );
   }
 }

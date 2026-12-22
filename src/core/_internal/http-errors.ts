@@ -7,7 +7,18 @@
 const MAX_ERROR_BODY_CHARS = 400;
 
 function clip(s: string): string {
-  return s.length > MAX_ERROR_BODY_CHARS ? s.slice(0, MAX_ERROR_BODY_CHARS) : s;
+  return s.slice(0, MAX_ERROR_BODY_CHARS);
+}
+
+/** The non-empty `key` strings of a list of error objects, joined and clipped. */
+function joinedMessages(list: unknown, key: string): string | undefined {
+  if (!Array.isArray(list)) return undefined;
+  const msgs = list
+    .map((item) =>
+      item && typeof item === "object" ? (item as Record<string, unknown>)[key] : undefined,
+    )
+    .filter((m): m is string => typeof m === "string" && m.length > 0);
+  return msgs.length > 0 ? clip(msgs.join("; ")) : undefined;
 }
 
 export function formatBody(body: unknown): string {
@@ -50,22 +61,7 @@ export function extractServerMessage(body: unknown): string | undefined {
 
   const detail = obj.detail;
   if (typeof detail === "string" && detail) return clip(detail);
-  if (Array.isArray(detail) && detail.length > 0) {
-    const msgs = detail
-      .map((d) => (d && typeof d === "object" ? (d as Record<string, unknown>).msg : undefined))
-      .filter((m): m is string => typeof m === "string" && m.length > 0);
-    if (msgs.length > 0) return clip(msgs.join("; "));
-  }
-
-  const errors = obj.errors;
-  if (Array.isArray(errors) && errors.length > 0) {
-    const msgs = errors
-      .map((e) => (e && typeof e === "object" ? (e as Record<string, unknown>).message : undefined))
-      .filter((m): m is string => typeof m === "string" && m.length > 0);
-    if (msgs.length > 0) return clip(msgs.join("; "));
-  }
-
-  return undefined;
+  return joinedMessages(detail, "msg") ?? joinedMessages(obj.errors, "message");
 }
 
 export function httpErrorMessage(

@@ -110,10 +110,8 @@ export function createSSEStream<TEvent, TStream extends UnifiedStream<TEvent>>(
       throw new StreamInterruptedError(err);
     }
   })();
-  const StreamClass = (config.streamClass ?? UnifiedStream) as new (
-    source: AsyncGenerator<TEvent, void, void>,
-    controller: AbortController,
-    extractor?: StreamUsageExtractor<TEvent>,
-  ) => TStream;
+  const StreamClass = (config.streamClass ?? UnifiedStream) as NonNullable<
+    SSEStreamConfig<TEvent, TStream>["streamClass"]
+  >;
   return new StreamClass(iter, controller, config.usage);
 }

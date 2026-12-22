@@ -1,5 +1,5 @@
 import { base64ToBytes } from "../core/_internal/base64";
-import type { Core, RequestOptions, UploadProgressListener } from "../core/core";
+import type { Core, UploadProgressListener } from "../core/core";
 import { UnifiedError } from "../core/errors";
 import {
   CHUNKED_UPLOAD_THRESHOLD,
@@ -7,7 +7,8 @@ import {
   performChunkedUpload,
 } from "./_internal/chunkedUpload";
 import { parseContentDispositionFilename } from "./_internal/contentDisposition";
-import { sniffMime } from "./_internal/mime";
+import { filenameOf, isBlobLike, sniffMime } from "./_internal/mime";
+import { withSignal } from "./_internal/request";
 
 export type { UploadProgressEvent, UploadProgressListener } from "../core/core";
 export type { ChunkedUploadPersist } from "./_internal/chunkedUpload";
@@ -152,38 +153,40 @@ interface NormalisedUpload {
   filename: string;
 }
 
-function rejectDiscriminatedObject(source: object): never {
-  // Hand back the same targeted errors as helpers.ts so callers who mistakenly
-  // pass a multimodal-helper-shaped source get a useful hint instead of the
-  // generic "unsupported" catch-all.
+const UNSUPPORTED_SOURCE =
+  "unsupported file source; expected Blob/File/Buffer/Uint8Array/ArrayBuffer or a base64 data URL";
+
+// The multimodal-helper source shapes (see helpers.ts), each with its own hint.
+const HELPER_SHAPES = {
+  fileId:
+    "files.upload does not accept `{ fileId }` — a fileId is the OUTPUT of upload. Pass it directly to images.edit / responses.create / chat.completions.create instead.",
+  url: "files.upload does not accept `{ url }` — hosted URLs cannot be re-uploaded. Fetch the bytes yourself (`await (await fetch(url)).blob()`) and pass the Blob.",
+  data: "files.upload does not accept `{ data, mimeType }` — pass a base64 data URL string (`data:<mime>;base64,<payload>`) or decode the bytes yourself.",
+} as const;
+
+/** Targeted errors for callers who pass a multimodal-helper-shaped source. */
+function rejectHelperShape(source: object): void {
   const s = source as { fileId?: unknown; url?: unknown; data?: unknown };
-  const hits: string[] = [];
-  if (typeof s.fileId === "string") hits.push("fileId");
-  if (typeof s.url === "string") hits.push("url");
-  if (typeof s.data === "string") hits.push("data");
+  const hits = (["fileId", "url", "data"] as const).filter((key) => typeof s[key] === "string");
   if (hits.length > 1) {
     throw inputError(
       `files.upload source has overlapping transports (${hits.join(", ")}); pass a single Blob/Buffer/Uint8Array/ArrayBuffer or base64 data URL`,
     );
   }
-  if (typeof s.fileId === "string") {
-    throw inputError(
-      "files.upload does not accept `{ fileId }` — a fileId is the OUTPUT of upload. Pass it directly to images.edit / responses.create / chat.completions.create instead.",
-    );
-  }
-  if (typeof s.url === "string") {
-    throw inputError(
-      "files.upload does not accept `{ url }` — hosted URLs cannot be re-uploaded. Fetch the bytes yourself (`await (await fetch(url)).blob()`) and pass the Blob.",
-    );
-  }
-  if (typeof s.data === "string") {
-    throw inputError(
-      "files.upload does not accept `{ data, mimeType }` — pass a base64 data URL string (`data:<mime>;base64,<payload>`) or decode the bytes yourself.",
-    );
-  }
-  throw inputError(
-    "unsupported file source; expected Blob/File/Buffer/Uint8Array/ArrayBuffer or a base64 data URL",
-  );
+  const [hit] = hits;
+  if (hit) throw inputError(HELPER_SHAPES[hit]);
+}
+
+/** Pairs the blob with its filename: explicit override → source name → mime-based default. */
+function named(
+  blob: Blob,
+  mime: string,
+  opts: FileUploadOptions,
+  sourceName?: string,
+): NormalisedUpload {
+  // `||` (not `??`) so an empty-string filename still falls back — some
+  // browser File sources (clipboard, synthesised Blobs) produce `name === ""`.
+  return { blob, filename: opts.filename || sourceName || defaultFilenameFor(mime) };
 }
 
 async function normalise(
@@ -200,18 +203,13 @@ async function normalise(
     const comma = source.indexOf(",");
     if (comma < 0) throw inputError("malformed data URL (missing comma)");
     const meta = source.slice(5, comma);
-    const payload = source.slice(comma + 1);
     if (!/;base64(?:;|$)/i.test(meta)) {
       throw inputError("data URL must be base64-encoded (data:<mime>;base64,<payload>)");
     }
-    const mimeFromUrl = meta.split(";")[0] || undefined;
-    const bytes = base64ToBytes(payload);
+    const bytes = base64ToBytes(source.slice(comma + 1));
     // Prefer explicit override → declared mime → magic-byte sniff → default.
-    const mime = opts.contentType || mimeFromUrl || sniffMime(bytes) || DEFAULT_CT;
-    return {
-      blob: new Blob([bytes as BlobPart], { type: mime }),
-      filename: opts.filename || defaultFilenameFor(mime),
-    };
+    const mime = opts.contentType || meta.split(";")[0] || sniffMime(bytes) || DEFAULT_CT;
+    return named(new Blob([bytes as BlobPart], { type: mime }), mime, opts);
   }
 
   // Reject fetch Response/Request explicitly — both expose `arrayBuffer()` and
@@ -228,21 +226,10 @@ async function normalise(
     );
   }
 
-  if (source instanceof Uint8Array) {
-    const mime = opts.contentType || sniffMime(source) || DEFAULT_CT;
-    return {
-      blob: new Blob([source as BlobPart], { type: mime }),
-      filename: opts.filename || defaultFilenameFor(mime),
-    };
-  }
-
-  if (source instanceof ArrayBuffer) {
-    const view = new Uint8Array(source);
+  if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
+    const view = source instanceof Uint8Array ? source : new Uint8Array(source);
     const mime = opts.contentType || sniffMime(view) || DEFAULT_CT;
-    return {
-      blob: new Blob([source], { type: mime }),
-      filename: opts.filename || defaultFilenameFor(mime),
-    };
+    return named(new Blob([source as BlobPart], { type: mime }), mime, opts);
   }
 
   if (typeof Blob !== "undefined" && source instanceof Blob) {
@@ -250,70 +237,62 @@ async function normalise(
     // `||` (not `??`): an empty string from `source.type` must fall through to
     // the sniff/default, otherwise we'd send Content-Type: "" which the
     // image-only backend rejects with 400.
-    let mime = opts.contentType || sourceType || "";
+    let mime = opts.contentType || sourceType;
+    let blob = source;
     if (!mime) {
       // Sniff bytes when the Blob lacks a declared type (clipboard / drag-drop
       // sources often have type === "").
       const bytes = new Uint8Array(await source.arrayBuffer());
       mime = sniffMime(bytes) || DEFAULT_CT;
-      const sourceName = (source as Blob & { name?: unknown }).name;
-      const filename =
-        opts.filename ||
-        (typeof sourceName === "string" && sourceName ? sourceName : defaultFilenameFor(mime));
-      return { blob: new Blob([bytes as BlobPart], { type: mime }), filename };
+      blob = new Blob([bytes as BlobPart], { type: mime });
+    } else if (mime !== sourceType) {
+      blob = new Blob([source], { type: mime });
     }
-    const sourceName = (source as Blob & { name?: unknown }).name;
-    const filename =
-      opts.filename ||
-      (typeof sourceName === "string" && sourceName ? sourceName : defaultFilenameFor(mime));
-    const blob = mime === sourceType ? source : new Blob([source], { type: mime });
-    return { blob, filename };
-  }
-
-  // Discriminated-object sources first: a multimodal-helper-shaped object
-  // (`{ fileId }`, `{ url }`, `{ data, mimeType }`) gets a targeted error
-  // before the loose cross-realm duck-type below could mistake it for a
-  // Blob-like (e.g. `{ fileId, arrayBuffer, size: 0 }`).
-  if (typeof source === "object" && source !== null) {
-    const s = source as { fileId?: unknown; url?: unknown; data?: unknown };
-    if (typeof s.fileId === "string" || typeof s.url === "string" || typeof s.data === "string") {
-      rejectDiscriminatedObject(source);
-    }
-  }
-
-  // Cross-realm Blob — duck-type the Blob shape (arrayBuffer + numeric size).
-  // Loose by design so minimal Blob-likes from streaming polyfills (which may
-  // omit `slice`) still upload; the discriminator above is what guards against
-  // the multimodal-helper shapes.
-  if (
-    typeof source === "object" &&
-    source !== null &&
-    typeof (source as { arrayBuffer?: unknown }).arrayBuffer === "function" &&
-    typeof (source as { size?: unknown }).size === "number"
-  ) {
-    const s = source as {
-      arrayBuffer: () => Promise<ArrayBuffer>;
-      type?: unknown;
-      name?: unknown;
-    };
-    const buf = await s.arrayBuffer();
-    const view = new Uint8Array(buf);
-    const sourceType = typeof s.type === "string" ? s.type : "";
-    const mime = opts.contentType || sourceType || sniffMime(view) || DEFAULT_CT;
-    const sourceName = typeof s.name === "string" ? s.name : "";
-    return {
-      blob: new Blob([buf], { type: mime }),
-      filename: opts.filename || sourceName || defaultFilenameFor(mime),
-    };
+    return named(blob, mime, opts, filenameOf(source));
   }
 
   if (typeof source === "object" && source !== null) {
-    rejectDiscriminatedObject(source);
+    // Discriminated-object sources first: a multimodal-helper-shaped object
+    // (`{ fileId }`, `{ url }`, `{ data, mimeType }`) gets a targeted error
+    // before the loose cross-realm duck-type below could mistake it for a
+    // Blob-like (e.g. `{ fileId, arrayBuffer, size: 0 }`).
+    rejectHelperShape(source);
+    // Cross-realm Blob — duck-type the Blob shape (arrayBuffer + numeric size).
+    // Loose by design so minimal Blob-likes from streaming polyfills (which may
+    // omit `slice`) still upload; the discriminator above is what guards against
+    // the multimodal-helper shapes.
+    if (isBlobLike(source)) {
+      const s = source as { type?: unknown };
+      const buf = await source.arrayBuffer();
+      const sourceType = typeof s.type === "string" ? s.type : "";
+      const mime = opts.contentType || sourceType || sniffMime(new Uint8Array(buf)) || DEFAULT_CT;
+      return named(new Blob([buf], { type: mime }), mime, opts, filenameOf(source));
+    }
   }
 
-  throw inputError(
-    "unsupported file source; expected Blob/File/Buffer/Uint8Array/ArrayBuffer or a base64 data URL",
-  );
+  throw inputError(UNSUPPORTED_SOURCE);
+}
+
+function throwIfAborted(signal: AbortSignal | undefined, method: "upload" | "create"): void {
+  if (signal?.aborted) {
+    throw new UnifiedError("aborted", `files.${method} aborted before request was sent`);
+  }
+}
+
+function filePath(method: "retrieve" | "del" | "content", id: string): string {
+  if (!id) throw new UnifiedError("invalid_input", `files.${method} requires a non-empty id`);
+  return `/api/v1/files/${encodeURIComponent(id)}`;
+}
+
+function postForm<T>(
+  core: Core,
+  path: string,
+  form: FormData,
+  options: FileUploadOptions,
+): Promise<T> {
+  const req = withSignal({ method: "POST", body: form }, options.signal);
+  if (options.onProgress) req.onUploadProgress = options.onProgress;
+  return core.request<T>(path, req);
 }
 
 /**
@@ -350,21 +329,12 @@ export class Files {
   ): Promise<FileUploadResponse> {
     // Honor a pre-aborted signal before doing any work (especially before
     // potentially-large arrayBuffer() copies in normalise()).
-    if (options.signal?.aborted) {
-      throw new UnifiedError("aborted", "files.upload aborted before request was sent");
-    }
+    throwIfAborted(options.signal, "upload");
     const { blob, filename } = await normalise(source, options);
-    if (options.signal?.aborted) {
-      throw new UnifiedError("aborted", "files.upload aborted before request was sent");
-    }
+    throwIfAborted(options.signal, "upload");
     const form = new FormData();
-    // `||` (not `??`) so an empty-string filename still falls back — some
-    // browser File sources (clipboard, synthesised Blobs) produce `name === ""`.
-    form.append("file", blob, filename || defaultFilenameFor(blob.type));
-    const req: RequestOptions = { method: "POST", body: form };
-    if (options.signal) req.signal = options.signal;
-    if (options.onProgress) req.onUploadProgress = options.onProgress;
-    return this.client.request<FileUploadResponse>("/api/v1/images/uploads", req);
+    form.append("file", blob, filename);
+    return postForm<FileUploadResponse>(this.client, "/api/v1/images/uploads", form, options);
   }
 
   /**
@@ -375,13 +345,9 @@ export class Files {
    * call `upload()` instead if you need an `image_url` for `images.edit`.
    */
   async create(source: FileUploadSource, options: FileCreateOptions = {}): Promise<FileObject> {
-    if (options.signal?.aborted) {
-      throw new UnifiedError("aborted", "files.create aborted before request was sent");
-    }
+    throwIfAborted(options.signal, "create");
     const { blob, filename } = await normalise(source, options);
-    if (options.signal?.aborted) {
-      throw new UnifiedError("aborted", "files.create aborted before request was sent");
-    }
+    throwIfAborted(options.signal, "create");
 
     // Resumable path. Triggered above the threshold OR when the caller is
     // explicitly resuming a prior session. Mime type is required by the
@@ -392,40 +358,36 @@ export class Files {
     if (options.resumeFrom || blob.size > threshold) {
       return performChunkedUpload(this.client, {
         blob,
-        filename: filename || defaultFilenameFor(blob.type),
-        mimeType: blob.type || "application/octet-stream",
-        ...(options.purpose !== undefined && { purpose: options.purpose }),
-        ...(options.resumeFrom !== undefined && { resumeFrom: options.resumeFrom }),
-        ...(options.onProgress !== undefined && { onProgress: options.onProgress }),
-        ...(options.onPersistUploadId !== undefined && {
-          onPersistUploadId: options.onPersistUploadId,
-        }),
-        ...(options.signal !== undefined && { signal: options.signal }),
+        filename,
+        mimeType: blob.type || DEFAULT_CT,
+        purpose: options.purpose,
+        resumeFrom: options.resumeFrom,
+        onProgress: options.onProgress,
+        onPersistUploadId: options.onPersistUploadId,
+        signal: options.signal,
       });
     }
 
     const form = new FormData();
-    form.append("file", blob, filename || defaultFilenameFor(blob.type));
+    form.append("file", blob, filename);
     if (options.purpose) form.append("purpose", options.purpose);
-    const req: RequestOptions = { method: "POST", body: form };
-    if (options.signal) req.signal = options.signal;
-    if (options.onProgress) req.onUploadProgress = options.onProgress;
-    return this.client.request<FileObject>("/api/v1/files", req);
+    return postForm<FileObject>(this.client, "/api/v1/files", form, options);
   }
 
   /** List files owned by the authenticated user, newest first. */
   async list(options: FileRequestOptions = {}): Promise<FileListResponse> {
-    const req: RequestOptions = { method: "GET" };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<FileListResponse>("/api/v1/files", req);
+    return this.client.request<FileListResponse>(
+      "/api/v1/files",
+      withSignal({ method: "GET" }, options.signal),
+    );
   }
 
   /** Fetch metadata for a single file. Throws if the file does not exist or is owned by another user. */
   async retrieve(id: string, options: FileRequestOptions = {}): Promise<FileObject> {
-    if (!id) throw new UnifiedError("invalid_input", "files.retrieve requires a non-empty id");
-    const req: RequestOptions = { method: "GET" };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<FileObject>(`/api/v1/files/${encodeURIComponent(id)}`, req);
+    return this.client.request<FileObject>(
+      filePath("retrieve", id),
+      withSignal({ method: "GET" }, options.signal),
+    );
   }
 
   /**
@@ -437,10 +399,10 @@ export class Files {
    * OpenAI-compatible SDKs.
    */
   async del(id: string, options: FileRequestOptions = {}): Promise<FileDeleteResponse> {
-    if (!id) throw new UnifiedError("invalid_input", "files.del requires a non-empty id");
-    const req: RequestOptions = { method: "DELETE" };
-    if (options.signal) req.signal = options.signal;
-    return this.client.request<FileDeleteResponse>(`/api/v1/files/${encodeURIComponent(id)}`, req);
+    return this.client.request<FileDeleteResponse>(
+      filePath("del", id),
+      withSignal({ method: "DELETE" }, options.signal),
+    );
   }
 
   /**
@@ -449,15 +411,11 @@ export class Files {
    * by `retrieve(id).mime_type`); `filename` mirrors `retrieve(id).filename`.
    */
   async content(id: string, options: FileRequestOptions = {}): Promise<FileContent> {
-    if (!id) throw new UnifiedError("invalid_input", "files.content requires a non-empty id");
-    const req: RequestOptions = { method: "GET" };
-    if (options.signal) req.signal = options.signal;
     const { bytes, contentType, headers } = await this.client.requestBinary(
-      `/api/v1/files/${encodeURIComponent(id)}/content`,
-      req,
+      `${filePath("content", id)}/content`,
+      withSignal({ method: "GET" }, options.signal),
     );
-    const cd = headers["content-disposition"];
-    const filename = parseContentDispositionFilename(cd);
+    const filename = parseContentDispositionFilename(headers["content-disposition"]);
     return filename ? { bytes, contentType, filename } : { bytes, contentType };
   }
 }

@@ -18,12 +18,12 @@ export interface ChunkedUploadOptions {
     blob: Blob;
     filename: string;
     mimeType: string;
-    purpose?: string;
+    purpose?: string | undefined;
     /** Existing session id from a prior interrupted upload. Skip init when set. */
-    resumeFrom?: string;
-    onProgress?: UploadProgressListener;
-    onPersistUploadId?: ChunkedUploadPersist;
-    signal?: AbortSignal;
+    resumeFrom?: string | undefined;
+    onProgress?: UploadProgressListener | undefined;
+    onPersistUploadId?: ChunkedUploadPersist | undefined;
+    signal?: AbortSignal | undefined;
 }
 /**
  * Drive a chunked upload to completion. Handles init/resume, per-chunk retry,

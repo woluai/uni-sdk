@@ -35,16 +35,16 @@ function matchKind(haystackLower, term) {
   let idx = haystackLower.indexOf(term);
   if (idx === -1)
     return "none";
-  let sawMid = false;
   while (idx !== -1) {
-    const isBoundary = idx === 0 || BOUNDARY_BEFORE.test(haystackLower[idx - 1]);
-    if (isBoundary)
+    if (idx === 0 || BOUNDARY_BEFORE.test(haystackLower[idx - 1]))
       return "boundary";
-    sawMid = true;
     idx = haystackLower.indexOf(term, idx + 1);
   }
-  return sawMid ? "mid" : "none";
+  return "mid";
 }
+var TITLE_WEIGHT = { boundary: 3, mid: 1.5, none: 0 };
+var SECONDARY_WEIGHT = { boundary: 1, mid: 0.5, none: 0 };
+var BODY_WEIGHT = { boundary: 0.75, mid: 0.25, none: 0 };
 function scoreFields(fields, terms, query) {
   const titleLower = fields.title.toLowerCase();
   const secondaryLower = (fields.secondary || "").toLowerCase();
@@ -53,22 +53,9 @@ function scoreFields(fields, terms, query) {
   let allInTitle = terms.length > 0;
   for (const term of terms) {
     const titleMatch = matchKind(titleLower, term);
-    if (titleMatch === "boundary")
-      score += 3;
-    else if (titleMatch === "mid")
-      score += 1.5;
-    else
+    if (titleMatch === "none")
       allInTitle = false;
-    const secondaryMatch = matchKind(secondaryLower, term);
-    if (secondaryMatch === "boundary")
-      score += 1;
-    else if (secondaryMatch === "mid")
-      score += 0.5;
-    const bodyMatch = matchKind(bodyLower, term);
-    if (bodyMatch === "boundary")
-      score += 0.75;
-    else if (bodyMatch === "mid")
-      score += 0.25;
+    score += TITLE_WEIGHT[titleMatch] + SECONDARY_WEIGHT[matchKind(secondaryLower, term)] + BODY_WEIGHT[matchKind(bodyLower, term)];
   }
   if (allInTitle)
     score += 2;
@@ -78,9 +65,7 @@ function scoreFields(fields, terms, query) {
 }
 var HINTS_FLOOR = 0.1;
 function isHinted(id, hintIds, appId) {
-  if (!hintIds || hintIds.length === 0)
-    return false;
-  return hintIds.includes(id) || hintIds.includes(`${appId}:${id}`);
+  return !!hintIds && (hintIds.includes(id) || hintIds.includes(`${appId}:${id}`));
 }
 async function queryBySearchText(collection, text, limit) {
   if (!collection)
@@ -102,9 +87,7 @@ function createLatchedFallback(label, fn) {
       disabled = false;
     },
     async run(query, limit, signal) {
-      if (disabled)
-        return [];
-      if (signal?.aborted)
+      if (disabled || signal?.aborted)
         return [];
       try {
         return await fn(query, limit);
@@ -260,5 +243,5 @@ export {
   truncateOnWord
 };
 
-//# debugId=A6604E835444400664756E2164756E21
+//# debugId=A8888F4DFBB7F09E64756E2164756E21
 //# sourceMappingURL=index.js.map

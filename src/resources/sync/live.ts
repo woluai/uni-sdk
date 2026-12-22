@@ -13,6 +13,7 @@ import type { Core } from "../../core/core";
 // Cloud Run instance billing. Reconnects with backoff. With no WebSocket at
 // all, `connected` stays false and callers fall back to HTTP polling.
 import { localAgentsConfig } from "../../localAgents/config";
+import { emit } from "./emit";
 
 export const HIDDEN_CLOSE_MS = 60_000;
 const BACKOFF_MIN_MS = 1000;
@@ -74,11 +75,6 @@ export class LiveSocket {
     return this.clientId !== null;
   }
 
-  /** Whether a socket can exist here at all (false → poll over HTTP). */
-  get supported(): boolean {
-    return this.WS !== undefined;
-  }
-
   /** Keep the socket open. Returns the release function. */
   retain(): () => void {
     this.holders += 1;
@@ -136,14 +132,7 @@ export class LiveSocket {
    * update this one stored.
    */
   echo(frame: LiveFrame, from: Listener): void {
-    for (const l of this.listeners) {
-      if (l === from) continue;
-      try {
-        l(frame);
-      } catch {
-        // isolated
-      }
-    }
+    for (const l of this.listeners) if (l !== from) emit([l], frame);
   }
 
   /** Send when connected; false means the caller should use HTTP instead. */
@@ -202,23 +191,17 @@ export class LiveSocket {
         this.clientId = String(frame.clientId);
         this.backoff = BACKOFF_MIN_MS;
         for (const j of this.joins.values()) this.send({ type: "join", doc: j.doc });
-        this.emitConnection(true);
+        emit(this.connectListeners, true);
         return;
       }
-      for (const l of this.listeners) {
-        try {
-          l(frame);
-        } catch {
-          // One bad listener must not starve the others.
-        }
-      }
+      emit(this.listeners, frame);
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
       this.ws = null;
       const was = this.connected;
       this.clientId = null;
-      if (was) this.emitConnection(false);
+      if (was) emit(this.connectListeners, false);
       this.scheduleRetry();
     };
   }
@@ -246,16 +229,6 @@ export class LiveSocket {
     } catch {
       // already closed
     }
-    if (was) this.emitConnection(false);
-  }
-
-  private emitConnection(connected: boolean): void {
-    for (const l of this.connectListeners) {
-      try {
-        l(connected);
-      } catch {
-        // isolated
-      }
-    }
+    if (was) emit(this.connectListeners, false);
   }
 }

@@ -7,7 +7,7 @@
 // It faithfully models the server's counter semantics: a monotonic per-workspace
 // `sync_id`, tombstones in the delta stream, epoch bumping (`bumpEpoch()` makes
 // the next bootstrap/delta with an older cursor return 409), and the SAME
-// merge/replace/null-strips-key logic as the real server (shared `mergePatch`).
+// merge/replace/null-strips-key logic as the real server (shared `nextMetadata`).
 import { bytesToBase64 } from "../../core/_internal/base64";
 import { pkOf } from "../_kv/keys";
 import type { SyncedRecordFields } from "../_kv/records";
@@ -18,7 +18,8 @@ import {
   namespaceAccess,
 } from "../_kv/sharing";
 import { PLAN_FREE_ID } from "../usage";
-import { mergePatch } from "./merge";
+import { nextMetadata } from "./merge";
+import type { SyncApplyResult } from "./types";
 
 // A record as the fake server stores it — the shared sync record field set,
 // verbatim (tombstones stay in the map with `deleted: true`).
@@ -77,18 +78,41 @@ function errorResponse(status: number, code: string): Response {
   return jsonResponse(status, { code, message: code });
 }
 
+/** The request's JSON body, or the 400 to answer with when it does not parse. */
+function readBody<T = Record<string, unknown>>(init: RequestInit | undefined): T | Response {
+  try {
+    return JSON.parse(String(init?.body ?? "{}")) as T;
+  } catch {
+    return errorResponse(400, "bad_request");
+  }
+}
+
+function presenceFrame(doc: unknown, clientId: string, state: unknown) {
+  return { type: "presence", doc, clientId, userId: "fake-user", state };
+}
+
+/** Peers that joined a document's room. */
+function peersIn(peers: Set<FakePeer>, workspaceId: string, key: string): FakePeer[] {
+  return [...peers].filter((p) => p.workspaceId === workspaceId && p.rooms.has(key));
+}
+
 function encodeCursor(c: Cursor): string {
   return btoa(JSON.stringify(c));
 }
 
-function decodeCursor(raw: string): Cursor | null {
+/** Where the request's cursor resumes from, or the error for a bad or stale one. */
+function resumeAfter(url: URL, epoch: number): number | Response {
+  const raw = url.searchParams.get("cursor");
+  if (raw === null) return 0;
+  let c: Partial<Cursor>;
   try {
-    const c = JSON.parse(atob(raw)) as Partial<Cursor>;
-    if (typeof c.e !== "number" || typeof c.a !== "number") return null;
-    return { e: c.e, a: c.a };
+    c = JSON.parse(atob(raw)) as Partial<Cursor>;
+    if (typeof c.e !== "number" || typeof c.a !== "number") throw new Error();
   } catch {
-    return null;
+    return errorResponse(400, "invalid_cursor");
   }
+  if (c.e !== epoch) return errorResponse(409, "cursor_epoch_mismatch");
+  return c.a;
 }
 
 export interface FakeSyncServerOptions {
@@ -223,21 +247,13 @@ export class FakeSyncServer {
       return peer.sock.deliver({ type: "error", message: "doc required" });
     const ref = { ns: doc.ns, collection: doc.collection, id: doc.id };
     const key = pkOf(ref.ns, ref.collection, ref.id);
-    const room = () =>
-      [...this.peers].filter((p) => p.workspaceId === peer.workspaceId && p.rooms.has(key));
     switch (frame.type) {
       case "join": {
         if (peer.rooms.has(key)) return;
         peer.rooms.add(key);
-        for (const other of room()) {
+        for (const other of peersIn(this.peers, peer.workspaceId, key)) {
           if (other !== peer && other.presence.has(key)) {
-            peer.sock.deliver({
-              type: "presence",
-              doc: ref,
-              clientId: other.clientId,
-              userId: "fake-user",
-              state: other.presence.get(key),
-            });
+            peer.sock.deliver(presenceFrame(ref, other.clientId, other.presence.get(key)));
           }
         }
         return;
@@ -249,15 +265,8 @@ export class FakeSyncServer {
         const state = frame.state ?? null;
         if (state === null) peer.presence.delete(key);
         else peer.presence.set(key, state);
-        for (const other of room()) {
-          if (other !== peer)
-            other.sock.deliver({
-              type: "presence",
-              doc: ref,
-              clientId: peer.clientId,
-              userId: "fake-user",
-              state,
-            });
+        for (const other of peersIn(this.peers, peer.workspaceId, key)) {
+          if (other !== peer) other.sock.deliver(presenceFrame(ref, peer.clientId, state));
         }
         return;
       }
@@ -287,17 +296,9 @@ export class FakeSyncServer {
   private leaveRoom(peer: FakePeer, key: string): void {
     if (!peer.rooms.delete(key)) return;
     if (!peer.presence.delete(key)) return;
-    const [ns, collection, id] = splitPk(key);
-    for (const other of this.peers) {
-      if (other.workspaceId === peer.workspaceId && other.rooms.has(key)) {
-        other.sock.deliver({
-          type: "presence",
-          doc: { ns, collection, id },
-          clientId: peer.clientId,
-          userId: "fake-user",
-          state: null,
-        });
-      }
+    const [ns, collection, id] = JSON.parse(key) as [string, string, string];
+    for (const other of peersIn(this.peers, peer.workspaceId, key)) {
+      other.sock.deliver(presenceFrame({ ns, collection, id }, peer.clientId, null));
     }
   }
 
@@ -308,9 +309,8 @@ export class FakeSyncServer {
     data: string,
     origin?: string,
   ): void {
-    const key = pkOf(ref.ns, ref.collection, ref.id);
-    for (const p of this.peers) {
-      if (p.workspaceId === workspaceId && p.rooms.has(key) && p.clientId !== origin) {
+    for (const p of peersIn(this.peers, workspaceId, pkOf(ref.ns, ref.collection, ref.id))) {
+      if (p.clientId !== origin) {
         p.sock.deliver({ type: "update", doc: ref, seq, data, origin: origin ?? null });
       }
     }
@@ -392,12 +392,8 @@ export class FakeSyncServer {
           .map(([seq, data]) => ({ seq, data })),
       });
     }
-    let body: Record<string, unknown>;
-    try {
-      body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-    } catch {
-      return errorResponse(400, "bad_request");
-    }
+    const body = readBody(init);
+    if (body instanceof Response) return body;
     if (tail === "updates" && method === "POST") {
       if (this.offline) return errorResponse(503, "unavailable");
       const out = this.docAppend(workspaceId, ref, body.data, body.expectSeq);
@@ -502,8 +498,7 @@ export class FakeSyncServer {
     const si = parts.indexOf("sync");
     if (si < 0) return errorResponse(404, "route_not_found");
     const method = (init?.method ?? "GET").toUpperCase();
-    const headers = headerMap(input, init);
-    const caller = callerFromHeaders(headers);
+    const caller = callerOf(input, init);
 
     // Discovery: GET /sync/workspaces (no :workspaceId). Checked before the
     // per-workspace routes so the static path wins, matching the real server.
@@ -560,23 +555,16 @@ export class FakeSyncServer {
     if (this.offline) return errorResponse(503, "unavailable");
     const ws = this.ws(workspaceId);
     const limit = this.limit(url);
-    const cursorRaw = url.searchParams.get("cursor");
-    let after = 0;
-    if (cursorRaw !== null) {
-      const c = decodeCursor(cursorRaw);
-      if (!c) return errorResponse(400, "invalid_cursor");
-      if (c.e !== ws.epoch) return errorResponse(409, "cursor_epoch_mismatch");
-      after = c.a;
-    }
+    const after = resumeAfter(url, ws.epoch);
+    if (after instanceof Response) return after;
     const live = [...ws.records.values()]
       .filter((r) => !r.deleted && r.syncId > after && this.nsVisible(caller, r.ns, "read"))
       .sort((a, b) => a.syncId - b.syncId);
     const page = live.slice(0, limit);
     const complete = live.length <= limit;
-    const lastInPage = page[page.length - 1];
-    const newAfter = complete ? this.maxSyncId(ws) : (lastInPage?.syncId ?? after);
+    const newAfter = complete ? this.maxSyncId(ws) : (page[page.length - 1]?.syncId ?? after);
     return jsonResponse(200, {
-      records: page.map(toWire),
+      records: page,
       cursor: encodeCursor({ e: ws.epoch, a: newAfter }),
       complete,
     });
@@ -586,14 +574,8 @@ export class FakeSyncServer {
     if (this.offline) return errorResponse(503, "unavailable");
     const ws = this.ws(workspaceId);
     const limit = this.limit(url);
-    const cursorRaw = url.searchParams.get("cursor");
-    let after = 0;
-    if (cursorRaw !== null) {
-      const c = decodeCursor(cursorRaw);
-      if (!c) return errorResponse(400, "invalid_cursor");
-      if (c.e !== ws.epoch) return errorResponse(409, "cursor_epoch_mismatch");
-      after = c.a;
-    }
+    const after = resumeAfter(url, ws.epoch);
+    if (after instanceof Response) return after;
     const ns = url.searchParams.get("ns");
     const thin = url.searchParams.get("thin") === "1";
     const changed = [...ws.records.values()]
@@ -602,23 +584,19 @@ export class FakeSyncServer {
       )
       .sort((a, b) => a.syncId - b.syncId);
     const page = changed.slice(0, limit);
-    const hasMore = changed.length > limit;
-    const lastInPage = page[page.length - 1];
-    const newAfter = lastInPage?.syncId ?? after;
     return jsonResponse(200, {
+      // A tombstone is already stored with empty metadata, so it goes out as is.
       records: page.map((r) => {
-        if (r.deleted) return toTombstone(r);
-        const wire = toWire(r);
-        if (!thin) return wire;
-        const conversationId = (r.metadata as Record<string, unknown>).conversationId;
+        if (r.deleted || !thin) return r;
+        const { conversationId } = r.metadata;
         return {
-          ...wire,
+          ...r,
           metadata: typeof conversationId === "string" ? { conversationId } : {},
           hasBlob: false,
         };
       }),
-      cursor: encodeCursor({ e: ws.epoch, a: newAfter }),
-      hasMore,
+      cursor: encodeCursor({ e: ws.epoch, a: page[page.length - 1]?.syncId ?? after }),
+      hasMore: changed.length > limit,
     });
   }
 
@@ -629,24 +607,14 @@ export class FakeSyncServer {
   ): Response {
     if (this.failApply) return errorResponse(500, "internal");
     const ws = this.ws(workspaceId);
-    let body: { ops?: unknown };
-    try {
-      body = JSON.parse(String(init?.body ?? "{}")) as { ops?: unknown };
-    } catch {
-      return errorResponse(400, "bad_request");
-    }
+    const body = readBody<{ ops?: unknown }>(init);
+    if (body instanceof Response) return body;
     const ops = body.ops;
     if (!Array.isArray(ops) || ops.length < 1 || ops.length > 200) {
       return errorResponse(400, "bad_request");
     }
     const isShared = this.shared.has(workspaceId);
-    const results: Array<{
-      ns: string;
-      collection: string;
-      id: string;
-      syncId: number;
-      version: number;
-    }> = [];
+    const results: SyncApplyResult[] = [];
     for (const op of ops as Array<Record<string, unknown>>) {
       const ns = String(op.ns ?? "");
       if (!this.nsVisible(caller, ns, "readwrite")) {
@@ -684,10 +652,7 @@ export class FakeSyncServer {
 
   // ─── Mutation ────────────────────────────────────────────────────────────────
 
-  private applyOne(
-    ws: WorkspaceState,
-    op: Record<string, unknown>,
-  ): { ns: string; collection: string; id: string; syncId: number; version: number } {
+  private applyOne(ws: WorkspaceState, op: Record<string, unknown>): SyncApplyResult {
     const ns = String(op.ns);
     const collection = String(op.collection);
     const id = String(op.id);
@@ -698,42 +663,29 @@ export class FakeSyncServer {
     const syncId = ws.seq;
     const version = (existing?.version ?? 0) + 1;
 
-    let rec: ServerRecord;
-    if (op.delete === true) {
-      rec = {
-        ns,
-        collection,
-        id,
-        metadata: {},
-        version,
-        deleted: true,
-        syncId,
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-        hasBlob: false,
-      };
-    } else {
-      let metadata: Record<string, unknown>;
-      if (op.replace !== undefined) metadata = { ...(op.replace as Record<string, unknown>) };
-      else if (op.patch !== undefined)
-        metadata = mergePatch(existing?.metadata ?? {}, op.patch as Record<string, unknown>);
-      else metadata = existing ? { ...existing.metadata } : {};
-      const hasBlob =
+    // Starts as the tombstone; a live write fills it in.
+    const rec: ServerRecord = {
+      ns,
+      collection,
+      id,
+      metadata: {},
+      version,
+      deleted: op.delete === true,
+      syncId,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      hasBlob: false,
+    };
+    if (!rec.deleted) {
+      rec.metadata = nextMetadata(
+        existing?.metadata,
+        op.replace as Record<string, unknown> | undefined,
+        op.patch as Record<string, unknown> | undefined,
+      );
+      rec.hasBlob =
         op.blob_hash !== undefined || op.bytes !== undefined ? true : (existing?.hasBlob ?? false);
       const blobEncoding = (op.blob_encoding as string | undefined) ?? existing?.blobEncoding;
-      rec = {
-        ns,
-        collection,
-        id,
-        metadata,
-        version,
-        deleted: false,
-        syncId,
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-        hasBlob,
-        ...(blobEncoding !== undefined ? { blobEncoding } : {}),
-      };
+      if (blobEncoding !== undefined) rec.blobEncoding = blobEncoding;
     }
     ws.records.set(key, rec);
     // Tombstoning the record drops its document log (app_doc_drop_on_tombstone).
@@ -799,23 +751,13 @@ export class FakeSyncServer {
       return jsonResponse(200, { grants: this.grants.list(ns) });
     }
     if (rest.length === 0 && method === "POST") {
-      let body: { ns?: unknown; grantee?: NamespaceGrantee; mode?: unknown };
-      try {
-        body = JSON.parse(String(init?.body ?? "{}")) as {
-          ns?: unknown;
-          grantee?: NamespaceGrantee;
-          mode?: unknown;
-        };
-      } catch {
-        return errorResponse(400, "bad_request");
-      }
+      const body = readBody<{ ns?: unknown; grantee?: NamespaceGrantee; mode?: unknown }>(init);
+      if (body instanceof Response) return body;
       const ns = typeof body.ns === "string" && body.ns.trim() ? body.ns.trim() : own;
-      if (ns !== own) return errorResponse(400, "invalid_input");
-      if (!body.grantee) return errorResponse(400, "invalid_input");
+      if (ns !== own || !body.grantee) return errorResponse(400, "invalid_input");
       const mode = body.mode === "readwrite" ? "readwrite" : "read";
       try {
-        const grant = this.grants.upsert(ns, body.grantee, mode);
-        return jsonResponse(200, grant);
+        return jsonResponse(200, this.grants.upsert(ns, body.grantee, mode));
       } catch {
         return errorResponse(400, "invalid_input");
       }
@@ -830,39 +772,13 @@ export class FakeSyncServer {
   }
 }
 
-function toWire(r: ServerRecord): Record<string, unknown> {
-  return {
-    ns: r.ns,
-    collection: r.collection,
-    id: r.id,
-    metadata: r.metadata,
-    version: r.version,
-    deleted: r.deleted,
-    syncId: r.syncId,
-    createdAt: r.createdAt,
-    updatedAt: r.updatedAt,
-    hasBlob: r.hasBlob,
-    ...(r.blobEncoding !== undefined ? { blobEncoding: r.blobEncoding } : {}),
-  };
-}
-
-function toTombstone(r: ServerRecord): Record<string, unknown> {
-  return { ...toWire(r), deleted: true, metadata: {} };
-}
-
-function headerMap(input: string | URL | Request, init?: RequestInit): Headers {
-  if (typeof input !== "string" && !(input instanceof URL)) return input.headers;
-  return new Headers(init?.headers);
-}
-
-function callerFromHeaders(headers: Headers): SharingCaller {
+function callerOf(input: string | URL | Request, init?: RequestInit): SharingCaller {
+  const headers =
+    typeof input !== "string" && !(input instanceof URL)
+      ? input.headers
+      : new Headers(init?.headers);
   const appId = headers.get("x-unified-app") ?? "";
-  const kind = headers.get("x-unified-caller") === "agent" ? "agent" : "app";
-  return { appId, kind };
-}
-
-function splitPk(key: string): [string, string, string] {
-  return JSON.parse(key) as [string, string, string];
+  return { appId, kind: headers.get("x-unified-caller") === "agent" ? "agent" : "app" };
 }
 
 /** A WebSocket-shaped class whose far end is `server` (one macrotask per hop). */

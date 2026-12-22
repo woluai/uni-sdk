@@ -1,5 +1,5 @@
 import { safeEmit } from "../../core/_internal/progress";
-import type { Core } from "../../core/core";
+import type { Core, RequestOptions } from "../../core/core";
 import { UnifiedAIError, UnifiedError } from "../../core/errors";
 import type { FileObject, UploadProgressListener } from "../files";
 import { sleep } from "./poll";
@@ -64,16 +64,12 @@ export interface ChunkedUploadOptions {
   blob: Blob;
   filename: string;
   mimeType: string;
-  purpose?: string;
+  purpose?: string | undefined;
   /** Existing session id from a prior interrupted upload. Skip init when set. */
-  resumeFrom?: string;
-  onProgress?: UploadProgressListener;
-  onPersistUploadId?: ChunkedUploadPersist;
-  signal?: AbortSignal;
-}
-
-function backoffMs(attempt: number): number {
-  return Math.min(RETRY_BASE_MS * 2 ** attempt, RETRY_CAP_MS);
+  resumeFrom?: string | undefined;
+  onProgress?: UploadProgressListener | undefined;
+  onPersistUploadId?: ChunkedUploadPersist | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 /**
@@ -84,8 +80,7 @@ function backoffMs(attempt: number): number {
 function isRetryable(err: unknown): boolean {
   if (!(err instanceof UnifiedAIError)) return true; // non-typed → network / parse → retry
   const status = err.status;
-  if (status === undefined) return true;
-  if (status === 408 || status === 429) return true;
+  if (status === undefined || status === 408 || status === 429) return true;
   return status >= 500 && status < 600;
 }
 
@@ -96,39 +91,51 @@ async function putChunkWithRetry(
   bytes: Uint8Array,
   signal: AbortSignal | undefined,
 ): Promise<ChunkResponse> {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= PER_CHUNK_RETRIES; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     if (signal?.aborted) {
       throw new UnifiedError("aborted", "files.create aborted between chunk attempts");
     }
     try {
-      return await client.request<ChunkResponse>(
-        `/api/v1/files/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`,
-        {
-          method: "PUT",
-          body: bytes,
-          contentType: "application/octet-stream",
-          // This loop already owns retry/backoff for chunk PUTs; opting out
-          // of Core-level retry avoids double-backoff and keeps the abort
-          // semantics this resource documents.
-          retry: false,
-          ...(signal && { signal }),
-        },
-      );
+      return await client.request<ChunkResponse>(`${sessionPath(uploadId)}/chunks/${index}`, {
+        method: "PUT",
+        body: bytes,
+        contentType: "application/octet-stream",
+        // This loop already owns retry/backoff for chunk PUTs; opting out
+        // of Core-level retry avoids double-backoff and keeps the abort
+        // semantics this resource documents.
+        retry: false,
+        ...(signal && { signal }),
+      });
     } catch (err) {
-      lastErr = err;
       if (!isRetryable(err) || attempt === PER_CHUNK_RETRIES) throw err;
       await sleep(
-        backoffMs(attempt),
+        Math.min(RETRY_BASE_MS * 2 ** attempt, RETRY_CAP_MS),
         signal,
         () => new UnifiedError("aborted", "files.create aborted during chunk retry backoff"),
       );
     }
   }
-  // Defensive: the loop above either returns on success or throws on the
-  // final attempt. Reaching this line would indicate a logic bug in the
-  // retry budget; surface `lastErr` explicitly so it isn't swallowed.
-  throw lastErr ?? new Error("putChunkWithRetry exited without return or throw");
+}
+
+function sessionPath(uploadId: string): string {
+  return `/api/v1/files/uploads/${encodeURIComponent(uploadId)}`;
+}
+
+function chunkCount(totalBytes: number, chunkSize: number): number {
+  return totalBytes === 0 ? 0 : Math.ceil(totalBytes / chunkSize);
+}
+
+/** Run the host's persistence hook, if any. True only when it ran and succeeded. */
+async function persist(opts: ChunkedUploadOptions, uploadId: string | null): Promise<boolean> {
+  if (!opts.onPersistUploadId) return false;
+  try {
+    await opts.onPersistUploadId(uploadId);
+    return true;
+  } catch {
+    // Hook errors are non-fatal — losing resume-on-crash is acceptable; failing
+    // an otherwise-good upload because the host's storage flaked is not.
+    return false;
+  }
 }
 
 /**
@@ -145,6 +152,8 @@ export async function performChunkedUpload(
     throw new UnifiedError("aborted", "files.create aborted before chunked upload began");
   }
   const totalBytes = opts.blob.size;
+  // Every session call here opts out of Core-level retry (reasons at each call).
+  const once: RequestOptions = { retry: false, ...(opts.signal && { signal: opts.signal }) };
 
   let uploadId: string;
   let chunkSize: number;
@@ -184,15 +193,11 @@ export async function performChunkedUpload(
       //     for the size we're about to use — a chunk_size change makes
       //     stale indices fall out of range.
       const state = await client.request<SessionStateResponse>(
-        `/api/v1/files/uploads/${encodeURIComponent(opts.resumeFrom)}`,
-        {
-          method: "GET",
-          // This driver owns its own retry; don't stack Core-level retry on
-          // top — a 429 retry of a GET is benign but doubles wall-clock cost
-          // unnecessarily during a chunked session.
-          retry: false,
-          ...(opts.signal && { signal: opts.signal }),
-        },
+        sessionPath(opts.resumeFrom),
+        // This driver owns its own retry; don't stack Core-level retry on
+        // top — a 429 retry of a GET is benign but doubles wall-clock cost
+        // unnecessarily during a chunked session.
+        { method: "GET", ...once },
       );
       if (state.total_bytes !== totalBytes) {
         throw new UnifiedError(
@@ -220,7 +225,7 @@ export async function performChunkedUpload(
       }
       uploadId = state.upload_id;
       chunkSize = state.chunk_size;
-      const expectedTotalChunks = totalBytes === 0 ? 0 : Math.ceil(totalBytes / chunkSize);
+      const expectedTotalChunks = chunkCount(totalBytes, chunkSize);
       // Zero-byte uploads have no chunks to validate; the upload loop below
       // skips for the same reason. Skipping here avoids a misleading
       // "chunk_size drift" error for the (unusual but legal) empty-file case.
@@ -248,29 +253,17 @@ export async function performChunkedUpload(
         // orphaned upload_id on the server (first attempt succeeded server-
         // side, gateway rate-limited the response, SDK retries → second
         // session created). Opt out — host should retry the whole upload.
-        retry: false,
-        ...(opts.signal && { signal: opts.signal }),
+        ...once,
       });
       uploadId = init.upload_id;
       chunkSize = init.chunk_size;
-      // Tell the host so it can persist across crashes. Errors in the hook are
-      // intentional non-fatal — losing resume-on-crash is acceptable; failing
-      // an otherwise-good upload because the host's storage flaked is not.
-      if (opts.onPersistUploadId) {
-        try {
-          await opts.onPersistUploadId(uploadId);
-          needsClearOnAbort = true;
-        } catch {
-          // Persist hook failure is non-fatal. We still need to attempt the
-          // upload — the host loses resume-on-crash for this session but
-          // keeps a working upload. Leave needsClearOnAbort false: if the
-          // host's storage is broken, we don't try to clear via the same
-          // broken hook on abort either.
-        }
-      }
+      // Tell the host so it can persist across crashes. If the hook fails we
+      // still upload, and leave needsClearOnAbort false: if the host's storage
+      // is broken, we don't try to clear via the same broken hook on abort.
+      needsClearOnAbort = await persist(opts, uploadId);
     }
 
-    const totalChunks = totalBytes === 0 ? 0 : Math.ceil(totalBytes / chunkSize);
+    const totalChunks = chunkCount(totalBytes, chunkSize);
 
     // Emit a synthetic 0/total before any bytes flow. On resume we still start
     // from 0 — the host sees acknowledged-chunks progress jump to whatever's
@@ -287,7 +280,7 @@ export async function performChunkedUpload(
     }
     if (loaded > 0) safeEmit(opts.onProgress, loaded, totalBytes);
 
-    // The outer try (opened at line ~165) wraps init/resume + the upload loop
+    // The outer try wraps init/resume + the upload loop
     // + complete in one scope so an abort anywhere takes the persist-clear
     // path. Non-abort failures intentionally leave the persisted id alone —
     // the whole point of persistence is so the host can call again with
@@ -307,26 +300,16 @@ export async function performChunkedUpload(
       safeEmit(opts.onProgress, loaded, totalBytes);
     }
 
-    const file = await client.request<FileObject>(
-      `/api/v1/files/uploads/${encodeURIComponent(uploadId)}/complete`,
-      {
-        method: "POST",
-        // Same hazard as init: a 429-retried /complete can double-finalize a
-        // session whose first attempt the server already committed.
-        retry: false,
-        ...(opts.signal && { signal: opts.signal }),
-      },
-    );
+    const file = await client.request<FileObject>(`${sessionPath(uploadId)}/complete`, {
+      method: "POST",
+      // Same hazard as init: a 429-retried /complete can double-finalize a
+      // session whose first attempt the server already committed.
+      ...once,
+    });
 
     // Successful completion: clear the persisted session id so a future load
     // of the same host doesn't try to resume a finished upload.
-    if (opts.onPersistUploadId) {
-      try {
-        await opts.onPersistUploadId(null);
-      } catch {
-        // swallow
-      }
-    }
+    await persist(opts, null);
 
     return file;
   } catch (err) {
@@ -342,13 +325,7 @@ export async function performChunkedUpload(
       (err instanceof UnifiedError && err.code === "aborted") ||
       (err instanceof Error && err.name === "AbortError") ||
       opts.signal?.aborted === true;
-    if (isAborted && needsClearOnAbort && opts.onPersistUploadId) {
-      try {
-        await opts.onPersistUploadId(null);
-      } catch {
-        // swallow
-      }
-    }
+    if (isAborted && needsClearOnAbort) await persist(opts, null);
     throw err;
   }
 }

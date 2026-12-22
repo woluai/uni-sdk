@@ -6,7 +6,7 @@
 // clamps, and the keyset cursor all mirror unified-api exactly (see
 // predicate.ts). A JS-flavoured shortcut here would make every test that runs
 // against it lie about production.
-import { cpkOf, pkOf, vpkOf } from "../_kv/keys";
+import { cpkOf, pkOf } from "../_kv/keys";
 import { MemoryGrantStore } from "../_kv/sharing";
 import { storageError, throwIfAborted } from "./errors";
 import { clampPage, compareValues, cursorForRow, decodeCursor, matchesWhere } from "./predicate";
@@ -15,7 +15,6 @@ import type {
   BackendQuery,
   BackendRecord,
   BackendVersion,
-  BlobEncoding,
   PutReq,
   StorageBackend,
   StorageCallOptions,
@@ -44,39 +43,10 @@ function stripNulls(value: Record<string, unknown>): Record<string, unknown> {
 /** unified-api's cap on `select`. */
 const MAX_SELECT = 32;
 
-interface ObjRow {
-  ns: string;
-  collection: string;
-  id: string;
-  cpk: string;
-  metadata: Record<string, unknown>;
-  version: number;
-  createdAt: number;
-  updatedAt: number;
-  hasBlob: boolean;
-  blobEncoding?: BlobEncoding;
-}
-
-interface VerRow {
-  opk: string;
-  version: number;
-  metadata: Record<string, unknown>;
-  createdAt: number;
-  hasBlob: boolean;
-  blobEncoding?: BlobEncoding;
-  bytes?: Uint8Array;
-}
-
-function toRecord(row: ObjRow): BackendRecord {
-  return {
-    id: row.id,
-    metadata: row.metadata,
-    version: row.version,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-    hasBlob: row.hasBlob,
-    ...(row.blobEncoding ? { blobEncoding: row.blobEncoding } : {}),
-  };
+/** One kept state of a record: the live one, or a version snapshot. */
+interface Stored {
+  record: BackendRecord;
+  bytes: Uint8Array | undefined;
 }
 
 export interface MemoryBackendOptions {
@@ -92,9 +62,9 @@ export class MemoryBackend implements StorageBackend {
   /** Local grant table shared with any SDK that injects this same backend. */
   readonly grants: MemoryGrantStore;
 
-  private readonly objects = new Map<string, ObjRow>();
-  private readonly blobs = new Map<string, Uint8Array>();
-  private readonly versions = new Map<string, VerRow>();
+  private readonly objects = new Map<string, Stored & { cpk: string }>();
+  /** Record key → version → snapshot. */
+  private readonly versions = new Map<string, Map<number, Stored>>();
 
   constructor(opts: MemoryBackendOptions = {}) {
     this.grants = opts.grants ?? new MemoryGrantStore();
@@ -112,44 +82,30 @@ export class MemoryBackend implements StorageBackend {
     const now = Date.now();
     const metadata = stripNulls(req.metadata);
     const pk = pkOf(req.ns, req.collection, req.id);
-    const existing = this.objects.get(pk);
-    if (req.expectVersion !== undefined && (existing?.version ?? 0) !== req.expectVersion) {
+    const head = this.objects.get(pk)?.record;
+    const current = head?.version ?? 0;
+    if (req.expectVersion !== undefined && current !== req.expectVersion) {
       return Promise.reject(
-        storageError(
-          "conflict",
-          `"${req.id}" is at version ${existing?.version ?? 0}, not ${req.expectVersion}`,
-        ),
+        storageError("conflict", `"${req.id}" is at version ${current}, not ${req.expectVersion}`),
       );
     }
-    const version = (existing?.version ?? 0) + 1;
-    const createdAt = existing?.createdAt ?? now;
-    const row: ObjRow = {
-      ns: req.ns,
-      collection: req.collection,
+    const record: BackendRecord = {
       id: req.id,
-      cpk: cpkOf(req.ns, req.collection),
       metadata,
-      version,
-      createdAt,
+      version: current + 1,
+      createdAt: head?.createdAt ?? now,
       updatedAt: now,
       hasBlob: req.blob !== undefined,
       ...(req.blobEncoding ? { blobEncoding: req.blobEncoding } : {}),
     };
-    this.objects.set(pk, row);
-    if (req.blob !== undefined) this.blobs.set(pk, req.blob.slice());
-    else this.blobs.delete(pk);
+    const bytes = req.blob?.slice();
+    this.objects.set(pk, { cpk: cpkOf(req.ns, req.collection), record, bytes });
     if (req.versioned) {
-      this.versions.set(vpkOf(req.ns, req.collection, req.id, version), {
-        opk: pk,
-        version,
-        metadata,
-        createdAt: now,
-        hasBlob: req.blob !== undefined,
-        ...(req.blobEncoding ? { blobEncoding: req.blobEncoding } : {}),
-        ...(req.blob !== undefined ? { bytes: req.blob.slice() } : {}),
-      });
+      const history = this.versions.get(pk) ?? new Map<number, Stored>();
+      history.set(record.version, { record: { ...record, createdAt: now }, bytes });
+      this.versions.set(pk, history);
     }
-    return Promise.resolve({ id: req.id, version, updatedAt: now });
+    return Promise.resolve({ id: req.id, version: record.version, updatedAt: now });
   }
 
   patch(
@@ -158,13 +114,15 @@ export class MemoryBackend implements StorageBackend {
     id: string,
     fields: Record<string, unknown>,
   ): Promise<StoredRef | null> {
-    const row = this.objects.get(pkOf(ns, collection, id));
+    const pk = pkOf(ns, collection, id);
+    const row = this.objects.get(pk);
     if (!row) return Promise.resolve(null);
     const set = Object.entries(fields).filter(([, v]) => v !== undefined);
-    const metadata = stripNulls({ ...row.metadata, ...Object.fromEntries(set) });
-    const next = { ...row, metadata, version: row.version + 1, updatedAt: Date.now() };
-    this.objects.set(pkOf(ns, collection, id), next);
-    return Promise.resolve({ id, version: next.version, updatedAt: next.updatedAt });
+    const metadata = stripNulls({ ...row.record.metadata, ...Object.fromEntries(set) });
+    const version = row.record.version + 1;
+    const record = { ...row.record, metadata, version, updatedAt: Date.now() };
+    this.objects.set(pk, { ...row, record });
+    return Promise.resolve({ id, version, updatedAt: record.updatedAt });
   }
 
   get(
@@ -175,16 +133,14 @@ export class MemoryBackend implements StorageBackend {
   ): Promise<BackendRecord | null> {
     throwIfAborted(opts?.signal, `get on "${collection}"`);
     const row = this.objects.get(pkOf(ns, collection, id));
-    return Promise.resolve(row ? toRecord(row) : null);
+    return Promise.resolve(row ? { ...row.record } : null);
   }
 
-  private matching(ns: string, collection: string, q: BackendQuery): ObjRow[] {
+  private matching(ns: string, collection: string, q: BackendQuery): BackendRecord[] {
     const cpk = cpkOf(ns, collection);
-    const rows: ObjRow[] = [];
-    for (const row of this.objects.values()) {
-      if (row.cpk === cpk && matchesWhere(row.metadata, q.where)) rows.push(row);
-    }
-    return rows;
+    return [...this.objects.values()]
+      .filter((row) => row.cpk === cpk && matchesWhere(row.record.metadata, q.where))
+      .map((row) => row.record);
   }
 
   query(
@@ -197,37 +153,31 @@ export class MemoryBackend implements StorageBackend {
     const field = q.orderBy?.field;
     const type = q.orderBy?.type;
     const dir = q.orderBy?.dir === "desc" ? -1 : 1;
+    const sortValue = (r: BackendRecord) => (field ? r.metadata[field] : undefined);
+    const compare = (a: unknown, b: unknown) => compareValues(a, b, type) * dir;
     const rows = this.matching(ns, collection, q);
 
     // `id` ascending is ALWAYS the final tiebreak (and the sole key when there
     // is no orderBy) — same as the server, and what makes the keyset stable.
-    rows.sort((a, b) => {
-      if (field) {
-        const c = compareValues(a.metadata[field], b.metadata[field], type) * dir;
-        if (c !== 0) return c;
-      }
-      return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
-    });
+    rows.sort(
+      (a, b) => compare(sortValue(a), sortValue(b)) || (a.id === b.id ? 0 : a.id < b.id ? -1 : 1),
+    );
 
     let page = rows;
     if (q.after) {
       const cursor = decodeCursor(q.after);
-      if (field) {
-        // `cursor.o` is absent when the row the previous page ended on had no
-        // value for `field` — i.e. it was in the null block. `compareValues`
-        // already ranks `undefined` the same way it ranks a stored null (the
-        // largest value), so passing it straight through reproduces the
-        // server's resume rule with no special case: ascending, the null
-        // block is the tail, so only later null-block rows (by id) remain;
-        // descending, the null block is the head, so every non-null row is
-        // still ahead PLUS later null-block rows (by id).
-        page = rows.filter((r) => {
-          const c = compareValues(r.metadata[field], cursor.o, type) * dir;
-          return c > 0 || (c === 0 && r.id > cursor.i);
-        });
-      } else {
-        page = rows.filter((r) => r.id > cursor.i);
-      }
+      // `cursor.o` is absent when the row the previous page ended on had no
+      // value for `field` — i.e. it was in the null block. `compareValues`
+      // already ranks `undefined` the same way it ranks a stored null (the
+      // largest value), so passing it straight through reproduces the
+      // server's resume rule with no special case: ascending, the null
+      // block is the tail, so only later null-block rows (by id) remain;
+      // descending, the null block is the head, so every non-null row is
+      // still ahead PLUS later null-block rows (by id).
+      page = rows.filter((r) => {
+        const c = field ? compare(r.metadata[field], cursor.o) : 0;
+        return c > 0 || (c === 0 && r.id > cursor.i);
+      });
     }
 
     const select = q.select;
@@ -236,23 +186,21 @@ export class MemoryBackend implements StorageBackend {
         storageError("invalid_input", `select takes 1 to ${MAX_SELECT} fields`),
       );
     }
-    const pick = (row: ObjRow): BackendRecord => {
-      const rec = toRecord(row);
-      if (!select) return rec;
+    const pick = (record: BackendRecord): BackendRecord => {
+      if (!select) return { ...record };
       const metadata = Object.fromEntries(
-        select.filter((f) => row.metadata[f] !== undefined).map((f) => [f, row.metadata[f]]),
+        select.filter((f) => record.metadata[f] !== undefined).map((f) => [f, record.metadata[f]]),
       );
-      return { ...rec, metadata };
+      return { ...record, metadata };
     };
 
     const limit = clampPage(q.limit);
-    const hasMore = page.length > limit;
-    const slice = hasMore ? page.slice(0, limit) : page;
-    const last = slice[slice.length - 1];
+    const slice = page.slice(0, limit);
+    const last = slice.at(-1);
     return Promise.resolve({
       records: slice.map(pick),
-      ...(hasMore && last
-        ? { nextCursor: cursorForRow(field ? last.metadata[field] : undefined, last.id) }
+      ...(page.length > limit && last
+        ? { nextCursor: cursorForRow(sortValue(last), last.id) }
         : {}),
     });
   }
@@ -269,10 +217,8 @@ export class MemoryBackend implements StorageBackend {
 
   delete(ns: string, collection: string, id: string): Promise<boolean> {
     const pk = pkOf(ns, collection, id);
-    const existed = this.objects.delete(pk);
-    this.blobs.delete(pk);
-    for (const [vpk, v] of this.versions) if (v.opk === pk) this.versions.delete(vpk);
-    return Promise.resolve(existed);
+    this.versions.delete(pk);
+    return Promise.resolve(this.objects.delete(pk));
   }
 
   readBlob(
@@ -282,19 +228,18 @@ export class MemoryBackend implements StorageBackend {
     opts?: StorageCallOptions,
   ): Promise<Uint8Array | null> {
     throwIfAborted(opts?.signal, `readBlob on "${collection}"`);
-    const b = this.blobs.get(pkOf(ns, collection, id));
-    return Promise.resolve(b ? b.slice() : null);
+    const bytes = this.objects.get(pkOf(ns, collection, id))?.bytes;
+    return Promise.resolve(bytes?.slice() ?? null);
   }
 
   listVersions(ns: string, collection: string, id: string): Promise<BackendVersion[]> {
-    const opk = pkOf(ns, collection, id);
-    const out: BackendVersion[] = [];
-    for (const v of this.versions.values()) {
-      if (v.opk === opk)
-        out.push({ version: v.version, createdAt: v.createdAt, hasBlob: v.hasBlob });
-    }
-    out.sort((a, b) => b.version - a.version);
-    return Promise.resolve(out);
+    const history = this.versions.get(pkOf(ns, collection, id))?.values() ?? [];
+    const out = Array.from(history, ({ record: { version, createdAt, hasBlob } }) => ({
+      version,
+      createdAt,
+      hasBlob,
+    }));
+    return Promise.resolve(out.sort((a, b) => b.version - a.version));
   }
 
   getVersion(
@@ -303,17 +248,8 @@ export class MemoryBackend implements StorageBackend {
     id: string,
     version: number,
   ): Promise<BackendRecord | null> {
-    const v = this.versions.get(vpkOf(ns, collection, id, version));
-    if (!v) return Promise.resolve(null);
-    return Promise.resolve({
-      id,
-      metadata: v.metadata,
-      version: v.version,
-      createdAt: v.createdAt,
-      updatedAt: v.createdAt,
-      hasBlob: v.hasBlob,
-      ...(v.blobEncoding ? { blobEncoding: v.blobEncoding } : {}),
-    });
+    const v = this.versions.get(pkOf(ns, collection, id))?.get(version);
+    return Promise.resolve(v ? { ...v.record } : null);
   }
 
   readVersionBlob(
@@ -322,21 +258,22 @@ export class MemoryBackend implements StorageBackend {
     id: string,
     version: number,
   ): Promise<Uint8Array | null> {
-    const v = this.versions.get(vpkOf(ns, collection, id, version));
-    return Promise.resolve(v?.bytes ? v.bytes.slice() : null);
+    const v = this.versions.get(pkOf(ns, collection, id))?.get(version);
+    return Promise.resolve(v?.bytes?.slice() ?? null);
   }
 
   async revert(ns: string, collection: string, id: string, version: number): Promise<StoredRef> {
-    const v = this.versions.get(vpkOf(ns, collection, id, version));
+    const v = this.versions.get(pkOf(ns, collection, id))?.get(version);
     if (!v) throw storageError("not_found", `version ${version} not found for "${id}"`);
+    const { metadata, blobEncoding } = v.record;
     return this.put({
       ns,
       collection,
       id,
-      metadata: v.metadata,
+      metadata,
       versioned: true,
       ...(v.bytes !== undefined ? { blob: v.bytes.slice() } : {}),
-      ...(v.blobEncoding ? { blobEncoding: v.blobEncoding } : {}),
+      ...(blobEncoding ? { blobEncoding } : {}),
     });
   }
 }

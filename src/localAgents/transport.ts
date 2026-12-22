@@ -27,7 +27,7 @@
 // the ONLY path here that can raise a prompt — which now happens just for a
 // SIGNED-OUT surface, since a signed-in one never gets that far.
 import { Observable } from "../core/_internal/observable";
-import type { McpCallResult, McpToolDef } from "./_internal/toolServer";
+import { type McpCallResult, type McpToolDef, errorResult } from "./_internal/toolServer";
 import {
   type BridgeEventStream,
   bridgeCursorModels,
@@ -49,6 +49,7 @@ import {
 import { unifiedToken } from "./config";
 import type { LocalAgentDirListing } from "./dirListing";
 import {
+  type RelayCapabilities,
   type RelayHost,
   closeAllRelayHosts,
   connectRelayHost,
@@ -355,10 +356,7 @@ async function refreshBridgeIdentity(): Promise<void> {
     patch({
       bridgeDeviceId: typeof detected.deviceId === "string" ? detected.deviceId : null,
       bridgeDeviceName: typeof detected.deviceName === "string" ? detected.deviceName : null,
-      bridgeCapabilities: {
-        claudeCode: detected.claudeCode?.found === true,
-        cursor: detected.cursor?.found === true,
-      },
+      bridgeCapabilities: capsOf(detected),
     });
   } catch {
     patch({ bridgeDeviceId: null, bridgeDeviceName: null, bridgeCapabilities: null });
@@ -471,7 +469,7 @@ export function listLocalAgentDevices(snapshot?: LocalAgentStatus): LocalAgentDe
       : null;
 
   if (bridged) {
-    const merged = mergeCaps(s.bridgeCapabilities, hostCaps(selfHost));
+    const merged = mergeCaps(s.bridgeCapabilities, selfHost && capsOf(selfHost.capabilities));
     devices.push({
       id: "bridge",
       kind: "bridge",
@@ -496,26 +494,25 @@ export function listLocalAgentDevices(snapshot?: LocalAgentStatus): LocalAgentDe
       name: host.deviceName || host.deviceId,
       // The listing only ever returns hosts that are currently connected.
       online: true,
-      capabilities: hostCaps(host) ?? { claudeCode: false, cursor: false },
+      capabilities: capsOf(host.capabilities),
       pref: { kind: "relay", deviceId: host.deviceId },
     });
   }
   return devices;
 }
 
-function hostCaps(host: RelayHost | null): { claudeCode: boolean; cursor: boolean } | null {
-  if (!host) return null;
+type Caps = { claudeCode: boolean; cursor: boolean };
+
+/** The two CLI flags out of a `/detect` answer or a relay host's advertisement. */
+function capsOf(reported: Partial<RelayCapabilities> | undefined): Caps {
   return {
-    claudeCode: host.capabilities?.claudeCode?.found === true,
-    cursor: host.capabilities?.cursor?.found === true,
+    claudeCode: reported?.claudeCode?.found === true,
+    cursor: reported?.cursor?.found === true,
   };
 }
 
 /** A CLI is present on the machine if ANY transport to it reported it. */
-function mergeCaps(
-  a: { claudeCode: boolean; cursor: boolean } | null,
-  b: { claudeCode: boolean; cursor: boolean } | null,
-): { claudeCode: boolean; cursor: boolean } | null {
+function mergeCaps(a: Caps | null, b: Caps | null): Caps | null {
   if (!a) return b;
   if (!b) return a;
   return { claudeCode: a.claudeCode || b.claudeCode, cursor: a.cursor || b.cursor };
@@ -572,10 +569,22 @@ export async function detectAgents(pref?: LocalAgentSourcePref): Promise<LocalAg
   // a page merely rendering a model picker).
   const host = status.get().relayHosts.find((h) => h.deviceId === source.deviceId);
   if (!host) return NOT_FOUND;
+  const { claudeCode, cursor } = capsOf(host.capabilities);
   return {
-    claudeCode: { found: host.capabilities?.claudeCode?.found === true, path: null },
-    cursor: { found: host.capabilities?.cursor?.found === true, path: null },
+    claudeCode: { found: claudeCode, path: null },
+    cursor: { found: cursor, path: null },
   };
+}
+
+const BRIDGE_VERBS = {
+  cursorModels: bridgeCursorModels,
+  pickFolder: bridgePickFolder,
+  listDir: bridgeListDir,
+};
+
+/** The one-shot verbs both transports offer, on the machine `source` names. */
+function verbsFor(source: LocalAgentSource): typeof BRIDGE_VERBS {
+  return source.kind === "bridge" ? BRIDGE_VERBS : connectRelayHost(source.deviceId as string);
 }
 
 export interface CursorModelsOutput {
@@ -591,11 +600,7 @@ export async function cursorModelsOutput(
   const source = await sourceFor(pref);
   if (!source) return { ok: false, output: "" };
   try {
-    if (source.kind === "bridge") {
-      const output = await bridgeCursorModels(json);
-      return { ok: !!output.trim(), output };
-    }
-    const output = await connectRelayHost(source.deviceId as string).cursorModels(json);
+    const output = await verbsFor(source).cursorModels(json);
     return { ok: !!output.trim(), output };
   } catch {
     return { ok: false, output: "" };
@@ -615,8 +620,7 @@ export async function cursorModelsOutput(
 export async function pickWorkspaceFolder(pref?: LocalAgentSourcePref): Promise<string | null> {
   const source = await sourceFor(pref);
   if (!source) return null;
-  if (source.kind === "bridge") return await bridgePickFolder();
-  return await connectRelayHost(source.deviceId as string).pickFolder();
+  return await verbsFor(source).pickFolder();
 }
 
 /**
@@ -632,8 +636,7 @@ export async function listLocalAgentDir(
 ): Promise<LocalAgentDirListing | null> {
   const source = await sourceFor(pref);
   if (!source) return null;
-  if (source.kind === "bridge") return await bridgeListDir(path);
-  return await connectRelayHost(source.deviceId as string).listDir(path);
+  return await verbsFor(source).listDir(path);
 }
 
 // ── Runs ────────────────────────────────────────────────────────────────────
@@ -715,11 +718,7 @@ function mcpRouter(handlers: RunHandlers, answer: (id: string, result: unknown) 
     onMcpCall: (id: string, name: string, args: unknown) => {
       void handlers.onMcpCall(name, args).then(
         (result) => answer(id, result),
-        (err: unknown) =>
-          answer(id, {
-            content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
-            isError: true,
-          }),
+        (err: unknown) => answer(id, errorResult(err instanceof Error ? err.message : String(err))),
       );
     },
   };
@@ -730,10 +729,9 @@ async function startBridgeRun(
   args: StartArgs,
   handlers: RunHandlers,
 ): Promise<RunHandle> {
-  const answer = (id: string, result: unknown) => {
+  const mcp = mcpRouter(handlers, (id, result) => {
     void bridgeMcpResult(id, result).catch(() => {});
-  };
-  const mcp = mcpRouter(handlers, answer);
+  });
 
   let stream: BridgeEventStream | null = null;
   let done = false;
@@ -749,8 +747,7 @@ async function startBridgeRun(
   stream = await openRunEvents(args.runId, {
     onLine: handlers.onLine,
     onExit: finish,
-    onMcpList: mcp.onMcpList,
-    onMcpCall: mcp.onMcpCall,
+    ...mcp,
     onError: (message) => finish({ code: null, canceled: false, stderr: message }),
   });
 
@@ -775,17 +772,11 @@ async function startRelayRun(
   handlers: RunHandlers,
 ): Promise<RunHandle> {
   const conn = connectRelayHost(deviceId);
-  const answer = (id: string, result: unknown) => conn.mcpResult(id, result);
-  const mcp = mcpRouter(handlers, answer);
+  const mcp = mcpRouter(handlers, (id, result) => conn.mcpResult(id, result));
 
   await conn.startRun(
     { lane, ...startPayload(lane, args) },
-    {
-      onLine: handlers.onLine,
-      onExit: handlers.onExit,
-      onMcpList: mcp.onMcpList,
-      onMcpCall: mcp.onMcpCall,
-    },
+    { onLine: handlers.onLine, onExit: handlers.onExit, ...mcp },
   );
 
   return {

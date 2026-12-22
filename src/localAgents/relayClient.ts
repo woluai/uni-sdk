@@ -16,6 +16,7 @@
 // Nothing here connects on import: `listRelayHosts()` is a GET, and
 // `connectRelayHost()` is only called once a source has actually been chosen.
 import { Observable } from "../core/_internal/observable";
+import { dispatchRunEvent } from "./_internal/runEvents";
 import { localAgentsConfig, relayWsBase, unifiedApiUrl, unifiedToken } from "./config";
 import { type LocalAgentDirListing, normalizeDirListing } from "./dirListing";
 
@@ -75,6 +76,7 @@ const TICKET_REFRESH_MARGIN_MS = 5_000;
 /** Reconnect backoff, doubling to the ceiling. */
 const BACKOFF_MIN_MS = 500;
 const BACKOFF_MAX_MS = 15_000;
+const DECLINED = "That computer declined this device.";
 
 // ── Host listing ────────────────────────────────────────────────────────────
 
@@ -156,10 +158,23 @@ async function relayFetch(path: string, init: RequestInit = {}): Promise<Respons
   });
 }
 
+/** `relayFetch`'s body, or null when signed out or the server didn't answer 2xx. */
+async function relayJson<T>(path: string, init?: RequestInit): Promise<T | null> {
+  const res = await relayFetch(path, init).catch(() => null);
+  return res?.ok ? ((await res.json()) as T) : null;
+}
+
+function postJson(body: unknown): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
 /** Who is online and what they run. Null when signed out or the server didn't answer. */
 export async function relayStatus(): Promise<RelayStatus | null> {
-  const res = await relayFetch("/status").catch(() => null);
-  return res?.ok ? ((await res.json()) as RelayStatus) : null;
+  return relayJson<RelayStatus>("/status");
 }
 
 /**
@@ -169,10 +184,7 @@ export async function relayStatus(): Promise<RelayStatus | null> {
 export async function knockRelayHost(
   deviceId: string,
 ): Promise<{ online: boolean; socket: boolean } | null> {
-  const res = await relayFetch(`/knock/${encodeURIComponent(deviceId)}`, { method: "POST" }).catch(
-    () => null,
-  );
-  return res?.ok ? ((await res.json()) as { online: boolean; socket: boolean }) : null;
+  return relayJson(`/knock/${encodeURIComponent(deviceId)}`, { method: "POST" });
 }
 
 /**
@@ -182,11 +194,7 @@ export async function knockRelayHost(
 export async function postRelayPresence(
   presence: RelayPresence,
 ): Promise<{ status: number; answer: RelayPresenceAnswer | null }> {
-  const res = await relayFetch("/presence", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(presence),
-  });
+  const res = await relayFetch("/presence", postJson(presence));
   if (!res) return { status: 0, answer: null };
   return {
     status: res.status,
@@ -245,15 +253,10 @@ async function fetchRelayTicket(hostDeviceId: string): Promise<RelayTicket> {
   // Display hints only — the trust anchor is the ticket. Without them the host's
   // approval card can only show an opaque id, and a consent prompt the user
   // cannot recognize is one they will click through.
-  const res = await relayFetch("/ticket", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      hostDeviceId,
-      deviceId: clientDeviceId(),
-      deviceName: clientDeviceName(),
-    }),
-  });
+  const res = await relayFetch(
+    "/ticket",
+    postJson({ hostDeviceId, deviceId: clientDeviceId(), deviceName: clientDeviceName() }),
+  );
   if (!res) throw new RelayTicketError("Not signed in.", true);
   if (res.status === 503) {
     throw new RelayTicketError("The relay hub isn't available right now.", true);
@@ -404,6 +407,12 @@ function createConnection(deviceId: string): RelayConnection {
     while (readyWaiters.length) readyWaiters.shift()?.reject(new Error(message));
   }
 
+  /** A terminal answer: record it and release everyone waiting on `ready()`. */
+  function refuse(message: string): void {
+    lastError.set(message);
+    failReady(message);
+  }
+
   /**
    * Why a `ready()` wait ran out. A socket that never opened is a CONNECTION
    * failure — reporting it as "not approved" invents a refusal the host never
@@ -411,7 +420,7 @@ function createConnection(deviceId: string): RelayConnection {
    */
   function notReadyReason(): string {
     if (!connected.get()) return lastError.get() ?? "Couldn't reach that computer.";
-    if (approval.get() === "denied") return "That computer declined this device.";
+    if (approval.get() === "denied") return DECLINED;
     return "That computer didn't answer in time.";
   }
 
@@ -420,6 +429,13 @@ function createConnection(deviceId: string): RelayConnection {
       throw new Error("Not connected to that computer.");
     }
     socket.send(JSON.stringify(frame));
+  }
+
+  /** `send` for a frame nothing waits on: a dead socket already ended what it was about. */
+  function trySend(frame: Record<string, unknown>): void {
+    try {
+      send(frame);
+    } catch {}
   }
 
   function request(frame: Record<string, unknown>, timeoutMs: number | null = REQUEST_TIMEOUT_MS) {
@@ -436,27 +452,18 @@ function createConnection(deviceId: string): RelayConnection {
       try {
         send({ ...frame, id });
       } catch (err) {
-        pending.delete(id);
-        if (entry.timer) clearTimeout(entry.timer);
+        takePending(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
 
-  function resolvePending(id: string, frame: Record<string, unknown>): void {
+  /** Claim a waiting request: forget it and stop its clock. */
+  function takePending(id: string): Pending | undefined {
     const entry = pending.get(id);
-    if (!entry) return;
     pending.delete(id);
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.resolve(frame);
-  }
-
-  function rejectPending(id: string, message: string): void {
-    const entry = pending.get(id);
-    if (!entry) return;
-    pending.delete(id);
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.reject(new Error(message));
+    clearTimeout(entry?.timer);
+    return entry;
   }
 
   /** One inbound frame → local state / handlers. Exported behavior under test. */
@@ -467,11 +474,7 @@ function createConnection(deviceId: string): RelayConnection {
         if (h && typeof h.deviceId === "string") host.set(h);
         // The host answers with `approval`; ask explicitly so a host that only
         // pushes on change still tells us where we stand.
-        try {
-          send({ type: "approve?" });
-        } catch {
-          /* the socket just opened; a throw here is not actionable */
-        }
+        trySend({ type: "approve?" });
         break;
       }
       case "approval": {
@@ -480,10 +483,7 @@ function createConnection(deviceId: string): RelayConnection {
           state === "approved" || state === "pending" || state === "denied" ? state : "unknown",
         );
         if (approval.get() === "approved") settleReady();
-        if (approval.get() === "denied") {
-          failReady("That computer declined this device.");
-          lastError.set("That computer declined this device.");
-        }
+        if (approval.get() === "denied") refuse(DECLINED);
         break;
       }
       case "host-closed":
@@ -499,41 +499,27 @@ function createConnection(deviceId: string): RelayConnection {
       case "pick-folder-result":
       case "list-dir-result":
       case "repo-root-result":
-        if (typeof frame.id === "string") resolvePending(frame.id, frame);
+        if (typeof frame.id === "string") takePending(frame.id)?.resolve(frame);
         break;
-      case "line": {
-        const run = typeof frame.runId === "string" ? runs.get(frame.runId) : undefined;
-        if (run && typeof frame.line === "string") run.onLine(frame.line);
-        break;
-      }
       case "exit": {
         const runId = typeof frame.runId === "string" ? frame.runId : "";
         const run = runs.get(runId);
         if (!run) break;
         runs.delete(runId);
-        run.onExit({
-          code: typeof frame.code === "number" ? frame.code : null,
-          canceled: frame.canceled === true,
-          stderr: typeof frame.stderr === "string" ? frame.stderr : "",
-        });
+        dispatchRunEvent("exit", frame, run);
         break;
       }
-      case "mcp-list": {
-        const run = typeof frame.runId === "string" ? runs.get(frame.runId) : undefined;
-        if (run && typeof frame.id === "string") run.onMcpList?.(frame.id);
-        break;
-      }
+      case "line":
+      case "mcp-list":
       case "mcp-call": {
         const run = typeof frame.runId === "string" ? runs.get(frame.runId) : undefined;
-        if (run && typeof frame.id === "string" && typeof frame.name === "string") {
-          run.onMcpCall?.(frame.id, frame.name, frame.arguments);
-        }
+        if (run) dispatchRunEvent(frame.type, frame, run);
         break;
       }
       case "error": {
         const message = typeof frame.message === "string" ? frame.message : "Relay error";
         lastError.set(message);
-        if (typeof frame.id === "string") rejectPending(frame.id, message);
+        if (typeof frame.id === "string") takePending(frame.id)?.reject(new Error(message));
         if (typeof frame.runId === "string") {
           const run = runs.get(frame.runId);
           if (run) {
@@ -556,13 +542,14 @@ function createConnection(deviceId: string): RelayConnection {
       runs.delete(runId);
       handlers.onExit({ code: null, canceled: false, stderr: `Relay connection lost: ${reason}` });
     }
-    for (const id of [...pending.keys()]) rejectPending(id, `Relay connection lost: ${reason}`);
+    for (const id of [...pending.keys()]) {
+      takePending(id)?.reject(new Error(`Relay connection lost: ${reason}`));
+    }
   }
 
   function reportOffline(): void {
     wakeUntil = 0;
-    lastError.set("That computer is offline.");
-    failReady("That computer is offline.");
+    refuse("That computer is offline.");
   }
 
   async function open(): Promise<void> {
@@ -588,9 +575,9 @@ function createConnection(deviceId: string): RelayConnection {
       } catch (err) {
         if (closedByUs) return;
         const message = err instanceof Error ? err.message : String(err);
+        if (err instanceof RelayTicketError && err.fatal) return refuse(message);
         lastError.set(message);
-        if (err instanceof RelayTicketError && err.fatal) failReady(message);
-        else scheduleRetry();
+        scheduleRetry();
         return;
       }
       if (closedByUs) return;
@@ -638,20 +625,12 @@ function createConnection(deviceId: string): RelayConnection {
       if (event.code === 4403) {
         wakeUntil = 0;
         approval.set("denied");
-        lastError.set("That computer isn't yours to use.");
-        failReady("That computer isn't yours to use.");
-        return;
+        return refuse("That computer isn't yours to use.");
       }
       // 4404 means no socket yet. Right after a knock that is the host on its way.
       if (event.code === 4404) {
         if (Date.now() >= wakeUntil) return reportOffline();
-        if (!retryTimer && !closedByUs) {
-          retryTimer = setTimeout(() => {
-            retryTimer = null;
-            void open();
-          }, WAKE_RETRY_MS);
-        }
-        return;
+        return scheduleRetry(WAKE_RETRY_MS);
       }
       wakeUntil = 0;
       // A host with nothing to do closes its socket, and waking it again costs the
@@ -663,10 +642,11 @@ function createConnection(deviceId: string): RelayConnection {
     };
   }
 
-  function scheduleRetry(): void {
+  /** Reopen later: after `fixedMs`, or after the next backoff step. One timer at a time. */
+  function scheduleRetry(fixedMs?: number): void {
     if (closedByUs || retryTimer) return;
-    const delay = backoff;
-    backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
+    const delay = fixedMs ?? backoff;
+    if (fixedMs === undefined) backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
     retryTimer = setTimeout(() => {
       retryTimer = null;
       void open();
@@ -674,6 +654,12 @@ function createConnection(deviceId: string): RelayConnection {
   }
 
   void open();
+
+  /** One request/response verb, once the host has approved us. */
+  async function ask(frame: Record<string, unknown>, timeoutMs?: number | null) {
+    await conn.ready();
+    return request(frame, timeoutMs);
+  }
 
   const conn: RelayConnection = {
     deviceId,
@@ -685,7 +671,7 @@ function createConnection(deviceId: string): RelayConnection {
     ready(timeoutMs = REQUEST_TIMEOUT_MS) {
       if (connected.get() && approval.get() === "approved") return Promise.resolve();
       if (approval.get() === "denied") {
-        return Promise.reject(new Error("That computer declined this device."));
+        return Promise.reject(new Error(DECLINED));
       }
       if (!retryTimer) void open();
       return new Promise<void>((resolve, reject) => {
@@ -705,8 +691,7 @@ function createConnection(deviceId: string): RelayConnection {
     },
 
     async detect() {
-      await conn.ready();
-      const frame = await request({ type: "detect" });
+      const frame = await ask({ type: "detect" });
       return {
         claudeCode: normalizeDetect(frame.claudeCode),
         cursor: normalizeDetect(frame.cursor),
@@ -714,32 +699,25 @@ function createConnection(deviceId: string): RelayConnection {
     },
 
     async cursorModels(json: boolean) {
-      await conn.ready();
-      const frame = await request({ type: "cursor-models", format: json ? "json" : "text" });
+      const frame = await ask({ type: "cursor-models", format: json ? "json" : "text" });
       return typeof frame.output === "string" ? frame.output : "";
     },
 
     async pickFolder() {
-      await conn.ready();
       // No timeout: this blocks on a native dialog on the other machine.
-      const frame = await request({ type: "pick-folder" }, null);
+      const frame = await ask({ type: "pick-folder" }, null);
       return typeof frame.path === "string" ? frame.path : null;
     },
 
     async listDir(path?: string) {
-      await conn.ready();
       // Default timeout: unlike `pick-folder` this never waits on a human.
-      const frame = await request({
-        type: "list-dir",
-        ...(path !== undefined ? { path } : {}),
-      });
+      const frame = await ask({ type: "list-dir", ...(path !== undefined ? { path } : {}) });
       return normalizeDirListing(frame);
     },
 
     async repoRoots(paths: string[]) {
       if (!paths.length) return [];
-      await conn.ready();
-      const frame = await request({ type: "repo-root", paths });
+      const frame = await ask({ type: "repo-root", paths });
       const roots = Array.isArray(frame.roots) ? frame.roots : [];
       // Never trust the host to have kept the shape: callers index this against
       // their own array, so pad/trim to the length they asked about.
@@ -762,19 +740,11 @@ function createConnection(deviceId: string): RelayConnection {
     },
 
     stopRun(runId: string) {
-      try {
-        send({ type: "stop", runId });
-      } catch {
-        // socket already gone — the run died with it
-      }
+      trySend({ type: "stop", runId });
     },
 
     mcpResult(id: string, result: unknown) {
-      try {
-        send({ type: "mcp-result", id, result });
-      } catch {
-        // the run is over; the far side has nothing to answer
-      }
+      trySend({ type: "mcp-result", id, result });
     },
 
     close() {
