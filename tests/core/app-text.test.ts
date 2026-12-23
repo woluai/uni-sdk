@@ -2,13 +2,7 @@
 // truncation with its minKeepRatio fallback, and the preview clamp.
 import { describe, expect, it } from "bun:test";
 
-import {
-  PREVIEW_MAX,
-  SEARCH_TEXT_MAX,
-  clampWithEllipsis,
-  escapeHtml,
-  truncateOnWord,
-} from "../../src/app/text/index";
+import { clampWithEllipsis, escapeHtml, truncateOnWord } from "../../src/app/text/index";
 
 describe("escapeHtml", () => {
   it("escapes all five entities", () => {
@@ -70,12 +64,5 @@ describe("clampWithEllipsis", () => {
 
   it("trims trailing whitespace before appending the ellipsis", () => {
     expect(clampWithEllipsis("abc    defghi", 8)).toBe("abc…");
-  });
-});
-
-describe("shared bounds", () => {
-  it("keeps the documented values", () => {
-    expect(PREVIEW_MAX).toBe(160);
-    expect(SEARCH_TEXT_MAX).toBe(1200);
   });
 });

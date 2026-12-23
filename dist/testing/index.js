@@ -6246,7 +6246,7 @@ class UnifiedAI extends Core {
         } catch {}
         let freshToken;
         try {
-          freshToken = await this.refreshAccessToken();
+          freshToken = await this.refreshAccessToken(currentToken);
         } catch (err) {
           await this.onAuthFailure();
           if (err instanceof UnifiedError)
@@ -6321,7 +6321,7 @@ class UnifiedAI extends Core {
       return this.resolveTrustedToken();
     throw oauthUnavailable("no token configured");
   }
-  async refreshAccessToken() {
+  async refreshAccessToken(_rejectedToken) {
     if (this.options.token !== undefined) {
       if (this.trustedRefreshPromise)
         return this.trustedRefreshPromise;
@@ -6410,5 +6410,5 @@ export {
   createLocalSharingRuntime
 };
 
-//# debugId=45899261A8EAFB1E64756E2164756E21
+//# debugId=19B50977A94DF2DD64756E2164756E21
 //# sourceMappingURL=index.js.map

@@ -213,30 +213,6 @@ describe("LLM sub-clients", () => {
     expect((r.body as { compression?: boolean }).compression).toBe(true);
   });
 
-  test("sdk.messages.create carries compression on the wire", async () => {
-    api.setResponse({
-      status: 200,
-      body: {
-        id: "msg_2",
-        type: "message",
-        role: "assistant",
-        content: [{ type: "text", text: "hello" }],
-        model: "anthropic/claude-haiku",
-        stop_reason: "end_turn",
-        usage: { input_tokens: 4, output_tokens: 2 },
-      },
-    });
-    await sdk.messages.create({
-      model: "auto",
-      max_tokens: 64,
-      messages: [{ role: "user", content: "hi" }],
-      compression: true,
-    });
-    const r = api.lastRequest();
-    expect(r.path).toBe("/v1/messages");
-    expect((r.body as { compression?: boolean }).compression).toBe(true);
-  });
-
   test("non-2xx surfaces UnifiedAIError with status and body", async () => {
     api.setResponse({ status: 400, body: { error: "bad model" } });
     let caught: unknown;

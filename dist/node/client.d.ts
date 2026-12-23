@@ -129,7 +129,7 @@ export declare class UnifiedAI extends BaseUnifiedAI {
     identity(): Identity;
     signOut(): Promise<void>;
     protected getInitialAccessToken(): Promise<string>;
-    protected refreshAccessToken(): Promise<string>;
+    protected refreshAccessToken(rejectedToken: string): Promise<string>;
     protected onAuthFailure(): Promise<void>;
     /**
      * Single-flight: concurrent callers share one refresh promise per cycle.

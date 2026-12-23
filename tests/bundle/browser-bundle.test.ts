@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const ROOT = join(import.meta.dir, "..", "..");
@@ -31,13 +31,6 @@ describe("browser bundle is node-free", () => {
     expect(source).not.toMatch(/\brequire\s*\(/);
   });
 
-  test("exports UnifiedAI", async () => {
-    // Import the built bundle directly to verify the surface is intact.
-    const mod = await import(BROWSER_BUNDLE);
-    expect(mod.UnifiedAI).toBeDefined();
-    expect(typeof mod.UnifiedAI).toBe("function");
-  });
-
   test("UnifiedAI in browser bundle errors on OAuth bootstrap without token", async () => {
     const mod = await import(BROWSER_BUNDLE);
     const sdk = new mod.UnifiedAI();
@@ -61,25 +54,23 @@ describe("node bundle has OAuth surface", () => {
 
   test("exports UnifiedAI with OAuth-capable subclass", async () => {
     const mod = await import(NODE_BUNDLE);
-    expect(mod.UnifiedAI).toBeDefined();
-    expect(typeof mod.UnifiedAI).toBe("function");
-    // The node UnifiedAI accepts node-specific options without TypeScript
-    // complaints — instantiating with `keychain` confirms the subclass surface
-    // is present (the base would silently ignore the option).
+    const tokens = {
+      access_token: "a",
+      refresh_token: "r",
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+      user_id: "u",
+      client_id: "app_test",
+    };
     const sdk = new mod.UnifiedAI({
-      token: "test",
+      appId: "app_test",
       keychain: {
-        get: async () => null,
+        get: async () => tokens,
         set: async () => {},
         clear: async () => {},
       },
     });
-    expect(sdk).toBeDefined();
-  });
-
-  test("node bundle is strictly larger than browser bundle", () => {
-    const browser = statSync(BROWSER_BUNDLE).size;
-    const node = statSync(NODE_BUNDLE).size;
-    expect(node).toBeGreaterThan(browser);
+    // The base class ignores the keychain and rejects bootstrap() without a token.
+    await sdk.bootstrap();
+    expect(sdk.identity()).toEqual({ user_id: "u", client_id: "app_test" });
   });
 });

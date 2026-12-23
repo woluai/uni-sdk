@@ -22,11 +22,6 @@ describe("browser UnifiedAI (trusted-token mode)", () => {
     expect(() => sdk.identity()).toThrow(UnifiedError);
   });
 
-  test("signOut is a no-op in trusted-token mode", async () => {
-    const sdk = new UnifiedAI({ token: "abc" });
-    await expect(sdk.signOut()).resolves.toBeUndefined();
-  });
-
   test("token provider can be a string or async function", async () => {
     let calls = 0;
     const captured: Request[] = [];

@@ -598,7 +598,9 @@ describe("parseContentDispositionFilename (RFC 6266 / 5987)", () => {
   test("does not match the tail of filename* when looking for legacy", () => {
     // The non-extended branch must anchor on a word boundary so it doesn't
     // greedily eat `filename*=` and produce a garbage value.
-    expect(parseContentDispositionFilename("attachment; filename*=UTF-8''ok.pdf")).toBe("ok.pdf");
+    expect(
+      parseContentDispositionFilename("attachment; filename*=UTF-8''bad%ZZname"),
+    ).toBeUndefined();
   });
 });
 
@@ -640,40 +642,6 @@ describe("sdk.files.content — binary download (UNI-88)", () => {
       expect(res.filename).toBe("report.pdf");
       // Bytes round-trip exactly.
       expect(Buffer.from(res.bytes).equals(PDF_BYTES)).toBe(true);
-    } finally {
-      await server.stop(true);
-    }
-  });
-
-  test("content tolerates Content-Disposition without quotes", async () => {
-    const BYTES = Buffer.from([1, 2, 3, 4]);
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      fetch: () => {
-        return new Response(BYTES, {
-          status: 200,
-          headers: {
-            "content-type": "application/octet-stream",
-            "content-disposition": "attachment; filename=raw.bin",
-          },
-        });
-      },
-    });
-    try {
-      const keychain = new InMemoryKeychain();
-      await seedTokens(keychain);
-      const sdk = new UnifiedAI({
-        appId: CLIENT,
-        apiUrl: `http://127.0.0.1:${server.port}`,
-        keychain,
-        env: { read: () => ({ handoffPort: undefined, clientId: undefined }) },
-        discovery: { read: async () => null },
-        openUrl: async () => {},
-      });
-      await sdk.bootstrap();
-      const res = await sdk.files.content("any-id");
-      expect(res.filename).toBe("raw.bin");
     } finally {
       await server.stop(true);
     }

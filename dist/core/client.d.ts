@@ -201,9 +201,9 @@ export declare class UnifiedAI extends Core {
      * Returns a fresh access token after a 401. The base implementation
      * coalesces concurrent calls when in trusted-token mode so a host whose
      * provider does real I/O (HTTP, IPC, keychain) only sees one refresh per
-     * burst of 401s.
+     * burst of 401s. `rejectedToken` is the one that got the 401.
      */
-    protected refreshAccessToken(): Promise<string>;
+    protected refreshAccessToken(_rejectedToken: string): Promise<string>;
     /** Cleanup hook fired when refresh fails or a retry still 401s. */
     protected onAuthFailure(): Promise<void>;
     protected resolveTrustedToken(): Promise<string>;

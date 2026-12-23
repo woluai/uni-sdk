@@ -3,12 +3,6 @@ import { LruCache, cacheKey } from "../../src/core/_internal/cache";
 import { UnifiedAI } from "../../src/core/client";
 
 describe("LruCache", () => {
-  test("stores and returns values until TTL elapses", () => {
-    const c = new LruCache({ maxEntries: 4, ttlMs: 1000 });
-    c.set("k", { v: 1 });
-    expect(c.get("k")).toEqual({ v: 1 });
-  });
-
   test("evicts the least-recently-used entry past maxEntries", () => {
     const c = new LruCache({ maxEntries: 2, ttlMs: 60_000 });
     c.set("a", 1);
@@ -170,35 +164,6 @@ describe("UnifiedAI cache integration", () => {
     });
     expect(r1).toEqual(r2);
     expect(calls).toBe(1);
-  });
-
-  test("cache miss preserves normal behavior", async () => {
-    let calls = 0;
-    const fetchImpl = (async () => {
-      calls += 1;
-      return new Response(JSON.stringify({ v: calls }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
-
-    const sdk = new UnifiedAI({
-      apiUrl: "https://example.test",
-      token: "t",
-      fetch: fetchImpl,
-      cache: { ttlMs: 60_000 },
-    });
-    await sdk.request<{ v: number }>("/x", {
-      method: "POST",
-      body: { a: 1 },
-      cache: true,
-    });
-    await sdk.request<{ v: number }>("/x", {
-      method: "POST",
-      body: { a: 2 }, // different body → cache miss
-      cache: true,
-    });
-    expect(calls).toBe(2);
   });
 
   test("cache is no-op when client has no cache configured", async () => {

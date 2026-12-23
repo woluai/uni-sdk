@@ -17,12 +17,13 @@ interface Harness {
 
 // Bootstrap via a real PKCE round-trip against the fake web auth server so
 // the refresh token is one the fake will actually accept on /oauth/token.
-async function startSdk(): Promise<Harness> {
+async function startSdk(fetchImpl?: typeof fetch): Promise<Harness> {
   const web = await startFakeWebAuth({ userId: USER, expectedClientId: CLIENT });
   const api = await startFakeApi();
   const keychain = new InMemoryKeychain();
   const sdk = new UnifiedAI({
     appId: CLIENT,
+    ...(fetchImpl && { fetch: fetchImpl }),
     apiUrl: api.baseUrl,
     tokenUrl: web.tokenUrl,
     authorizeUrl: web.authorizeUrl,
@@ -79,6 +80,32 @@ describe("transport refresh-on-401", () => {
         Array.from({ length: N }, () => h.sdk.request<{ ok: boolean }>("/v1/ping")),
       );
       expect(results.every((r) => r.ok)).toBe(true);
+      expect(h.web.refreshCallCount()).toBe(1);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("a 401 that lands after the refresh retries with the new token, without refreshing again", async () => {
+    let release = () => {};
+    const refreshed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let held = false;
+    const h = await startSdk((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await fetch(input, init);
+      if (res.status === 401 && !held) {
+        held = true;
+        await refreshed;
+      }
+      return res;
+    }) as typeof fetch);
+    try {
+      h.api.setValidAccessTokens([]);
+      const requests = [h.sdk.request("/v1/ping"), h.sdk.request("/v1/ping")];
+      await Promise.race(requests); // the one not held has refreshed and finished
+      release();
+      await Promise.all(requests);
       expect(h.web.refreshCallCount()).toBe(1);
     } finally {
       await h.cleanup();

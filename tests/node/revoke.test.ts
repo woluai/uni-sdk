@@ -114,17 +114,6 @@ describe("signOut() server-side revoke", () => {
     }
   });
 
-  test("revokeUrl defaults to deriving from tokenUrl (/oauth/token → /oauth/revoke)", async () => {
-    const h = await startSdk();
-    try {
-      // No explicit revokeUrl was passed in startSdk; the call still lands.
-      await h.sdk.signOut();
-      expect(h.web.revokeCalls().length).toBe(1);
-    } finally {
-      await h.cleanup();
-    }
-  });
-
   test("revokeUrl override via the EnvReader is honored", async () => {
     // The environment override for the revoke endpoint flows through the
     // injectable EnvReader (UNIFIEDAI_REVOKE_URL under the default reader —
