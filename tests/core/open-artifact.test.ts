@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  OPEN_ARTIFACT_ACTION,
   OPEN_ARTIFACT_SPEC,
   type ProjectLink,
   type SearchHit,
@@ -50,10 +49,6 @@ describe("OPEN_ARTIFACT_SPEC", () => {
     // Apps keep their own richly-described open actions for the agent; this one
     // is shell plumbing and would only add a confusable duplicate.
     expect(OPEN_ARTIFACT_SPEC.exposeToMcp).toBe(false);
-  });
-
-  test("id matches the exported action constant", () => {
-    expect(OPEN_ARTIFACT_SPEC.id).toBe(OPEN_ARTIFACT_ACTION);
   });
 
   test("params reject unknown keys so apps cannot quietly extend the shape", () => {

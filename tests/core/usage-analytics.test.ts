@@ -134,26 +134,31 @@ test("history pads local calendar days and safely aggregates additive model rows
 });
 
 test("history follows local calendar boundaries through spring and fall DST", () => {
-  for (const [month, day] of [
-    [2, 9],
-    [10, 2],
-  ] as const) {
-    const now = new Date(2026, month, day, 12).getTime();
-    const yesterday = new Date(2026, month, day - 1);
-    const today = new Date(2026, month, day);
-    const result = aggregateUsageHistory(
-      [
-        { timestamp: yesterday.getTime(), model: "model", tokens: 2 },
-        { timestamp: today.getTime() - 1, model: "model", tokens: 3 },
-        { timestamp: today.getTime(), model: "model", tokens: 7 },
-      ],
-      { now, days: 3 },
-    );
-    expect(result?.days.map((bucket) => bucket.tokens)).toEqual([0, 5, 7]);
-    expect(result?.days[1]?.startsAt).toBe(yesterday.getTime());
-    expect(result?.days[2]?.startsAt).toBe(today.getTime());
-    if (process.env.TZ === "America/New_York") {
+  const tz = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    for (const [month, day] of [
+      [2, 9],
+      [10, 2],
+    ] as const) {
+      const now = new Date(2026, month, day, 12).getTime();
+      const yesterday = new Date(2026, month, day - 1);
+      const today = new Date(2026, month, day);
+      const result = aggregateUsageHistory(
+        [
+          { timestamp: yesterday.getTime(), model: "model", tokens: 2 },
+          { timestamp: today.getTime() - 1, model: "model", tokens: 3 },
+          { timestamp: today.getTime(), model: "model", tokens: 7 },
+        ],
+        { now, days: 3 },
+      );
+      expect(result?.days.map((bucket) => bucket.tokens)).toEqual([0, 5, 7]);
+      expect(result?.days[1]?.startsAt).toBe(yesterday.getTime());
+      expect(result?.days[2]?.startsAt).toBe(today.getTime());
       expect(today.getTime() - yesterday.getTime()).toBe((month === 2 ? 23 : 25) * 3_600_000);
     }
+  } finally {
+    // bun test runs in UTC with TZ unset; deleting it would fall back to the machine zone.
+    process.env.TZ = tz ?? "UTC";
   }
 });

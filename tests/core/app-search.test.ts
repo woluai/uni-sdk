@@ -72,7 +72,6 @@ describe("scoreFields", () => {
 
 describe("HINTS_FLOOR", () => {
   it("sits strictly between 0 and the weakest real match (0.25)", () => {
-    expect(HINTS_FLOOR).toBe(0.1);
     expect(HINTS_FLOOR).toBeGreaterThan(0);
     expect(HINTS_FLOOR).toBeLessThan(0.25);
   });

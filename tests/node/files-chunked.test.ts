@@ -445,7 +445,7 @@ describe("sdk.files — chunked upload", () => {
         apiUrl: `http://127.0.0.1:${server.port}`,
         token: "test-token",
       });
-      const payload = Buffer.alloc(CHUNK_SIZE, 0xcc);
+      const payload = Buffer.alloc(CHUNK_SIZE + 1, 0xcc);
       const blob = new Blob([payload], { type: "video/mp4" });
       const file = await sdk.files.create(blob, {
         filename: "v.mp4",

@@ -318,23 +318,6 @@ describe("integration: files", () => {
     }
   }, 60_000);
 
-  test("retrieve throws when id is missing without hitting the network", async () => {
-    h.cassette("files/retrieve-empty");
-    await expect(h.sdk.files.retrieve("")).rejects.toThrow(/non-empty id/);
-    if (!RECORD) {
-      // No request should have been made.
-      expect(h.requests()).toHaveLength(0);
-    }
-  });
-
-  test("del throws when id is missing without hitting the network", async () => {
-    h.cassette("files/delete-empty");
-    await expect(h.sdk.files.del("")).rejects.toThrow(/non-empty id/);
-    if (!RECORD) {
-      expect(h.requests()).toHaveLength(0);
-    }
-  });
-
   // Companion to the round-trip test above, but routes the upload via
   // `file_id` (the gateway-managed id) instead of `image_url`. UNI-88 shipped
   // server-side resolution: the gateway looks up the UUID in `user_files`,

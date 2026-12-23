@@ -51,7 +51,9 @@ describe("sdk.users.me()", () => {
   });
 
   test("passes an AbortSignal through to the underlying request", async () => {
-    const fakeFetch = (async () => {
+    let signal: AbortSignal | null | undefined;
+    const fakeFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      signal = init?.signal;
       return new Response(JSON.stringify(canned), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -65,7 +67,10 @@ describe("sdk.users.me()", () => {
     });
 
     const controller = new AbortController();
-    await expect(sdk.users.me({ signal: controller.signal })).resolves.toEqual(canned);
+    await sdk.users.me({ signal: controller.signal });
+    controller.abort();
+
+    expect(signal?.aborted).toBe(true);
   });
 });
 
@@ -108,7 +113,9 @@ describe("sdk.users.get(id)", () => {
   });
 
   test("passes an AbortSignal through to the underlying request", async () => {
-    const fakeFetch = (async () => {
+    let signal: AbortSignal | null | undefined;
+    const fakeFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      signal = init?.signal;
       return new Response(JSON.stringify(cannedPublic), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -122,9 +129,10 @@ describe("sdk.users.get(id)", () => {
     });
 
     const controller = new AbortController();
-    await expect(sdk.users.get("user_456", { signal: controller.signal })).resolves.toEqual(
-      cannedPublic,
-    );
+    await sdk.users.get("user_456", { signal: controller.signal });
+    controller.abort();
+
+    expect(signal?.aborted).toBe(true);
   });
 
   test("404 with code user_not_found rejects with NotFoundError carrying the status and body", async () => {
