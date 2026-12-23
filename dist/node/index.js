@@ -9140,7 +9140,7 @@ class UnifiedAI extends Core {
         } catch {}
         let freshToken;
         try {
-          freshToken = await this.refreshAccessToken();
+          freshToken = await this.refreshAccessToken(currentToken);
         } catch (err) {
           await this.onAuthFailure();
           if (err instanceof UnifiedError)
@@ -9215,7 +9215,7 @@ class UnifiedAI extends Core {
       return this.resolveTrustedToken();
     throw oauthUnavailable("no token configured");
   }
-  async refreshAccessToken() {
+  async refreshAccessToken(_rejectedToken) {
     if (this.options.token !== undefined) {
       if (this.trustedRefreshPromise)
         return this.trustedRefreshPromise;
@@ -9746,9 +9746,12 @@ class UnifiedAI2 extends UnifiedAI {
     }
     return this.tokens.access_token;
   }
-  async refreshAccessToken() {
+  async refreshAccessToken(rejectedToken) {
     if (this.options.token !== undefined)
-      return super.refreshAccessToken();
+      return super.refreshAccessToken(rejectedToken);
+    if (!this.refreshPromise && this.tokens && this.tokens.access_token !== rejectedToken) {
+      return this.tokens.access_token;
+    }
     const fresh = await this.ensureFreshToken();
     return fresh.access_token;
   }
@@ -10229,5 +10232,5 @@ export {
   webTools
 };
 
-//# debugId=4F49E1886C45C0ED64756E2164756E21
+//# debugId=B4FE0C26DEBF559A64756E2164756E21
 //# sourceMappingURL=index.js.map
