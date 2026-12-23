@@ -303,6 +303,14 @@ describe("session surface (node OAuth)", () => {
   test("proactive refresh is disabled when skew is 0", async () => {
     const h = await startSdk({ refreshSkewSeconds: 0 });
     try {
+      // Re-bootstrap from a token about to expire: without the skew guard its
+      // timer would fire inside the wait below.
+      const tokens = await h.keychain.get(CLIENT);
+      if (!tokens) throw new Error("expected tokens");
+      await h.sdk.signOut();
+      await h.keychain.set(CLIENT, { ...tokens, expires_at: (Date.now() + 50) / 1000 });
+      await h.sdk.bootstrap();
+
       await new Promise((r) => setTimeout(r, 200));
       expect(h.web.refreshCallCount()).toBe(0);
     } finally {

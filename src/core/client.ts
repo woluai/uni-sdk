@@ -593,7 +593,7 @@ export class UnifiedAI extends Core {
         }
         let freshToken: string;
         try {
-          freshToken = await this.refreshAccessToken();
+          freshToken = await this.refreshAccessToken(currentToken);
         } catch (err) {
           await this.onAuthFailure();
           // Surface as a typed auth error so the outer retry classifier
@@ -739,9 +739,9 @@ export class UnifiedAI extends Core {
    * Returns a fresh access token after a 401. The base implementation
    * coalesces concurrent calls when in trusted-token mode so a host whose
    * provider does real I/O (HTTP, IPC, keychain) only sees one refresh per
-   * burst of 401s.
+   * burst of 401s. `rejectedToken` is the one that got the 401.
    */
-  protected async refreshAccessToken(): Promise<string> {
+  protected async refreshAccessToken(_rejectedToken: string): Promise<string> {
     if (this.options.token !== undefined) {
       if (this.trustedRefreshPromise) return this.trustedRefreshPromise;
       const p = this.resolveTrustedToken().finally(() => {

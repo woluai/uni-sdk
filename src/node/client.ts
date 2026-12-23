@@ -403,8 +403,12 @@ export class UnifiedAI extends BaseUnifiedAI {
     return this.tokens.access_token;
   }
 
-  protected override async refreshAccessToken(): Promise<string> {
-    if (this.options.token !== undefined) return super.refreshAccessToken();
+  protected override async refreshAccessToken(rejectedToken: string): Promise<string> {
+    if (this.options.token !== undefined) return super.refreshAccessToken(rejectedToken);
+    // A 401 that lands after another request already refreshed: use that token, don't rotate again.
+    if (!this.refreshPromise && this.tokens && this.tokens.access_token !== rejectedToken) {
+      return this.tokens.access_token;
+    }
     const fresh = await this.ensureFreshToken();
     return fresh.access_token;
   }
