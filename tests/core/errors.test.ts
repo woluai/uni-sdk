@@ -295,8 +295,8 @@ describe("fetch path throws typed errors", () => {
       fetch: fakeFetch,
       token: "abc",
     });
-    // The client retries once with a fresh token before surfacing the
-    // failure. Whether the underlying class name is UnifiedAIAuthError
+    // A static token can't be refreshed, so the client surfaces the first
+    // 401 instead of resending the same token. Whether the underlying class name is UnifiedAIAuthError
     // (still-401 after refresh) or AuthenticationError (initial 401 with
     // no refresh available), consumers branching on instanceof
     // AuthenticationError must catch both — UnifiedAIAuthError extends
@@ -310,7 +310,7 @@ describe("fetch path throws typed errors", () => {
       expect((err as AuthenticationError).status).toBe(401);
       expect((err as AuthenticationError).requestId).toBe("req_401");
     }
-    expect(call).toBe(2);
+    expect(call).toBe(1);
   });
 
   test("429 usage limit dispatched as UsageLimitError", async () => {

@@ -221,4 +221,72 @@ describe("browser UnifiedAI (trusted-token mode)", () => {
     // fails again; the terminal state must still be a single `expired`.
     expect(events.filter((e) => e.type === "expired").length).toBe(1);
   });
+  describe("401 when the provider has no new token", () => {
+    function counting401() {
+      let requests = 0;
+      const seen: string[] = [];
+      const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests++;
+        seen.push(new Request(input as string, init).headers.get("authorization") ?? "");
+        return new Response(JSON.stringify({ message: "token rejected" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+      return { fakeFetch, count: () => requests, seen };
+    }
+
+    for (const [label, refreshed] of [
+      ["the same token", "dead-token"],
+      ["an empty token", ""],
+    ] as const) {
+      test(`refresh returning ${label} sends 1 request, not 2`, async () => {
+        const { fakeFetch, count } = counting401();
+        let calls = 0;
+        const sdk = new UnifiedAI({
+          apiUrl: "https://example.test",
+          fetch: fakeFetch,
+          token: async () => (calls++ === 0 ? "dead-token" : refreshed),
+        });
+        const events: SessionEvent[] = [];
+        sdk.session.onChange((e) => events.push(e));
+
+        let thrown: unknown;
+        try {
+          await sdk.usage.get();
+        } catch (err) {
+          thrown = err;
+        }
+        expect(count()).toBe(1);
+        expect(calls).toBe(2); // initial read + one refresh attempt
+        // Callers see the same error the second 401 used to produce.
+        expect(thrown).toBeInstanceOf(UnifiedAIAuthError);
+        expect((thrown as UnifiedAIAuthError).code).toBe("auth_retry_still_unauthorized");
+        expect((thrown as UnifiedAIAuthError).status).toBe(401);
+        expect((thrown as UnifiedAIAuthError).body).toEqual({ message: "token rejected" });
+        expect(sdk.session.status).toBe("expired");
+        expect(events.filter((e) => e.type === "expired").length).toBe(1);
+      });
+    }
+
+    test("refresh returning a new token still resends once", async () => {
+      const { fakeFetch, count, seen } = counting401();
+      let calls = 0;
+      const sdk = new UnifiedAI({
+        apiUrl: "https://example.test",
+        fetch: fakeFetch,
+        token: async () => `token-${++calls}`,
+      });
+
+      let thrown: unknown;
+      try {
+        await sdk.usage.get();
+      } catch (err) {
+        thrown = err;
+      }
+      expect(count()).toBe(2);
+      expect(seen).toEqual(["Bearer token-1", "Bearer token-2"]);
+      expect((thrown as UnifiedAIAuthError).code).toBe("auth_retry_still_unauthorized");
+    });
+  });
 });
