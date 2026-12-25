@@ -9220,7 +9220,7 @@ class UnifiedAI extends Core {
       return this.resolveTrustedToken();
     throw oauthUnavailable("no token configured");
   }
-  async refreshAccessToken(_rejectedToken) {
+  async refreshAccessToken(rejectedToken) {
     if (this.options.token !== undefined) {
       if (this.trustedRefreshPromise)
         return this.trustedRefreshPromise;
@@ -9229,7 +9229,10 @@ class UnifiedAI extends Core {
           this.trustedRefreshPromise = undefined;
       });
       this.trustedRefreshPromise = p;
-      p.then(() => this.session.markRefreshed(), () => {});
+      p.then((token) => {
+        if (token && token !== rejectedToken)
+          this.session.markRefreshed();
+      }, () => {});
       return p;
     }
     throw oauthUnavailable("no refresh strategy available");
@@ -10237,5 +10240,5 @@ export {
   webTools
 };
 
-//# debugId=8F35CBDFF91E7ABC64756E2164756E21
+//# debugId=5F54B99D0E488A7264756E2164756E21
 //# sourceMappingURL=index.js.map
