@@ -9135,8 +9135,9 @@ class UnifiedAI extends Core {
     const runOnce = async () => {
       let res = await send(currentToken);
       if (res.status === 401) {
+        let rejected401;
         try {
-          await drainResponse(res);
+          rejected401 = await readErrorBody(res);
         } catch {}
         let freshToken;
         try {
@@ -9146,6 +9147,10 @@ class UnifiedAI extends Core {
           if (err instanceof UnifiedError)
             throw err;
           throw new UnifiedAIAuthError("auth_refresh_failed", err instanceof Error ? err.message : "refresh failed", undefined, undefined, undefined, err);
+        }
+        if (!freshToken || freshToken === currentToken) {
+          await this.onAuthFailure();
+          throw new UnifiedAIAuthError("auth_retry_still_unauthorized", `request 401 and refresh returned no new token: ${formatBody(rejected401)}`, 401, rejected401, headersToRecord(res.headers));
         }
         currentToken = freshToken;
         res = await send(freshToken);
@@ -9215,7 +9220,7 @@ class UnifiedAI extends Core {
       return this.resolveTrustedToken();
     throw oauthUnavailable("no token configured");
   }
-  async refreshAccessToken(_rejectedToken) {
+  async refreshAccessToken(rejectedToken) {
     if (this.options.token !== undefined) {
       if (this.trustedRefreshPromise)
         return this.trustedRefreshPromise;
@@ -9224,7 +9229,10 @@ class UnifiedAI extends Core {
           this.trustedRefreshPromise = undefined;
       });
       this.trustedRefreshPromise = p;
-      p.then(() => this.session.markRefreshed(), () => {});
+      p.then((token) => {
+        if (token && token !== rejectedToken)
+          this.session.markRefreshed();
+      }, () => {});
       return p;
     }
     throw oauthUnavailable("no refresh strategy available");
@@ -10232,5 +10240,5 @@ export {
   webTools
 };
 
-//# debugId=B4FE0C26DEBF559A64756E2164756E21
+//# debugId=5F54B99D0E488A7264756E2164756E21
 //# sourceMappingURL=index.js.map

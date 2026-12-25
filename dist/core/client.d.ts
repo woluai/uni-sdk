@@ -203,7 +203,7 @@ export declare class UnifiedAI extends Core {
      * provider does real I/O (HTTP, IPC, keychain) only sees one refresh per
      * burst of 401s. `rejectedToken` is the one that got the 401.
      */
-    protected refreshAccessToken(_rejectedToken: string): Promise<string>;
+    protected refreshAccessToken(rejectedToken: string): Promise<string>;
     /** Cleanup hook fired when refresh fails or a retry still 401s. */
     protected onAuthFailure(): Promise<void>;
     protected resolveTrustedToken(): Promise<string>;

@@ -120,6 +120,13 @@
   upgrading through unified-api with a bearer subprotocol. One ticket covers
   host-wake (4404) retries while it is still valid; near-expiry and refused
   handshakes fetch a fresh ticket. Open sockets send a literal `ping` every 25 s.
+- After a 401, a request is sent again only if the token provider returns a new
+  token. An empty or unchanged token now fails at once with the same
+  `auth_retry_still_unauthorized` error (status 401, the first response's body
+  and headers) instead of being resent. A same-token resend could only succeed
+  if the 401 came from a transient server-side token lookup error; that 401 is
+  now surfaced instead of retried. In trusted-token mode, an empty or unchanged
+  token no longer emits `refreshed` before `expired`.
 
 ### Fixed
 

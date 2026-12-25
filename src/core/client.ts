@@ -577,15 +577,18 @@ export class UnifiedAI extends Core {
     const runOnce = async (): Promise<Response> => {
       let res = await send(currentToken);
       if (res.status === 401) {
-        // drainResponse swallows body-read errors internally, but a body
+        // readErrorBody swallows body-read errors internally, but a body
         // stream that throws synchronously on read (rare; some
         // gateway/proxy combinations) could still propagate. If it does,
         // we must NOT let it escape as a generic Error — the outer retry
         // classifier would treat it as a retryable network blip and the
         // 401 path would silently restart. Wrap defensively so the
-        // auth-failure contract stays terminal.
+        // auth-failure contract stays terminal. The body is kept (not just
+        // drained) in case the refresh yields no new token and this 401
+        // becomes the terminal error.
+        let rejected401: unknown;
         try {
-          await drainResponse(res);
+          rejected401 = await readErrorBody(res);
         } catch {
           // Body drain failure on a 401 is non-fatal here: we already know
           // the request failed auth, the socket may or may not be reusable,
@@ -609,6 +612,20 @@ export class UnifiedAI extends Core {
             undefined,
             undefined,
             err,
+          );
+        }
+        // An empty token can't authenticate, and resending the same rejected
+        // token could only succeed if the 401 came from a transient
+        // server-side token lookup error. Surface that 401 now instead of
+        // retrying it, with the error a second 401 would produce.
+        if (!freshToken || freshToken === currentToken) {
+          await this.onAuthFailure();
+          throw new UnifiedAIAuthError(
+            "auth_retry_still_unauthorized",
+            `request 401 and refresh returned no new token: ${formatBody(rejected401)}`,
+            401,
+            rejected401,
+            headersToRecord(res.headers),
           );
         }
         currentToken = freshToken;
@@ -741,7 +758,7 @@ export class UnifiedAI extends Core {
    * provider does real I/O (HTTP, IPC, keychain) only sees one refresh per
    * burst of 401s. `rejectedToken` is the one that got the 401.
    */
-  protected async refreshAccessToken(_rejectedToken: string): Promise<string> {
+  protected async refreshAccessToken(rejectedToken: string): Promise<string> {
     if (this.options.token !== undefined) {
       if (this.trustedRefreshPromise) return this.trustedRefreshPromise;
       const p = this.resolveTrustedToken().finally(() => {
@@ -752,8 +769,12 @@ export class UnifiedAI extends Core {
       // caller. Attach to `p` (shared by all callers) rather than awaiting
       // here so the single-flight contract is preserved. The rejection
       // branch is a no-op — the real failure propagates via the returned `p`.
+      // An empty or unchanged token is not a refresh: the caller fails with
+      // `expired`, so emitting `refreshed` first would be a false signal.
       p.then(
-        () => this.session.markRefreshed(),
+        (token) => {
+          if (token && token !== rejectedToken) this.session.markRefreshed();
+        },
         () => {},
       );
       return p;
