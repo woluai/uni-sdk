@@ -614,8 +614,10 @@ export class UnifiedAI extends Core {
             err,
           );
         }
-        // Resending with an empty or the same rejected token is a guaranteed
-        // second 401: fail now with the error that second 401 would produce.
+        // An empty token can't authenticate, and resending the same rejected
+        // token could only succeed if the 401 came from a transient
+        // server-side token lookup error. Surface that 401 now instead of
+        // retrying it, with the error a second 401 would produce.
         if (!freshToken || freshToken === currentToken) {
           await this.onAuthFailure();
           throw new UnifiedAIAuthError(
@@ -756,7 +758,7 @@ export class UnifiedAI extends Core {
    * provider does real I/O (HTTP, IPC, keychain) only sees one refresh per
    * burst of 401s. `rejectedToken` is the one that got the 401.
    */
-  protected async refreshAccessToken(_rejectedToken: string): Promise<string> {
+  protected async refreshAccessToken(rejectedToken: string): Promise<string> {
     if (this.options.token !== undefined) {
       if (this.trustedRefreshPromise) return this.trustedRefreshPromise;
       const p = this.resolveTrustedToken().finally(() => {
@@ -767,8 +769,12 @@ export class UnifiedAI extends Core {
       // caller. Attach to `p` (shared by all callers) rather than awaiting
       // here so the single-flight contract is preserved. The rejection
       // branch is a no-op — the real failure propagates via the returned `p`.
+      // An empty or unchanged token is not a refresh: the caller fails with
+      // `expired`, so emitting `refreshed` first would be a false signal.
       p.then(
-        () => this.session.markRefreshed(),
+        (token) => {
+          if (token && token !== rejectedToken) this.session.markRefreshed();
+        },
         () => {},
       );
       return p;

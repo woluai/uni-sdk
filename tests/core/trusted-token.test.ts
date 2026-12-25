@@ -200,10 +200,11 @@ describe("browser UnifiedAI (trusted-token mode)", () => {
       new Response(JSON.stringify({ message: "still no" }), {
         status: 401,
       })) as unknown as typeof fetch;
+    let calls = 0;
     const sdk = new UnifiedAI({
       apiUrl: "https://example.test",
       fetch: fakeFetch,
-      token: async () => "always-rejected-token",
+      token: async () => `rejected-token-${++calls}`,
     });
     const events: SessionEvent[] = [];
     sdk.session.onChange((e) => events.push(e));
@@ -217,9 +218,9 @@ describe("browser UnifiedAI (trusted-token mode)", () => {
     expect(thrown).toBeInstanceOf(UnifiedAIAuthError);
     expect((thrown as UnifiedAIAuthError).code).toBe("auth_retry_still_unauthorized");
     expect(sdk.session.status).toBe("expired");
-    // The successful refresh emits `refreshed` before the retried request
+    // The refresh to a new token emits `refreshed` before the retried request
     // fails again; the terminal state must still be a single `expired`.
-    expect(events.filter((e) => e.type === "expired").length).toBe(1);
+    expect(events.map((e) => e.type)).toEqual(["refreshed", "expired"]);
   });
   describe("401 when the provider has no new token", () => {
     function counting401() {
@@ -265,7 +266,8 @@ describe("browser UnifiedAI (trusted-token mode)", () => {
         expect((thrown as UnifiedAIAuthError).status).toBe(401);
         expect((thrown as UnifiedAIAuthError).body).toEqual({ message: "token rejected" });
         expect(sdk.session.status).toBe("expired");
-        expect(events.filter((e) => e.type === "expired").length).toBe(1);
+        // No new token is not a refresh: only `expired` fires, no `refreshed`.
+        expect(events.map((e) => e.type)).toEqual(["expired"]);
       });
     }
 

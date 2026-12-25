@@ -296,11 +296,11 @@ describe("fetch path throws typed errors", () => {
       token: "abc",
     });
     // A static token can't be refreshed, so the client surfaces the first
-    // 401 instead of resending the same token. Whether the underlying class name is UnifiedAIAuthError
-    // (still-401 after refresh) or AuthenticationError (initial 401 with
-    // no refresh available), consumers branching on instanceof
-    // AuthenticationError must catch both — UnifiedAIAuthError extends
-    // AuthenticationError for that reason.
+    // 401 instead of resending the same token. Whether the underlying class
+    // is UnifiedAIAuthError (refresh returned no new token) or
+    // AuthenticationError (initial 401 with no refresh available), consumers
+    // branching on instanceof AuthenticationError must catch both —
+    // UnifiedAIAuthError extends AuthenticationError for that reason.
     try {
       await sdk.usage.get();
       throw new Error("expected throw");
