@@ -6241,8 +6241,9 @@ class UnifiedAI extends Core {
     const runOnce = async () => {
       let res = await send(currentToken);
       if (res.status === 401) {
+        let rejected401;
         try {
-          await drainResponse(res);
+          rejected401 = await readErrorBody(res);
         } catch {}
         let freshToken;
         try {
@@ -6252,6 +6253,10 @@ class UnifiedAI extends Core {
           if (err instanceof UnifiedError)
             throw err;
           throw new UnifiedAIAuthError("auth_refresh_failed", err instanceof Error ? err.message : "refresh failed", undefined, undefined, undefined, err);
+        }
+        if (!freshToken || freshToken === currentToken) {
+          await this.onAuthFailure();
+          throw new UnifiedAIAuthError("auth_retry_still_unauthorized", `request 401 and refresh returned no new token: ${formatBody(rejected401)}`, 401, rejected401, headersToRecord(res.headers));
         }
         currentToken = freshToken;
         res = await send(freshToken);
@@ -6410,5 +6415,5 @@ export {
   createLocalSharingRuntime
 };
 
-//# debugId=19B50977A94DF2DD64756E2164756E21
+//# debugId=5B2B92779D8F8F2864756E2164756E21
 //# sourceMappingURL=index.js.map
