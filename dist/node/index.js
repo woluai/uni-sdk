@@ -1930,7 +1930,8 @@ class Actions {
   }
   async accountApps() {
     const res = await this.client.request("/api/v1/apps/actions", {
-      method: "GET"
+      method: "GET",
+      retry: false
     });
     return res.apps;
   }
@@ -10361,5 +10362,5 @@ export {
   webTools
 };
 
-//# debugId=D3BA0511D1C9E3F364756E2164756E21
+//# debugId=519CEDDC8F927CDF64756E2164756E21
 //# sourceMappingURL=index.js.map

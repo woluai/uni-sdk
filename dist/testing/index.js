@@ -1113,7 +1113,8 @@ class Actions {
   }
   async accountApps() {
     const res = await this.client.request("/api/v1/apps/actions", {
-      method: "GET"
+      method: "GET",
+      retry: false
     });
     return res.apps;
   }
@@ -6432,5 +6433,5 @@ export {
   createLocalSharingRuntime
 };
 
-//# debugId=458EB31327B2E17E64756E2164756E21
+//# debugId=0FC4C9817803BAE164756E2164756E21
 //# sourceMappingURL=index.js.map

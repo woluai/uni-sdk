@@ -20,3 +20,17 @@ test("sdk.actions.runAccount sends the arguments, then only the approval", async
     { url, body: { approvalId: "a1" } },
   ]);
 });
+
+test("sdk.actions.accountApps fails at once with no connection: a chat turn waits for it", async () => {
+  let calls = 0;
+  const sdk = new UnifiedAI({
+    apiUrl: "https://example.test",
+    token: "t",
+    fetch: (async () => {
+      calls++;
+      throw new TypeError("Failed to fetch");
+    }) as unknown as typeof fetch,
+  });
+  await expect(sdk.actions.accountApps()).rejects.toThrow();
+  expect(calls).toBe(1);
+});

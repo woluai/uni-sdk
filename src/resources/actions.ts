@@ -97,6 +97,8 @@ export class Actions {
   async accountApps(): Promise<AccountApp[]> {
     const res = await this.client.request<{ apps: AccountApp[] }>("/api/v1/apps/actions", {
       method: "GET",
+      // A chat turn waits for this list, so with no connection it fails at once.
+      retry: false,
     });
     return res.apps;
   }

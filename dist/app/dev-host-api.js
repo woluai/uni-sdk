@@ -207,7 +207,8 @@ class Actions {
   }
   async accountApps() {
     const res = await this.client.request("/api/v1/apps/actions", {
-      method: "GET"
+      method: "GET",
+      retry: false
     });
     return res.apps;
   }
@@ -8416,5 +8417,5 @@ export {
   runAgent
 };
 
-//# debugId=6F769B3B6A3369E264756E2164756E21
+//# debugId=3869A2630AD68D1564756E2164756E21
 //# sourceMappingURL=dev-host-api.js.map
