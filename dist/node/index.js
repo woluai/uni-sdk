@@ -1928,6 +1928,20 @@ class Actions {
   constructor(client) {
     this.client = client;
   }
+  async accountApps() {
+    const res = await this.client.request("/api/v1/apps/actions", {
+      method: "GET"
+    });
+    return res.apps;
+  }
+  runAccount(appId, actionId, args = {}, options = {}) {
+    const { approvalId, signal } = options;
+    return this.client.request(`/api/v1/apps/${encodeURIComponent(appId)}/actions/${encodeURIComponent(actionId)}`, {
+      method: "POST",
+      body: approvalId ? { approvalId } : { args },
+      ...signal ? { signal } : {}
+    });
+  }
   registerApp(input) {
     return this.client.request("/api/v1/registry/apps", {
       method: "POST",
@@ -10347,5 +10361,5 @@ export {
   webTools
 };
 
-//# debugId=A8DA1085B2CC7BCF64756E2164756E21
+//# debugId=D3BA0511D1C9E3F364756E2164756E21
 //# sourceMappingURL=index.js.map
