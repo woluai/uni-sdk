@@ -25,6 +25,12 @@
 
 ### Added
 
+- **Sign in with a QR code.** `sdk.bootstrap({ qr: { onCode } })` on the node
+  client, or `signInWithQr` from either entry. The person scans it with a phone
+  that is signed in to Wolu; the app gets the same token set as from the browser.
+  Needs a server with `client: "app"` on `/auth/qr`. (a949586)
+- **`signal` for `bootstrap` and `signInWithBrowser`**, to stop waiting for one
+  way of signing in and offer the other. (a949586)
 - **`put(value, { expectVersion })`** writes only if the record is still at the
   version the caller read (0: it must not exist yet); otherwise it changes
   nothing and rejects with code `conflict`. The check and the write are one step
@@ -130,6 +136,8 @@
 
 ### Fixed
 
+- **The node client signs in at `wolu.ai` by default.** The old default
+  addresses, `web.unifiedai.app` and `api.unifiedai.app`, no longer exist. (a949586)
 - **Security: `web_fetch` blocks disguised private addresses.** A trailing dot
   (`localhost.`) or an IPv6 address carrying a private IPv4 one
   (`[::ffff:127.0.0.1]`, NAT64, 6to4) passed the host check, so an agent could
