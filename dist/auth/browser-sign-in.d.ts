@@ -15,6 +15,8 @@ export interface BrowserSignInArgs {
     readonly fetch?: typeof globalThis.fetch;
     readonly openUrl: OpenUrl;
     readonly loopback: LoopbackServer;
+    /** Stops waiting for the browser; rejects with `aborted`. */
+    readonly signal?: AbortSignal;
 }
 /**
  * OAuth2 authorization-code + PKCE (S256) sign-in via the system browser and a

@@ -39,11 +39,12 @@ export * from "../resources/users.js";
 export * from "../resources/videos.js";
 export * from "../localAgents/index.js";
 export { UnifiedAI } from "./client.js";
-export type { UnifiedAIOptions, AuthEvent, AuthEventListener } from "./client.js";
+export type { UnifiedAIOptions, AuthEvent, AuthEventListener, SignInOptions } from "./client.js";
 export { discoverLocalEcosystem, defaultEcosystemDiscoveryPath, type LocalEcosystem, type DiscoverOptions, type EcosystemDiscoveryRecord, } from "./_internal/ecosystem-discovery.js";
 export type { DiscoveryReader, DiscoveryRecord } from "./_internal/discovery.js";
 export type { Env, EnvReader } from "./_internal/env.js";
 export type { KeychainAdapter } from "./_internal/keychain.js";
 export { signInWithBrowser, runBrowserPkce, type BrowserSignInArgs, type LoopbackServer, type LoopbackHandle, type OpenUrl, } from "../auth/browser-sign-in.js";
+export { signInWithQr, type QrPrompt, type QrSignInArgs, } from "../auth/qr-sign-in.js";
 export type { TokenSet } from "../core/_internal/tokens.js";
 //# sourceMappingURL=index.d.ts.map

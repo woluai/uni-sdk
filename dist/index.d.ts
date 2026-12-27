@@ -1,6 +1,7 @@
 export { UnifiedAI } from "./core/client.js";
 export type { UnifiedAIOptions } from "./core/client.js";
 export { signInWithBrowser, runBrowserPkce, type BrowserSignInArgs, type LoopbackHandle, type LoopbackServer, type OpenUrl, } from "./auth/browser-sign-in.js";
+export { signInWithQr, type QrPrompt, type QrSignInArgs, } from "./auth/qr-sign-in.js";
 export type { TokenSet } from "./core/_internal/tokens.js";
 export { extractServerMessage, formatBody, httpErrorMessage, } from "./core/_internal/http-errors.js";
 export { Core } from "./core/core.js";

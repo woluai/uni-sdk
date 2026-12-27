@@ -16,6 +16,12 @@ export {
   type LoopbackServer,
   type OpenUrl,
 } from "./auth/browser-sign-in";
+// The same, approved on a phone that is signed in to Wolu.
+export {
+  signInWithQr,
+  type QrPrompt,
+  type QrSignInArgs,
+} from "./auth/qr-sign-in";
 export type { TokenSet } from "./core/_internal/tokens";
 
 export {

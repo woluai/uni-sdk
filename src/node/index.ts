@@ -117,7 +117,7 @@ export * from "../localAgents/index";
 // The node-capable UnifiedAI — supersedes the browser entry's class. Consumers
 // importing from this entry get the OAuth-capable client under the same name.
 export { UnifiedAI } from "./client";
-export type { UnifiedAIOptions, AuthEvent, AuthEventListener } from "./client";
+export type { UnifiedAIOptions, AuthEvent, AuthEventListener, SignInOptions } from "./client";
 
 // Local-first Ecosystem API discovery (PROTOCOL.md "Local ecosystem hosting & discovery").
 // Resolves the running desktop app's loopback hosting (env handoff → discovery file + probe
@@ -142,4 +142,9 @@ export {
   type LoopbackHandle,
   type OpenUrl,
 } from "../auth/browser-sign-in";
+export {
+  signInWithQr,
+  type QrPrompt,
+  type QrSignInArgs,
+} from "../auth/qr-sign-in";
 export type { TokenSet } from "../core/_internal/tokens";

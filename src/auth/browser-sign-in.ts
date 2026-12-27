@@ -22,6 +22,8 @@ export interface BrowserSignInArgs {
   readonly fetch?: typeof globalThis.fetch;
   readonly openUrl: OpenUrl;
   readonly loopback: LoopbackServer;
+  /** Stops waiting for the browser; rejects with `aborted`. */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -31,13 +33,20 @@ export interface BrowserSignInArgs {
  * without pulling `node:*` into browser bundles.
  */
 export async function signInWithBrowser(args: BrowserSignInArgs): Promise<TokenSet> {
-  const { clientId, authorizeUrl, tokenUrl, openUrl, loopback } = args;
+  const { clientId, authorizeUrl, tokenUrl, openUrl, loopback, signal } = args;
   const fetchImpl = args.fetch ?? globalThis.fetch;
   const verifier = generateVerifier();
   const challenge = await challengeFor(verifier);
   const state = generateState();
   const handle = await loopback.start();
+  let stop = () => {};
   try {
+    const stopped = new Promise<never>((_, reject) => {
+      stop = () => reject(new UnifiedError("aborted", "sign-in aborted"));
+    });
+    stopped.catch(() => {}); // it may come while nobody is waiting
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) stop();
     const url = new URL(authorizeUrl);
     url.searchParams.set("client_id", clientId);
     url.searchParams.set("redirect_uri", handle.redirectUri);
@@ -45,8 +54,8 @@ export async function signInWithBrowser(args: BrowserSignInArgs): Promise<TokenS
     url.searchParams.set("code_challenge", challenge);
     url.searchParams.set("code_challenge_method", "S256");
     url.searchParams.set("state", state);
-    await openUrl(url.toString());
-    const code = await handle.waitForCode(state);
+    if (!signal?.aborted) await openUrl(url.toString());
+    const code = await Promise.race([stopped, handle.waitForCode(state)]);
     return await postTokenGrant({
       tokenUrl,
       fetch: fetchImpl,
@@ -60,6 +69,7 @@ export async function signInWithBrowser(args: BrowserSignInArgs): Promise<TokenS
       makeError: (msg, status) => new UnifiedError("auth_token_exchange_failed", msg, status),
     });
   } finally {
+    signal?.removeEventListener("abort", stop);
     await loopback.stop();
   }
 }

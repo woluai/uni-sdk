@@ -1,4 +1,5 @@
 import { type LoopbackServer, type OpenUrl, runBrowserPkce } from "../auth/browser-sign-in";
+import { type QrPrompt, signInWithQr } from "../auth/qr-sign-in";
 import type { TokenSet } from "../core/_internal/tokens";
 import { type UnifiedAIOptions as BaseOptions, UnifiedAI as BaseUnifiedAI } from "../core/client";
 import { UnifiedAIAuthError, UnifiedError } from "../core/errors";
@@ -12,8 +13,8 @@ import { defaultOpenUrl } from "./_internal/open-url";
 import { refreshTokens } from "./_internal/refresh";
 import { deriveRevokeUrl, revokeToken } from "./_internal/revoke";
 
-const DEFAULT_AUTHORIZE_URL = "https://web.unifiedai.app/oauth/authorize";
-const DEFAULT_TOKEN_URL = "https://api.unifiedai.app/oauth/token";
+const DEFAULT_AUTHORIZE_URL = "https://wolu.ai/oauth/authorize";
+const DEFAULT_TOKEN_URL = "https://wolu.ai/api/oauth/token";
 
 /**
  * Rejection surfaced by bootstrap() when a concurrent signOut() invalidated
@@ -64,7 +65,7 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 /**
  * Structured observability event fired at each step of the node client's auth
  * machinery: the bootstrap ladder (keychain → env handoff → discovery handoff
- * → browser PKCE), token refresh, and sign-out. Events carry only minimal,
+ * → browser PKCE or QR code), token refresh, and sign-out. Events carry only minimal,
  * non-sensitive fields — never token values.
  */
 export type AuthEvent =
@@ -76,12 +77,21 @@ export type AuthEvent =
       result: "success" | "unreachable" | "not_installed" | "error";
     }
   | { type: "browser_pkce_start" }
+  | { type: "qr_start" }
   | { type: "refresh_start" }
   | { type: "refresh_success" }
   | { type: "refresh_failure"; code: string | undefined }
   | { type: "sign_out" };
 
 export type AuthEventListener = (event: AuthEvent) => void;
+
+/** How bootstrap() asks a person to sign in, when no saved session or desktop answers first. */
+export interface SignInOptions {
+  /** Show a QR code to scan with a signed-in phone, instead of opening the browser. */
+  readonly qr?: QrPrompt;
+  /** Gives up the browser or QR sign-in, e.g. to offer the other; bootstrap() rejects with `aborted`. */
+  readonly signal?: AbortSignal;
+}
 
 /**
  * Options for the node UnifiedAI client. Extends the browser-safe base with
@@ -209,8 +219,9 @@ export class UnifiedAI extends BaseUnifiedAI {
   }
 
   /**
-   * Run the auth ladder (keychain → handoff → browser PKCE) and establish a
-   * session.
+   * Run the auth ladder (keychain → handoff → browser PKCE, or a QR code with
+   * `{ qr }`) and establish a session. A call made while another is in flight
+   * joins it, and its options are ignored: abort the first to switch.
    *
    * Racing with signOut(): if the host calls signOut() while a bootstrap is
    * still in flight (e.g. a browser PKCE consent page is open), the signOut
@@ -221,7 +232,7 @@ export class UnifiedAI extends BaseUnifiedAI {
    * fresh refresh-token family isn't left live. Call bootstrap() again to
    * sign back in deliberately.
    */
-  override bootstrap(): Promise<void> {
+  override bootstrap(options: SignInOptions = {}): Promise<void> {
     if (this.options.token !== undefined) return Promise.resolve();
     if (!this.bootstrapPromise) {
       // Snapshot the generation at ladder START (mirrors ensureFreshToken's
@@ -230,7 +241,7 @@ export class UnifiedAI extends BaseUnifiedAI {
       // snapshot so a signed-out session is never resurrected by a
       // late-completing sign-in.
       const generationAtStart = this.sessionGeneration;
-      const p: Promise<void> = this.doBootstrap(generationAtStart)
+      const p: Promise<void> = this.doBootstrap(generationAtStart, options)
         .then(() => {
           // doBootstrap rejects on a mid-ladder signOut, but a signOut can
           // still land in the microtask gap between its resolution and this
@@ -534,7 +545,10 @@ export class UnifiedAI extends BaseUnifiedAI {
    * installs tokens re-checks it so a concurrent signOut() aborts the ladder
    * instead of being silently resurrected.
    */
-  private async doBootstrap(generationAtStart: number): Promise<void> {
+  private async doBootstrap(
+    generationAtStart: number,
+    { qr, signal }: SignInOptions,
+  ): Promise<void> {
     const clientId = this.resolveClientId();
 
     // An unavailable keychain (headless CI, Linux without Secret Service,
@@ -576,15 +590,17 @@ export class UnifiedAI extends BaseUnifiedAI {
       if (disc) tokens = await this.tryHandoff(disc.port, clientId, "discovery", handoffToken);
     }
     if (!tokens) {
-      this.emitAuthEvent({ type: "browser_pkce_start" });
-      tokens = await runBrowserPkce({
+      this.emitAuthEvent({ type: qr ? "qr_start" : "browser_pkce_start" });
+      const ask = {
         clientId,
         authorizeUrl: this.authorizeUrl,
         tokenUrl: this.tokenUrl,
         fetch: this.options.fetch,
-        openUrl: this.openUrl,
-        loopback: this.loopback,
-      });
+        ...(signal && { signal }),
+      };
+      tokens = qr
+        ? await signInWithQr({ ...ask, ...qr })
+        : await runBrowserPkce({ ...ask, openUrl: this.openUrl, loopback: this.loopback });
     }
     await this.persistBootstrapTokens(clientId, tokens, generationAtStart);
   }

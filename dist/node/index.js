@@ -8696,13 +8696,21 @@ async function postTokenGrant(args) {
 
 // src/auth/browser-sign-in.ts
 async function signInWithBrowser(args) {
-  const { clientId, authorizeUrl, tokenUrl, openUrl, loopback } = args;
+  const { clientId, authorizeUrl, tokenUrl, openUrl, loopback, signal } = args;
   const fetchImpl = args.fetch ?? globalThis.fetch;
   const verifier = generateVerifier();
   const challenge = await challengeFor(verifier);
   const state = generateState();
   const handle = await loopback.start();
+  let stop = () => {};
   try {
+    const stopped = new Promise((_, reject) => {
+      stop = () => reject(new UnifiedError("aborted", "sign-in aborted"));
+    });
+    stopped.catch(() => {});
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted)
+      stop();
     const url = new URL(authorizeUrl);
     url.searchParams.set("client_id", clientId);
     url.searchParams.set("redirect_uri", handle.redirectUri);
@@ -8710,8 +8718,9 @@ async function signInWithBrowser(args) {
     url.searchParams.set("code_challenge", challenge);
     url.searchParams.set("code_challenge_method", "S256");
     url.searchParams.set("state", state);
-    await openUrl(url.toString());
-    const code = await handle.waitForCode(state);
+    if (!signal?.aborted)
+      await openUrl(url.toString());
+    const code = await Promise.race([stopped, handle.waitForCode(state)]);
     return await postTokenGrant({
       tokenUrl,
       fetch: fetchImpl,
@@ -8725,10 +8734,107 @@ async function signInWithBrowser(args) {
       makeError: (msg, status2) => new UnifiedError("auth_token_exchange_failed", msg, status2)
     });
   } finally {
+    signal?.removeEventListener("abort", stop);
     await loopback.stop();
   }
 }
 var runBrowserPkce = signInWithBrowser;
+
+// src/auth/qr-sign-in.ts
+var MAX_CODES = 6;
+var REQUEST_TIMEOUT_MS3 = 1e4;
+async function signInWithQr(args) {
+  const { clientId, signal, pollMs = 2000 } = args;
+  const fetchImpl = args.fetch ?? globalThis.fetch;
+  const requests = args.tokenUrl.replace(/\/oauth\/token\/?$/, "/auth/qr");
+  const post = async (path, body) => {
+    try {
+      const res = await fetchImpl(requests + path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS3)
+      });
+      return { status: res.status, data: await res.json() };
+    } catch {
+      return { status: 0 };
+    }
+  };
+  for (let shown = 0;shown < MAX_CODES; shown++) {
+    if (signal?.aborted)
+      throw aborted();
+    const made = await post("", {
+      client: "app",
+      client_id: clientId,
+      ...args.deviceName && { device_name: args.deviceName.slice(0, 128) }
+    });
+    const { id, secret } = made.data ?? {};
+    if (made.status !== 200 || typeof id !== "string" || typeof secret !== "string") {
+      throw failed2("could not get a sign-in code", made.status);
+    }
+    let done = false;
+    let scanned = false;
+    try {
+      if (signal?.aborted)
+        throw aborted();
+      args.onCode(new URL(`/qr/${id}`, args.authorizeUrl).toString());
+      waiting:
+        for (;; ) {
+          await sleep2(pollMs, signal);
+          const { status: status2, data } = await post(`/${id}/status`, { secret });
+          if (status2 === 0 || status2 === 429 || status2 >= 500)
+            continue;
+          const seen = status2 === 200 ? data : {};
+          switch (seen.status) {
+            case "pending":
+              break;
+            case "scanned":
+              if (!scanned)
+                args.onScanned?.(seen.approver_initials ?? "");
+              scanned = true;
+              break;
+            case "approved": {
+              if (signal?.aborted)
+                throw aborted();
+              const claim = await post(`/${id}/claim`, { secret });
+              done = true;
+              if (claim.status !== 200 || !isTokenSet(claim.data)) {
+                throw failed2("could not finish the sign-in", claim.status);
+              }
+              return claim.data;
+            }
+            case "denied":
+              done = true;
+              throw new UnifiedError("auth_user_cancelled", "sign-in declined on the phone");
+            default:
+              done = true;
+              break waiting;
+          }
+        }
+    } finally {
+      if (!done)
+        post(`/${id}/cancel`, { secret });
+    }
+  }
+  throw new UnifiedError("auth_timeout", "nobody scanned the sign-in code");
+}
+var aborted = () => new UnifiedError("aborted", "sign-in aborted");
+var failed2 = (what, status2) => new UnifiedError("auth_token_exchange_failed", status2 ? `${what}: the server answered ${status2}` : `${what}: the server is unreachable`, status2 || undefined);
+function sleep2(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted)
+      return reject(aborted());
+    const stop = () => {
+      clearTimeout(timer);
+      reject(aborted());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+}
 
 // src/core/_internal/cache.ts
 var DEFAULT_CACHE = Object.freeze({
@@ -9605,8 +9711,8 @@ function deriveRevokeUrl(tokenUrl) {
 }
 
 // src/node/client.ts
-var DEFAULT_AUTHORIZE_URL = "https://web.unifiedai.app/oauth/authorize";
-var DEFAULT_TOKEN_URL = "https://api.unifiedai.app/oauth/token";
+var DEFAULT_AUTHORIZE_URL = "https://wolu.ai/oauth/authorize";
+var DEFAULT_TOKEN_URL = "https://wolu.ai/api/oauth/token";
 function abortedSignInError(cause) {
   return new UnifiedError("aborted", "sign-in aborted: signOut() was called while bootstrap was in flight", undefined, cause);
 }
@@ -9670,12 +9776,12 @@ class UnifiedAI2 extends UnifiedAI {
   get serverCapable() {
     return true;
   }
-  bootstrap() {
+  bootstrap(options = {}) {
     if (this.options.token !== undefined)
       return Promise.resolve();
     if (!this.bootstrapPromise) {
       const generationAtStart = this.sessionGeneration;
-      const p = this.doBootstrap(generationAtStart).then(() => {
+      const p = this.doBootstrap(generationAtStart, options).then(() => {
         if (this.sessionGeneration !== generationAtStart) {
           throw abortedSignInError();
         }
@@ -9831,7 +9937,7 @@ class UnifiedAI2 extends UnifiedAI {
       throw err;
     }
   }
-  async doBootstrap(generationAtStart) {
+  async doBootstrap(generationAtStart, { qr, signal }) {
     const clientId = this.resolveClientId();
     let cached = null;
     let lookup;
@@ -9864,15 +9970,15 @@ class UnifiedAI2 extends UnifiedAI {
         tokens2 = await this.tryHandoff(disc.port, clientId, "discovery", handoffToken);
     }
     if (!tokens2) {
-      this.emitAuthEvent({ type: "browser_pkce_start" });
-      tokens2 = await runBrowserPkce({
+      this.emitAuthEvent({ type: qr ? "qr_start" : "browser_pkce_start" });
+      const ask = {
         clientId,
         authorizeUrl: this.authorizeUrl,
         tokenUrl: this.tokenUrl,
         fetch: this.options.fetch,
-        openUrl: this.openUrl,
-        loopback: this.loopback
-      });
+        ...signal && { signal }
+      };
+      tokens2 = qr ? await signInWithQr({ ...ask, ...qr }) : await runBrowserPkce({ ...ask, openUrl: this.openUrl, loopback: this.loopback });
     }
     await this.persistBootstrapTokens(clientId, tokens2, generationAtStart);
   }
@@ -10218,6 +10324,7 @@ export {
   sequenceById,
   setLocalAgentSource,
   signInWithBrowser,
+  signInWithQr,
   stepPrompt,
   storageAbortError,
   storageError,
@@ -10240,5 +10347,5 @@ export {
   webTools
 };
 
-//# debugId=5F54B99D0E488A7264756E2164756E21
+//# debugId=A8DA1085B2CC7BCF64756E2164756E21
 //# sourceMappingURL=index.js.map

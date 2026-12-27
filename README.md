@@ -393,8 +393,27 @@ const me = sdk.identity();
 const usage = await sdk.usage.get();
 ```
 
+To sign in with a QR code instead, scanned by a phone that is signed in to Wolu,
+give `bootstrap` something to draw it with (here [`uqr`](https://github.com/unjs/uqr),
+in a terminal):
+
+```ts
+import { renderUnicodeCompact } from "uqr";
+
+await sdk.bootstrap({
+  qr: {
+    onCode: (url) => console.log(renderUnicodeCompact(url)), // again when a code runs out
+    onScanned: () => console.log("Approve it on your phone."),
+  },
+  signal, // optional, for either way: abort it to switch to the other
+});
+```
+
+Without the client, for hosts that keep tokens themselves: `signInWithBrowser` and
+`signInWithQr`, from either entry, both resolve to a `TokenSet`.
+
 Bootstrap tries cached keychain tokens → environment-supplied handoff port →
-discovery-file handoff → fresh browser PKCE. A locked or unavailable OS
+discovery-file handoff → fresh browser PKCE, or the QR code. A locked or unavailable OS
 keychain falls through to the next source instead of failing; desktop handoff
 probes are bounded at 3 s; the browser wait is bounded by `signInTimeoutMs`
 (default 5 minutes, then `auth_timeout`). If the system browser can't be
@@ -404,7 +423,7 @@ underlying process error. Access tokens refresh proactively
 single-flighted 401 refresh path as a fallback.
 
 `onAuthEvent` receives an `AuthEvent` union — `keychain_lookup`,
-`handoff_attempt`, `handoff_result`, `browser_pkce_start`, `refresh_start`,
+`handoff_attempt`, `handoff_result`, `browser_pkce_start`, `qr_start`, `refresh_start`,
 `refresh_success`, `refresh_failure`, `sign_out` — for logging/telemetry.
 Events include the handoff `source`, `port`, and `result`, or a refresh-failure
 `code` where applicable. The listener runs synchronously; a thrown listener

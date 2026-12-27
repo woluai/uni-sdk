@@ -215,7 +215,7 @@ will fail and the SDK will fall through).
 
 Standard OAuth2 authorization-code flow with PKCE (RFC 7636, S256).
 
-Authorize URL: `https://web.unifiedai.app/oauth/authorize`
+Authorize URL: `https://wolu.ai/oauth/authorize`
 
 Query params:
 - `client_id`
@@ -231,7 +231,7 @@ Query params:
   redirect (recommended: 5 minutes) and reject with `auth_timeout`, closing
   the listener.
 
-Token URL: `https://api.unifiedai.app/oauth/token`
+Token URL: `https://wolu.ai/api/oauth/token`
 
 ```
 POST /oauth/token
@@ -249,6 +249,35 @@ Body: {
 
 The SDK MUST bind the loopback server before opening the browser and close it
 after the callback (or on cancellation).
+
+## QR code
+
+The same result as Browser PKCE, approved on a phone that is signed in to Wolu.
+For an app without a browser or a keyboard at hand. The routes sit beside the
+token URL, with `/oauth/token` replaced by `/auth/qr`. All are `POST` with JSON.
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `/auth/qr` | `{ "client": "app", "client_id", "device_name"? }` | `{ id, secret, expires_at }`; 400 when the client isn't registered |
+| `/auth/qr/<id>/status` | `{ "secret" }` | `{ status, expires_at, approver_initials? }`; 404 when unknown |
+| `/auth/qr/<id>/claim` | `{ "secret" }` | TokenSet JSON, once; 410 when not approved, too late or used |
+| `/auth/qr/<id>/cancel` | `{ "secret" }` | `{ ok: true }` |
+
+1. Create a request and draw `<authorize URL's origin>/qr/<id>` as a QR code. The
+   SDK MUST keep `secret` to itself: it is what ties the claim to this app, as the
+   PKCE verifier does in the browser flow.
+2. Ask for the status every 2 seconds. It goes `pending` → `scanned` → `approved`,
+   or to `denied` (`auth_user_cancelled`), `expired` or `cancelled`. No answer, 429
+   and 5xx mean ask again.
+3. On `approved`, claim within 60 seconds. The TokenSet belongs to `client_id`,
+   and is refreshed and revoked like any other.
+
+A code lasts 2 minutes. SDKs SHOULD show a new one when it runs out, up to 6 in
+all, then reject with `auth_timeout`. When the person leaves, SDKs MUST cancel the
+request, so that a code nobody waits for can't be approved.
+
+The phone shows the client's registered name, `device_name`, and whether both are
+on the same network.
 
 ## Token refresh
 

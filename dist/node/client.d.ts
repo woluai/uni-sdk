@@ -1,4 +1,5 @@
 import { type LoopbackServer, type OpenUrl } from "../auth/browser-sign-in.js";
+import { type QrPrompt } from "../auth/qr-sign-in.js";
 import { type UnifiedAIOptions as BaseOptions, UnifiedAI as BaseUnifiedAI } from "../core/client.js";
 import type { Identity } from "../core/identity.js";
 import { type DiscoveryReader } from "./_internal/discovery.js";
@@ -7,7 +8,7 @@ import { type KeychainAdapter } from "./_internal/keychain.js";
 /**
  * Structured observability event fired at each step of the node client's auth
  * machinery: the bootstrap ladder (keychain → env handoff → discovery handoff
- * → browser PKCE), token refresh, and sign-out. Events carry only minimal,
+ * → browser PKCE or QR code), token refresh, and sign-out. Events carry only minimal,
  * non-sensitive fields — never token values.
  */
 export type AuthEvent = {
@@ -24,6 +25,8 @@ export type AuthEvent = {
 } | {
     type: "browser_pkce_start";
 } | {
+    type: "qr_start";
+} | {
     type: "refresh_start";
 } | {
     type: "refresh_success";
@@ -34,6 +37,13 @@ export type AuthEvent = {
     type: "sign_out";
 };
 export type AuthEventListener = (event: AuthEvent) => void;
+/** How bootstrap() asks a person to sign in, when no saved session or desktop answers first. */
+export interface SignInOptions {
+    /** Show a QR code to scan with a signed-in phone, instead of opening the browser. */
+    readonly qr?: QrPrompt;
+    /** Gives up the browser or QR sign-in, e.g. to offer the other; bootstrap() rejects with `aborted`. */
+    readonly signal?: AbortSignal;
+}
 /**
  * Options for the node UnifiedAI client. Extends the browser-safe base with
  * OAuth Authorization Code + PKCE machinery: loopback HTTP listener for the
@@ -113,8 +123,9 @@ export declare class UnifiedAI extends BaseUnifiedAI {
     private emitAuthEvent;
     get serverCapable(): boolean;
     /**
-     * Run the auth ladder (keychain → handoff → browser PKCE) and establish a
-     * session.
+     * Run the auth ladder (keychain → handoff → browser PKCE, or a QR code with
+     * `{ qr }`) and establish a session. A call made while another is in flight
+     * joins it, and its options are ignored: abort the first to switch.
      *
      * Racing with signOut(): if the host calls signOut() while a bootstrap is
      * still in flight (e.g. a browser PKCE consent page is open), the signOut
@@ -125,7 +136,7 @@ export declare class UnifiedAI extends BaseUnifiedAI {
      * fresh refresh-token family isn't left live. Call bootstrap() again to
      * sign back in deliberately.
      */
-    bootstrap(): Promise<void>;
+    bootstrap(options?: SignInOptions): Promise<void>;
     identity(): Identity;
     signOut(): Promise<void>;
     protected getInitialAccessToken(): Promise<string>;
