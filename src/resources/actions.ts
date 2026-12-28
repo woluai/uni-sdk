@@ -46,7 +46,6 @@ export interface RegisterAppInput {
   appId: string;
   display?: Record<string, unknown>;
   declaredScopes?: string[];
-  oauthClientId?: string | null;
 }
 
 export type InvokeResult = { id: string } | { status: "offline" };
@@ -62,7 +61,11 @@ export class Actions {
 
   // ── Developer app registration (§2a) ─────────────────────────────────────────
 
-  /** Register (or update) an app you develop: metadata + declared scopes. */
+  /**
+   * Register (or update) an app you develop: metadata + declared scopes. For the
+   * person or their API key, not for an app. An `appId` that is an OAuth client's
+   * id is that client's alone: 403 `oauth_client_taken`.
+   */
   registerApp(input: RegisterAppInput): Promise<RegisteredApp> {
     return this.client.request<RegisteredApp>("/api/v1/registry/apps", {
       method: "POST",
@@ -90,7 +93,10 @@ export class Actions {
     return res.actions;
   }
 
-  /** List registered actions (optionally one app), each with liveness. */
+  /**
+   * List registered actions (optionally one app), each with liveness. An app or an
+   * agent sees its own and those of apps whose namespace the person lets it read.
+   */
   async list(appId?: string): Promise<RegisteredAction[]> {
     const res = await this.client.request<{ actions: RegisteredAction[] }>(
       "/api/v1/registry/actions",
@@ -101,7 +107,11 @@ export class Actions {
 
   // ── Invoker side ────────────────────────────────────────────────────────────
 
-  /** Enqueue an invocation for a (possibly other) app. `offline` if it has no channel. */
+  /**
+   * Enqueue an invocation for a (possibly other) app. `offline` if it has no channel.
+   * An app or an agent needs the person's grant to write to the other app's namespace:
+   * 403 `storage_not_granted` without it.
+   */
   invoke(appId: string, actionId: string, args?: unknown): Promise<InvokeResult> {
     const body: Record<string, unknown> = { appId, actionId };
     if (args !== undefined) body.args = args;
@@ -111,7 +121,10 @@ export class Actions {
     });
   }
 
-  /** Poll a single invocation's result. */
+  /**
+   * Poll a single invocation's result. Only whoever asked reads it (anyone else: 404),
+   * and only once: the server drops a finished result as it hands it over.
+   */
   result(id: string): Promise<InvocationResult> {
     return this.client.request<InvocationResult>(
       `/api/v1/registry/invocations/${encodeURIComponent(id)}`,

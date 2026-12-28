@@ -8,6 +8,9 @@
 // the extracted snapshot bytes (only the app knows how to extract its own
 // component/snippet), and `fragment` is an opaque, app-interpreted locator. See
 // `sdk.references` for reading a link back (including cross-app).
+//
+// An app needs the person's grant on the namespace `projects` for all of this, and for
+// `sdk.references`: without it every call is 403 `storage_not_granted`.
 import type { Core, RequestOptions } from "../core/core";
 import { encodeSnapshot } from "./_internal/encode";
 import { withSignal } from "./_internal/request";

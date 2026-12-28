@@ -191,7 +191,8 @@ export class UnifiedAI extends Core {
   /**
    * Cross-app projects (`sdk.projects`). A Project gathers artifacts from
    * different apps into one user-owned workspace; `addLink` attaches an artifact
-   * or a portion of one. Requires auth (writes to unified-api).
+   * or a portion of one. Requires auth (writes to unified-api), and from an app the
+   * person's grant on the namespace `projects` (else 403 `storage_not_granted`).
    */
   get projects(): Projects {
     return this.#resource(Projects);
@@ -246,9 +247,9 @@ export class UnifiedAI extends Core {
    * App-namespaced storage (`STORAGE-SPEC.md`). Typed collections over a
    * swappable backend — the server-backed Cloud store (unified-api → Supabase)
    * when a token is configured, or a host-injected backend. Requires a token (or
-   * an injected backend): there is no local browser fallback. Cross-app and
-   * agent access go through {@link Storage.grants}. Cloud paths are Pro-gated
-   * (`PlanRequiredError`).
+   * an injected backend): there is no local browser fallback. Another app's
+   * namespace needs a grant, in the cloud from the person. Cloud writes are
+   * Pro-gated (`PlanRequiredError`).
    */
   get storage(): Storage {
     return this.#resource(Storage);
@@ -270,8 +271,7 @@ export class UnifiedAI extends Core {
    * returns a live-first `WorkspaceSync` that hydrates from an optional injected
    * `SnapshotBackend`, catches up (bootstrap → delta) against unified-api, polls
    * deltas, and applies optimistic writes. One cached engine per workspace id.
-   * `sync.grants` publishes a namespace to other apps and authenticated agents.
-   * Cloud bootstrap/delta/apply are Pro-gated.
+   * An app gets only the namespaces the person lets it read. Cloud writes are Pro-gated.
    */
   get sync(): Sync {
     return this.#resource(Sync);
@@ -395,8 +395,11 @@ export class UnifiedAI extends Core {
     // was supplied (or the body isn't FormData) — the request then sends the
     // FormData untouched.
     const upload = form ? await prepareUploadProgress(form, options.onUploadProgress) : undefined;
-    const bodyInit = encodeBody(options.body, form !== undefined || isBinaryBody);
+    const fixedBody = encodeBody(options.body, form !== undefined || isBinaryBody);
     const send = (accessToken: string) => {
+      const bodyInit = options.bodyFor
+        ? encodeBody(options.bodyFor(accessToken), false)
+        : fixedBody;
       // 0/total bookend, once per send attempt (see UploadProgress.beginAttempt
       // for why per-attempt matters on the 401-retry path).
       upload?.beginAttempt();

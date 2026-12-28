@@ -312,9 +312,17 @@ includes your module-load time in production).
 
 ## Sharing a namespace (other apps + agents)
 
-Any marketplace app — planner, docs, yours — exposes its `sdk.storage` /
-`sdk.sync` namespace through **grants**, not a planner-specific SDK resource.
-Records stay opaque JSON; you own the collection schema.
+Any marketplace app — planner, docs, yours — can have its `sdk.storage` /
+`sdk.sync` namespace read by others through **grants**. Records stay opaque JSON;
+you own the collection schema.
+
+Against Wolu's servers **the person** decides, in Wolu, which app or agent may reach
+which namespace. Your code can't grant anything there: `sdk.storage.grants` and
+`sdk.sync.grants` fail with 404. Without a grant a call fails with
+`storage_not_granted`, so tell the person what to allow and why. That goes for
+`projects` (`sdk.projects`, `sdk.references`) and `files` (their uploads) too.
+
+In a host that keeps the data in its own process, and in tests, the app does it:
 
 ```ts
 const sdk = getSdk();
@@ -326,10 +334,8 @@ Consumers then `sdk.storage.namespace("your-app-id")` or read that `ns` from
 `WorkspaceSync`. In-process agents bind `storageTools(ns)` / `syncTools(ws, ns)`
 with **your** collection allowlist. See PROTOCOL.md §Namespace sharing.
 
-Local UnifiedApp/desktop injects a shared `grantStore` + `MemoryBackend` (or
-`createLocalSharingRuntime()` from `@unifiedai/sdk/testing`) so this works
-without production unified-api. Cloud Pro-gating (`plan_required`) stays in
-the contract; deploy comes later.
+Such a host injects a shared `grantStore` + `MemoryBackend` (or
+`createLocalSharingRuntime()` from `@unifiedai/sdk/testing`).
 
 ## Live documents and presence
 

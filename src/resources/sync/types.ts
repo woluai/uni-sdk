@@ -139,9 +139,10 @@ export interface WorkspaceSummary {
 /** Options for `sdk.sync.workspace(id, opts)`. */
 export interface WorkspaceSyncOptions {
   /**
-   * Delta poll cadence in ms. Default 5000; clamped up to a 1000 ms floor.
-   * On repeated failure the engine backs off exponentially (up to 60s) from
-   * this base and returns to it on recovery.
+   * The shortest wait between delta polls in ms. Default 5000; clamped up to a
+   * 1000 ms floor. It doubles up to 60 s while polls bring nothing or fail, and
+   * is back to this after a change or a local write. A hidden page is not polled
+   * for; it is at once when it is shown again.
    */
   pollIntervalMs?: number;
   /**

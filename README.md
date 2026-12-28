@@ -596,9 +596,9 @@ constructed on first access, so `sdk.chat` alone doesn't pay for the other 20.
 | `sdk.artifacts` | Canonical, versioned snapshots of app work (docs, sheets, designs). |
 | `sdk.memory` | Append-only agent-memory ledger with server-stamped taint origin. |
 | `sdk.actions` | Cross-app action registry — declare `ActionSpec`s, serve or invoke actions. |
-| `sdk.storage` | App-namespaced typed collections + blobs (see [`STORAGE-SPEC.md`](STORAGE-SPEC.md)). Cross-app/agent access via `sdk.storage.grants`. |
+| `sdk.storage` | App-namespaced typed collections + blobs (see [`STORAGE-SPEC.md`](STORAGE-SPEC.md)). Another app's namespace needs a grant from the person. |
 | `sdk.fs` | App-namespaced jailed file workspace — read/write/edit a directory tree. |
-| `sdk.sync` | Per-workspace sync engine: bootstrap/delta hydration + optimistic writes (see [`PROTOCOL.md`](PROTOCOL.md) §Sync; `FakeSyncServer` ships in `@unifiedai/sdk/testing`). Namespace grants: `sdk.sync.grants`. |
+| `sdk.sync` | Per-workspace sync engine: bootstrap/delta hydration + optimistic writes (see [`PROTOCOL.md`](PROTOCOL.md) §Sync; `FakeSyncServer` ships in `@unifiedai/sdk/testing`). Holds only namespaces the person lets the app read. |
 | `sdk.agent` | Unopinionated tool-loop scaffolding — run a model over app-supplied tools. Opt-in packs: `fsTools(ns)`, `storageTools(ns)`, `syncTools(ws, ns)`, and `webTools()`. |
 
 ### App data, sync, and polling
@@ -606,8 +606,10 @@ constructed on first access, so `sdk.chat` alone doesn't pay for the other 20.
 - `sdk.storage` uses the cloud backend when the client can authenticate, or a
   host-injected backend. There is no browser-local fallback. The app's own
   namespace is read-write; cross-app namespaces default to read-only and
-  require a grant (`sdk.storage.grants`). Cloud writes/reads are Pro-gated
-  (`PlanRequiredError` / `plan_required`); injected local backends are not.
+  require a grant, else `storage_not_granted`. In the cloud the person gives it,
+  in Wolu; `sdk.storage.grants` is for an in-process host and tests only. Cloud
+  writes are Pro-gated (`PlanRequiredError` / `plan_required`), reads and injected
+  local backends are not. The same query asked again brings only the rows that changed.
   Collections support metadata queries, out-of-line blobs, and versioning.
   Local UnifiedApp/desktop injects `MemoryBackend` + a shared `grantStore`
   (see `createLocalSharingRuntime` in `@unifiedai/sdk/testing`) so sharing
@@ -615,13 +617,18 @@ constructed on first access, so `sdk.chat` alone doesn't pay for the other 20.
 - `sdk.fs` follows the same cloud/injected/no-fallback selection. It exposes a
   jailed POSIX-style tree with text/byte reads, writes, unique-string edits,
   listing, stat, and delete. Cloud fs is Pro-gated the same way.
+- `sdk.projects` and `sdk.references` need the person's grant on the namespace
+  `projects` (403 `storage_not_granted` without it), and listing or reading their
+  uploads with `sdk.files` one on `files`. A `file_id` your app didn't upload itself
+  needs that grant too. See PROTOCOL.md §What a program may reach.
 - `sdk.sync.workspace(id)` caches a `WorkspaceSync`. `start()` hydrates an
   optional snapshot then catches up, background polling reads deltas, `sync()`
   forces catch-up, and `apply()` performs optimistic writes with rollback on
   failure. Observe `workspace.status`; cursor epoch mismatch automatically
-  discards stale state and re-bootstraps. `sdk.sync.grants` shares a namespace
-  with other apps and authenticated agents. Bootstrap/delta/apply are
-  Pro-gated; `listWorkspaces()` is not.
+  discards stale state and re-bootstraps. Polls slow from every 5 to every 60
+  seconds while nothing changes and stop while the page is hidden. An edit the
+  server refuses comes back through `workspace.onRefused()`. Only `apply()` is
+  Pro-gated.
 - `videos.waitUntilReady()` polls every 5 seconds for up to 10 minutes by
   default, supports abort, throws on timeout, and returns both completed and
   failed terminal jobs. `actions.awaitResult()` polls every 400 ms for up to

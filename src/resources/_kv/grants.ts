@@ -1,6 +1,8 @@
 // Namespace grant CRUD used by `sdk.storage.grants` and `sdk.sync.grants`.
-// Cloud: unified-api `/api/v1/{storage|sync}/grants`. Local: MemoryGrantStore
-// (injected MemoryBackend, or a store FakeSyncServer keeps internally).
+// Local: MemoryGrantStore (injected MemoryBackend, or a store FakeSyncServer keeps
+// internally). Over HTTP it asks `/api/v1/{storage|sync}/grants`, which unified-api
+// does not have (404): there the person gives access, not the app (PROTOCOL.md "What a
+// program may reach").
 import type { Core } from "../../core/core";
 import { UnifiedError } from "../../core/errors";
 import {

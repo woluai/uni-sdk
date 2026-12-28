@@ -144,6 +144,8 @@ export class WorkspaceSync {
   // pk("ns","collection","id") → highest syncId ever applied locally. Persists
   // across deletes so a delete-echo arriving later via delta is deduped.
   private readonly seenSyncId = new Map<string, number>();
+  /** One per `apply()` still out: how each row it touched goes back if it fails. */
+  private readonly undos = new Set<Map<string, () => void>>();
   // cpk → collection-change listeners.
   private readonly collectionListeners = new Map<string, Set<() => void>>();
   private readonly statusObs = new Observable<SyncStatus>({ state: "idle" });
@@ -329,6 +331,7 @@ export class WorkspaceSync {
       this.applyOpLocally(op);
       touched.add(cpkOf(ns, collection));
     }
+    this.undos.add(undo);
     this.notifyCollections(touched);
     try {
       const res = await this.client.request<ApplyResponse>(this.path("/apply"), {
@@ -354,6 +357,8 @@ export class WorkspaceSync {
       const status = (err as { status?: number } | null)?.status ?? 0;
       if (status >= 400 && status < 500) emit(this.refusedListeners, { ops, error: err });
       throw err;
+    } finally {
+      this.undos.delete(undo);
     }
   }
 
@@ -590,6 +595,8 @@ export class WorkspaceSync {
       // apply-echo, or a re-sent row) is a no-op — no store change, no notify.
       if (seen !== undefined && seen >= rec.syncId) continue;
       this.seenSyncId.set(pk, rec.syncId);
+      // Newer than what a failing `apply()` would go back to, and the feed won't send it again.
+      for (const undo of this.undos) undo.delete(pk);
       const cpk = cpkOf(rec.ns, rec.collection);
       if (rec.deleted) {
         // A tombstone REMOVES the local record entirely. Only notify if it was
@@ -716,6 +723,7 @@ export class WorkspaceSync {
   private clearStore(): void {
     this.store.clear();
     this.seenSyncId.clear();
+    for (const undo of this.undos) undo.clear();
   }
 
   // ─── Subscriber notification ─────────────────────────────────────────────────

@@ -15,6 +15,14 @@
   `@unifiedai/sdk/testing`.
 - **Calendar removed.** `sdk.calendar` and calendar-specific date, recurrence,
   and sync-adapter exports are no longer available.
+- **`actions.registerApp` no longer takes `oauthClientId`.** Only an operator links an
+  app to an OAuth client; unified-api answers 403 `oauth_client_taken`.
+- **Projects need a grant.** The server now answers an app without the person's grant
+  on the namespace `projects` with 403 `storage_not_granted`, for every call of
+  `sdk.projects` and `sdk.references`. A screen that gives an app access has to offer
+  `projects`. In the same way an app needs a grant on `files` to list or read uploads
+  and to name a `file_id` it didn't upload itself, and one on another app's namespace
+  to see (read) or invoke (write) that app's actions.
 
 ### Deprecated
 
@@ -134,8 +142,22 @@
   now surfaced instead of retried. In trusted-token mode, an empty or unchanged
   token no longer emits `refreshed` before `expired`.
 
+- **The same storage query asked again brings only the rows that changed.** `query()`
+  and `page()` name the rows still held from the last answer (`held`, PROTOCOL.md
+  "Storage") and put the page together. Nothing changes for the caller. Held in memory,
+  for one account at a time, and only behind a token that says whose it is (a JWT or an
+  API key).
+- **`sdk.sync` polls less.** From every 5 seconds to every 60 while nothing changes,
+  not at all while the page is hidden, and at once when it is shown again.
+- PROTOCOL.md matches unified-api again: what a program may reach and with which
+  grants, `/storage/*`, projects, references and members, actions, sync parameters,
+  error codes, and what the cloud no longer serves.
+
 ### Fixed
 
+- A sync edit that fails no longer puts back an older row over a newer one that came
+  from the server in the meantime. An edit the server refuses is handed back with its
+  ops through `workspace.onRefused()`.
 - **The node client signs in at `wolu.ai` by default.** The old default
   addresses, `web.unifiedai.app` and `api.unifiedai.app`, no longer exist. (a949586)
 - **Security: `web_fetch` blocks disguised private addresses.** A trailing dot

@@ -13,6 +13,7 @@ import { base64ToBytes, bytesToBase64 } from "../../core/_internal/base64";
 import type { Core, RequestOptions } from "../../core/core";
 import { UnifiedError } from "../../core/errors";
 import { storageError, throwIfAborted } from "./errors";
+import { type HeldPage, HeldPages, type QueryAnswer, accountOf } from "./held";
 import type {
   BackendPage,
   BackendQuery,
@@ -31,6 +32,10 @@ const SAVE_GAP_MS = 1000;
 const GZIP_MIN_CHARS = 8 * 1024;
 /** unified-api unpacks at most 32 MB; a larger body goes out as it is. */
 const GZIP_MAX_CHARS = 16 * 1024 * 1024;
+
+/** A read is safe to repeat, so a 5xx (unified-api's 503 `query_timeout`) or a dropped
+ * connection gets one more try instead of surfacing at once, as it does for a write. */
+const READ = { idempotent: true, retry: { maxRetries: 1 } } satisfies RequestOptions;
 
 const utf8Encoder = new TextEncoder();
 // ignoreBOM: a string blob that starts with U+FEFF keeps it.
@@ -143,11 +148,7 @@ export class CloudStorageBackend implements StorageBackend {
     });
   }
 
-  /**
-   * `read`: a pure read that only travels as a POST. It is safe to repeat, so a
-   * 5xx (unified-api's 503 `query_timeout`) or a dropped connection gets one
-   * more try instead of surfacing at once, as it does for a write.
-   */
+  /** `read`: a pure read that only travels as a POST (see READ). */
   private post<T>(
     path: string,
     body: unknown,
@@ -155,10 +156,7 @@ export class CloudStorageBackend implements StorageBackend {
     read = false,
   ): Promise<T> {
     const req: RequestOptions = { method: "POST", body };
-    if (read) {
-      req.idempotent = true;
-      req.retry = { maxRetries: 1 };
-    }
+    if (read) Object.assign(req, READ);
     // `exactOptionalPropertyTypes` rejects assigning a possibly-`undefined`
     // value to an optional property, hence the conditional form rather than
     // `req.signal = opts?.signal`.
@@ -281,7 +279,51 @@ export class CloudStorageBackend implements StorageBackend {
     query: BackendQuery,
     opts?: StorageCallOptions,
   ): Promise<BackendPage> {
-    return this.post<BackendPage>("/query-v2", { ns, collection, query }, opts, true);
+    return this.queryHeld(JSON.stringify({ ns, collection, query }), opts, true);
+  }
+
+  private readonly pages = new HeldPages();
+
+  /**
+   * The query, naming the rows still held from its last answer, so that only what
+   * changed is sent (PROTOCOL.md "Storage"). `name`: false asks for all of them.
+   */
+  private async queryHeld(
+    key: string,
+    opts: StorageCallOptions | undefined,
+    name: boolean,
+  ): Promise<BackendPage> {
+    let account: string | null = null;
+    let held: HeldPage | undefined;
+    const req: RequestOptions = {
+      method: "POST",
+      // The rows held are those of the account the request goes out for, whichever
+      // token a retry ends up with.
+      bodyFor: (token) => {
+        account = accountOf(token);
+        const last = this.pages.get(account, key);
+        held = name ? last : undefined;
+        const body = JSON.parse(key);
+        // Nobody to keep them for: the plain question.
+        if (account === null) return body;
+        return {
+          ...body,
+          held: held ? { epoch: held.epoch, syncIds: held.syncIds } : { syncIds: [] },
+        };
+      },
+      ...READ,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    };
+    const answer = await this.client.request<QueryAnswer>("/api/v1/storage/query-v2", req);
+    const page = this.pages.take(account, key, held, answer);
+    if (page) return page;
+    // The desktop's proxy puts its own rows into an answer that then no longer says
+    // which rows it left out. Ask for all of them.
+    if (name) return this.queryHeld(key, opts, false);
+    throw new UnifiedError(
+      "request_failed",
+      `query on "${JSON.parse(key).collection}": rows missing`,
+    );
   }
 
   /**

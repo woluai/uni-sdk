@@ -152,6 +152,43 @@ describe("sdk.sync — optimistic apply", () => {
     await ws.stop();
   });
 
+  test("a refused edit goes back to what the server sent meanwhile, not to what was there before", async () => {
+    const server = new FakeSyncServer();
+    server.seed("ws", [
+      { ns: NS, collection: COL, id: "a", metadata: { v: 1 } },
+      { ns: NS, collection: COL, id: "b", metadata: { v: 1 } },
+      { ns: NS, collection: COL, id: "c", metadata: { v: 1 } },
+    ]);
+    let refuse = () => {};
+    const sdk = new UnifiedAI({
+      apiUrl: server.baseUrl,
+      token: "t",
+      fetch: (async (input: string, init?: RequestInit) => {
+        if (!String(input).includes("/apply")) return server.fetch(input, init);
+        await new Promise<void>((resolve) => {
+          refuse = resolve;
+        });
+        return Response.json({ code: "storage_not_granted" }, { status: 403 });
+      }) as unknown as typeof fetch,
+    });
+    const ws = sdk.sync.workspace("ws");
+    await ws.sync();
+    const patch = { v: 2 };
+    const edit = ws.apply(["a", "b", "c"].map((id) => ({ ns: NS, collection: COL, id, patch })));
+    // Another device saves one row and deletes another before the answer is here.
+    server.applyOps("ws", [
+      { ns: NS, collection: COL, id: "a", patch: { v: 9 } },
+      { ns: NS, collection: COL, id: "b", delete: true },
+    ]);
+    await ws.sync();
+    refuse();
+    await expect(edit).rejects.toMatchObject({ status: 403 });
+    await ws.sync();
+    const rows = ws.collection(NS, COL);
+    expect(["a", "b", "c"].map((id) => rows.get(id)?.metadata.v)).toEqual([9, undefined, 1]);
+    await ws.stop();
+  });
+
   test("null patch value removes a metadata key — optimistically and via delta", async () => {
     const server = new FakeSyncServer();
     server.seed("ws", [{ ns: NS, collection: COL, id: "a", metadata: { x: 1, y: 2 } }]);
