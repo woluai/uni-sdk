@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 
 // relayClient's job is frame handling: turning a JSON WebSocket into typed
 // request/response calls and per-run streams. The socket itself is faked so the
@@ -22,6 +22,7 @@ function makeStorage(): Storage {
 
 class FakeSocket {
   static last: FakeSocket | null = null;
+  static all: FakeSocket[] = [];
   static readonly OPEN = 1;
   readyState = 0;
   sent: Array<Record<string, unknown>> = [];
@@ -37,6 +38,7 @@ class FakeSocket {
     readonly protocols?: string[],
   ) {
     FakeSocket.last = this;
+    FakeSocket.all.push(this);
   }
   send(data: string) {
     if (data === "ping") return void this.texts.push(data);
@@ -80,14 +82,18 @@ async function flush(times = 4) {
 async function attached(deviceId = "dev-1") {
   const conn = connectRelayHost(deviceId);
   await flush();
-  const ws = FakeSocket.last!;
+  return { conn, ws: approve(FakeSocket.last!, deviceId) };
+}
+
+/** The hub lets a socket in, and the host approves it. */
+function approve(ws: FakeSocket, deviceId = "dev-1") {
   ws.open();
   ws.deliver({
     type: "attached",
     host: { deviceId, deviceName: "Studio", capabilities: {} },
   });
   ws.deliver({ type: "approval", state: "approved" });
-  return { conn, ws };
+  return ws;
 }
 
 const realFetch = globalThis.fetch;
@@ -106,6 +112,7 @@ let knockAnswer: () => Response = () => Response.json({ online: true, socket: tr
 beforeEach(() => {
   closeAllRelayHosts();
   FakeSocket.last = null;
+  FakeSocket.all = [];
   knocks = [];
   tickets = [];
   ticketN = 0;
@@ -627,5 +634,240 @@ describe("hub ticket", () => {
     } finally {
       globalThis.setInterval = realSetInterval;
     }
+  });
+});
+
+// The hub takes nothing new on a connection six hours old: it stays for the runs it has, or is closed 4001.
+describe("a connection near the end of its time", () => {
+  const MINUTE = 60_000;
+  const RENEW = 5.5 * 60 * MINUTE;
+  const pass = (ms: number) => void setSystemTime(new Date(Date.now() + ms));
+  type Conn = ReturnType<typeof connectRelayHost>;
+
+  beforeEach(() => void setSystemTime(new Date(Date.UTC(2026, 0, 1))));
+  afterEach(() => void setSystemTime());
+
+  async function run(conn: Conn, runId: string) {
+    const lines: string[] = [];
+    const exits: Array<{ code: number | null; stderr: string }> = [];
+    await conn.startRun(
+      { runId, lane: "claude-code", prompt: "x", model: null, mcp: true },
+      { onLine: (l) => lines.push(l), onExit: (e) => exits.push(e) },
+    );
+    return { lines, exits };
+  }
+  /** Ask for a folder on whichever socket it goes to, and answer it there. */
+  async function listed(conn: Conn, ws: FakeSocket) {
+    const listing = conn.listDir("/repo");
+    await flush(1);
+    const id = ws.ofType("list-dir").at(-1)?.id;
+    ws.deliver({ type: "list-dir-result", id, path: "/repo", home: "/", sep: "/", entries: [] });
+    return (await listing).path;
+  }
+
+  test("a younger one is kept", async () => {
+    const { conn, ws } = await attached();
+    await run(conn, "r1");
+    pass(RENEW - 1);
+    expect(await listed(conn, ws)).toBe("/repo");
+    await run(conn, "r2");
+    expect([FakeSocket.all.length, ws.readyState]).toEqual([1, 1]);
+  });
+
+  test("new work gets a new one, and the old one ends with its last run", async () => {
+    const { conn, ws: old } = await attached();
+    const [r1, r2] = [await run(conn, "r1"), await run(conn, "r2")];
+    pass(RENEW);
+    // The holder's own object, not a new connectRelayHost().
+    const listing = conn.listDir("/repo");
+    await flush();
+    const ws = approve(FakeSocket.last!);
+    await flush();
+    expect([ws === old, old.ofType("list-dir").length, ws.ofType("list-dir").length]).toEqual([
+      false,
+      0,
+      1,
+    ]);
+    ws.deliver({ type: "list-dir-result", id: ws.ofType("list-dir")[0]!.id, path: "/repo" });
+    expect((await listing).path).toBe("/repo");
+    const r3 = await run(conn, "r3");
+    expect([old.ofType("start").length, ws.ofType("start").length]).toEqual([2, 1]);
+
+    // What belongs to a run goes over the connection that started it.
+    old.deliver({ type: "line", runId: "r1", line: "a" });
+    old.deliver({ type: "mcp-call", runId: "r1", id: "t1", name: "t", arguments: {} });
+    old.deliver({ type: "mcp-list", runId: "r1", id: "t2" });
+    ws.deliver({ type: "mcp-call", runId: "r3", id: "t3", name: "t", arguments: {} });
+    for (const id of ["t1", "t2", "t3"]) conn.mcpResult(id, {});
+    conn.stopRun("r1");
+    conn.stopRun("r3");
+    expect(r1.lines).toEqual(["a"]);
+    expect(old.ofType("mcp-result").map((f) => f.id)).toEqual(["t1", "t2"]);
+    expect(ws.ofType("mcp-result").map((f) => f.id)).toEqual(["t3"]);
+    expect(old.ofType("stop").map((f) => f.runId)).toEqual(["r1"]);
+    expect(ws.ofType("stop").map((f) => f.runId)).toEqual(["r3"]);
+
+    old.deliver({ type: "exit", runId: "r1", code: 0 });
+    expect([r1.exits.length, old.readyState]).toEqual([1, 1]);
+    old.deliver({ type: "exit", runId: "r2", code: 0 });
+    expect([r2.exits.length, old.readyState]).toEqual([1, 3]);
+    // Its close is no news to the connection in use, nor to that one's run.
+    old.serverClose(1005);
+    expect([conn.connected.get(), conn.approval.get(), r3.exits.length]).toEqual([
+      true,
+      "approved",
+      0,
+    ]);
+    expect(await listed(conn, ws)).toBe("/repo");
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  test("an idle one is closed at once", async () => {
+    const { conn, ws: old } = await attached();
+    pass(RENEW);
+    const ready = conn.ready();
+    expect([old.readyState, conn.connected.get()]).toEqual([3, false]);
+    await flush();
+    approve(FakeSocket.last!);
+    await ready;
+  });
+
+  test("two callers at the same moment share the new one", async () => {
+    const { conn, ws: old } = await attached();
+    await run(conn, "r1");
+    pass(RENEW);
+    const both = Promise.all([conn.ready(), run(connectRelayHost("dev-1"), "r2")]);
+    await flush();
+    const ws = approve(FakeSocket.last!);
+    await both;
+    expect([FakeSocket.all.length, tickets.length]).toEqual([2, 2]);
+    expect([old.readyState, ws.ofType("start").length]).toEqual([1, 1]);
+  });
+
+  test("what the old one says of itself is not taken for the new one", async () => {
+    const { conn, ws: old } = await attached();
+    const r1 = await run(conn, "r1");
+    pass(RENEW);
+    let ready = 0;
+    const first = conn.ready().then(() => ready++);
+    await flush();
+    const ws = FakeSocket.last!;
+    ws.open();
+    // Open, but the host has not let it in yet: who asks now waits as well.
+    const second = conn.ready().then(() => ready++);
+    old.deliver({ type: "approval", state: "approved" });
+    await flush();
+    expect(ready).toBe(0);
+    approve(ws);
+    await Promise.all([first, second]);
+    // The hub ends it a day after it opened: its run is told, and nothing else ends.
+    const r2 = await run(conn, "r2");
+    const listing = conn.listDir("/repo");
+    await flush(1);
+    old.onerror?.();
+    old.serverClose(4001);
+    expect(conn.lastError.get()).toBeNull();
+    ws.deliver({ type: "list-dir-result", id: ws.ofType("list-dir")[0]!.id, path: "/repo" });
+    expect((await listing).path).toBe("/repo");
+    expect([r1.exits.length, r2.exits.length, conn.connected.get()]).toEqual([1, 0, true]);
+    expect(r1.exits[0]?.stderr).toMatch(/connection lost/i);
+  });
+
+  test("when no new one can be had the caller is told why, and the old one's runs go on", async () => {
+    const { conn, ws: old } = await attached();
+    const r1 = await run(conn, "r1");
+    pass(RENEW);
+    knockAnswer = () => Response.json({ online: false, socket: false });
+    await expect(conn.listDir("/repo")).rejects.toThrow("That computer is offline.");
+    await expect(run(conn, "r2")).rejects.toThrow("That computer is offline.");
+    knockAnswer = () => Response.json({ online: true, socket: true });
+    ticketAnswer = () => new Response("no", { status: 401 });
+    await expect(conn.listDir("/repo")).rejects.toThrow("Relay sign-in was refused.");
+    expect([FakeSocket.all.length, old.readyState, r1.exits.length]).toEqual([1, 1, 0]);
+    old.deliver({ type: "line", runId: "r1", line: "a" });
+    old.deliver({ type: "mcp-list", runId: "r1", id: "t1" });
+    conn.mcpResult("t1", {});
+    conn.stopRun("r1");
+    expect([r1.lines.length, old.ofType("mcp-result").length, old.ofType("stop").length]).toEqual([
+      1, 1, 1,
+    ]);
+
+    // The next try is a first try again.
+    ticketAnswer = null;
+    const ready = conn.ready();
+    await flush();
+    approve(FakeSocket.last!);
+    await ready;
+    expect([FakeSocket.all.length, old.readyState]).toEqual([2, 1]);
+  });
+
+  test("a host still on its way to the new one is waited for", async () => {
+    const { conn } = await attached();
+    await run(conn, "r1");
+    pass(RENEW);
+    const ready = conn.ready();
+    await flush();
+    FakeSocket.last!.serverClose(4404);
+    await new Promise((r) => setTimeout(r, 520));
+    await flush();
+    expect(FakeSocket.all).toHaveLength(3);
+    approve(FakeSocket.last!);
+    await ready;
+  });
+
+  test("a clock set forward costs one new connection, not one per call", async () => {
+    const { conn } = await attached();
+    pass(365 * 24 * 60 * MINUTE);
+    const ready = conn.ready();
+    await flush();
+    const ws = approve(FakeSocket.last!);
+    await ready;
+    for (let i = 0; i < 3; i++) await listed(conn, ws);
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  test("a clock set back does not make it younger", async () => {
+    const realSetInterval = globalThis.setInterval;
+    let ping = () => {};
+    globalThis.setInterval = ((fn: () => void) => {
+      ping = fn;
+      return 0;
+    }) as unknown as typeof setInterval;
+    try {
+      const { conn, ws: old } = await attached();
+      pass(RENEW - MINUTE);
+      ping();
+      pass(-48 * 60 * MINUTE);
+      ping();
+      expect(await listed(conn, old)).toBe("/repo");
+      // Asleep, so nothing ran meanwhile.
+      pass(MINUTE);
+      const ready = conn.ready();
+      await flush();
+      expect(FakeSocket.all).toHaveLength(2);
+      approve(FakeSocket.last!);
+      await ready;
+      // The new one starts its own time.
+      pass(RENEW - 1);
+      await conn.ready();
+      expect(FakeSocket.all).toHaveLength(2);
+    } finally {
+      globalThis.setInterval = realSetInterval;
+    }
+  });
+
+  test("a folder dialog still open keeps the old one, and close() ends both", async () => {
+    const { conn, ws: old } = await attached();
+    const picked = conn.pickFolder();
+    await flush(1);
+    pass(RENEW);
+    const r1 = run(conn, "r1");
+    await flush();
+    const ws = approve(FakeSocket.last!);
+    const { exits } = await r1;
+    expect(old.readyState).toBe(1);
+    conn.close();
+    await expect(picked).rejects.toThrow(/disconnected/);
+    expect([exits.length, old.readyState, ws.readyState]).toEqual([1, 3, 3]);
   });
 });

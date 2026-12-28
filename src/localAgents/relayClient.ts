@@ -76,6 +76,8 @@ const TICKET_REFRESH_MARGIN_MS = 5_000;
 /** Reconnect backoff, doubling to the ceiling. */
 const BACKOFF_MIN_MS = 500;
 const BACKOFF_MAX_MS = 15_000;
+/** The hub takes nothing new on a connection 6 h old, so new work gets a new one before that. */
+const RENEW_AFTER_MS = 5.5 * 60 * 60_000;
 const DECLINED = "That computer declined this device.";
 
 // ── Host listing ────────────────────────────────────────────────────────────
@@ -316,10 +318,19 @@ export function clientDeviceName(): string {
 
 // ── Connection ──────────────────────────────────────────────────────────────
 
-interface Pending {
+/** Something under way, and the socket it goes over. */
+interface OnSocket {
+  ws: WebSocket | null;
+}
+
+interface Pending extends OnSocket {
   resolve: (value: Record<string, unknown>) => void;
   reject: (err: Error) => void;
   timer?: ReturnType<typeof setTimeout>;
+}
+
+interface Run extends OnSocket {
+  handlers: RelayRunHandlers;
 }
 
 export interface RelayConnection {
@@ -352,7 +363,8 @@ export interface RelayConnection {
 /**
  * Open (or reuse) the connection to one host. Connections are cached per
  * deviceId for the app session — a second caller gets the live socket rather
- * than a second `client-open` on the host.
+ * than a second `client-open` on the host. The object outlives its sockets:
+ * `ready()` replaces one that is too old for new work.
  */
 const connections = new Map<string, RelayConnection>();
 
@@ -381,10 +393,15 @@ function createConnection(deviceId: string): RelayConnection {
   const lastError = new Observable<string | null>(null);
 
   const pending = new Map<string, Pending>();
-  const runs = new Map<string, RelayRunHandlers>();
+  const runs = new Map<string, Run>();
+  /** The socket each tool call came over: its answer goes back there. */
+  const calls = new Map<string, WebSocket>();
   const readyWaiters: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
 
+  /** The one new work goes over. One set aside lives on in what it still has in `runs` and `pending`. */
   let socket: WebSocket | null = null;
+  let age = 0;
+  let agedAt = 0;
   let backoff = BACKOFF_MIN_MS;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let closedByUs = false;
@@ -393,11 +410,31 @@ function createConnection(deviceId: string): RelayConnection {
   let wakeUntil = 0;
   /** Reused across 4404 wake retries; dropped near expiry or after a refused open. */
   let ticket: RelayTicket | null = null;
-  let pingTimer: ReturnType<typeof setInterval> | null = null;
 
-  function stopPing(): void {
-    if (pingTimer) clearInterval(pingTimer);
-    pingTimer = null;
+  /**
+   * How long `socket` has been open, by the wall clock, which also counts sleep. Added up at every
+   * ping, so a clock set back loses one ping's worth at most, and one set forward renews once.
+   */
+  function socketAge(): number {
+    const now = Date.now();
+    age += Math.max(0, now - agedAt);
+    agedAt = now;
+    return age;
+  }
+
+  /** Leave `socket` to what it still has under way, so that the next `open()` makes a new one. */
+  function setAside(): void {
+    const old = socket;
+    socket = null;
+    wakeUntil = 0;
+    closeIfDone(old);
+    approval.set("unknown");
+    connected.set(false);
+  }
+
+  function closeIfDone(ws: WebSocket | null): void {
+    const busy = [...runs.values(), ...pending.values()].some((entry) => entry.ws === ws);
+    if (ws !== socket && !busy) ws?.close();
   }
 
   function settleReady(): void {
@@ -426,27 +463,27 @@ function createConnection(deviceId: string): RelayConnection {
     return "That computer didn't answer in time.";
   }
 
-  function send(frame: Record<string, unknown>): void {
-    if (socket?.readyState !== 1 /* OPEN */) {
+  function send(frame: Record<string, unknown>, ws = socket): void {
+    if (ws?.readyState !== 1 /* OPEN */) {
       throw new Error("Not connected to that computer.");
     }
-    socket.send(JSON.stringify(frame));
+    ws.send(JSON.stringify(frame));
   }
 
   /** `send` for a frame nothing waits on: a dead socket already ended what it was about. */
-  function trySend(frame: Record<string, unknown>): void {
+  function trySend(frame: Record<string, unknown>, ws?: WebSocket | null): void {
     try {
-      send(frame);
+      send(frame, ws);
     } catch {}
   }
 
   function request(frame: Record<string, unknown>, timeoutMs: number | null = REQUEST_TIMEOUT_MS) {
     const id = crypto.randomUUID();
     return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const entry: Pending = { resolve, reject };
+      const entry: Pending = { resolve, reject, ws: socket };
       if (timeoutMs !== null) {
         entry.timer = setTimeout(() => {
-          pending.delete(id);
+          takePending(id);
           reject(new Error("The other computer didn't answer in time."));
         }, timeoutMs);
       }
@@ -460,16 +497,25 @@ function createConnection(deviceId: string): RelayConnection {
     });
   }
 
+  /** Forget something under way. A socket set aside closes with its last. */
+  function take<T extends OnSocket>(from: Map<string, T>, id: string): T | undefined {
+    const entry = from.get(id);
+    from.delete(id);
+    if (entry) closeIfDone(entry.ws);
+    return entry;
+  }
+
   /** Claim a waiting request: forget it and stop its clock. */
   function takePending(id: string): Pending | undefined {
-    const entry = pending.get(id);
-    pending.delete(id);
+    const entry = take(pending, id);
     clearTimeout(entry?.timer);
     return entry;
   }
 
   /** One inbound frame → local state / handlers. Exported behavior under test. */
-  function handleFrame(frame: Record<string, unknown>): void {
+  function handleFrame(frame: Record<string, unknown>, ws: WebSocket): void {
+    // `approval` and `host` are about the socket in use, not about one set aside.
+    if (ws !== socket && (frame.type === "attached" || frame.type === "approval")) return;
     switch (frame.type) {
       case "attached": {
         const h = frame.host as RelayHost | undefined;
@@ -491,7 +537,7 @@ function createConnection(deviceId: string): RelayConnection {
       case "host-closed":
         // A host with nothing to do closes its socket. Only a run it took with it is news.
         if (runs.size) lastError.set("That computer went offline.");
-        endAllRuns("the host went offline");
+        endAllRuns("the host went offline", ws);
         break;
       // ALLOWLIST, not a formality: a reply whose type is missing here is
       // silently dropped and its caller waits out the full timeout instead of
@@ -505,17 +551,17 @@ function createConnection(deviceId: string): RelayConnection {
         break;
       case "exit": {
         const runId = typeof frame.runId === "string" ? frame.runId : "";
-        const run = runs.get(runId);
-        if (!run) break;
-        runs.delete(runId);
-        dispatchRunEvent("exit", frame, run);
+        const run = take(runs, runId);
+        if (run) dispatchRunEvent("exit", frame, run.handlers);
         break;
       }
       case "line":
       case "mcp-list":
       case "mcp-call": {
         const run = typeof frame.runId === "string" ? runs.get(frame.runId) : undefined;
-        if (run) dispatchRunEvent(frame.type, frame, run);
+        if (!run) break;
+        if (frame.type !== "line" && typeof frame.id === "string") calls.set(frame.id, ws);
+        dispatchRunEvent(frame.type, frame, run.handlers);
         break;
       }
       case "error": {
@@ -523,11 +569,8 @@ function createConnection(deviceId: string): RelayConnection {
         lastError.set(message);
         if (typeof frame.id === "string") takePending(frame.id)?.reject(new Error(message));
         if (typeof frame.runId === "string") {
-          const run = runs.get(frame.runId);
-          if (run) {
-            runs.delete(frame.runId);
-            run.onExit({ code: null, canceled: false, stderr: message });
-          }
+          const run = take(runs, frame.runId);
+          run?.handlers.onExit({ code: null, canceled: false, stderr: message });
         }
         break;
       }
@@ -535,16 +578,23 @@ function createConnection(deviceId: string): RelayConnection {
   }
 
   /**
-   * Every in-flight run dies with the socket. Surfacing it as a normal `exit`
-   * (rather than leaving the turn hanging forever) lets the lane's existing
-   * failure path render it — the CLI on the far side is genuinely gone.
+   * Every in-flight run dies with its socket (without `ws`: all of them).
+   * Surfacing it as a normal `exit` (rather than leaving the turn hanging
+   * forever) lets the lane's existing failure path render it — the CLI on the
+   * far side is genuinely gone.
    */
-  function endAllRuns(reason: string): void {
-    for (const [runId, handlers] of [...runs]) {
-      runs.delete(runId);
-      handlers.onExit({ code: null, canceled: false, stderr: `Relay connection lost: ${reason}` });
+  function endAllRuns(reason: string, ws?: WebSocket): void {
+    for (const [runId, run] of [...runs]) {
+      if (ws && run.ws !== ws) continue;
+      take(runs, runId);
+      run.handlers.onExit({
+        code: null,
+        canceled: false,
+        stderr: `Relay connection lost: ${reason}`,
+      });
     }
-    for (const id of [...pending.keys()]) {
+    for (const [id, entry] of [...pending]) {
+      if (ws && entry.ws !== ws) continue;
       takePending(id)?.reject(new Error(`Relay connection lost: ${reason}`));
     }
   }
@@ -593,13 +643,18 @@ function createConnection(deviceId: string): RelayConnection {
       return;
     }
     let opened = false;
+    let ping: ReturnType<typeof setInterval> | undefined;
     socket = ws;
+    age = 0;
+    agedAt = Date.now();
 
     ws.onopen = () => {
       opened = true;
-      stopPing();
-      pingTimer = setInterval(() => {
-        if (ws.readyState === 1 /* OPEN */) ws.send("ping");
+      ping = setInterval(() => {
+        // The close event of a dead network can come late.
+        if (ws.readyState !== 1 /* OPEN */) return clearInterval(ping);
+        socketAge();
+        ws.send("ping");
       }, PING_INTERVAL_MS);
       connected.set(true);
       backoff = BACKOFF_MIN_MS;
@@ -614,15 +669,17 @@ function createConnection(deviceId: string): RelayConnection {
       } catch {
         return;
       }
-      handleFrame(frame);
+      handleFrame(frame, ws);
     };
     ws.onclose = (event: CloseEvent) => {
+      clearInterval(ping);
+      // Set aside, or closed by us: only what it had under way ends with it.
+      if (socket !== ws) return endAllRuns("socket closed", ws);
       connected.set(false);
-      stopPing();
       // A handshake the hub refused (1006 and friends) means the ticket is bad.
       if (!opened && event.code < 4000) ticket = null;
-      if (socket === ws) socket = null;
-      endAllRuns("socket closed");
+      socket = null;
+      endAllRuns("socket closed", ws);
       // 4403 (not your device) is a terminal answer, not a transient failure.
       if (event.code === 4403) {
         wakeUntil = 0;
@@ -640,7 +697,7 @@ function createConnection(deviceId: string): RelayConnection {
       if (readyWaiters.length) scheduleRetry();
     };
     ws.onerror = () => {
-      lastError.set("Relay connection error.");
+      if (socket === ws) lastError.set("Relay connection error.");
     };
   }
 
@@ -671,6 +728,8 @@ function createConnection(deviceId: string): RelayConnection {
     lastError,
 
     ready(timeoutMs = REQUEST_TIMEOUT_MS) {
+      // All new work passes here, also from whoever has held this object for hours.
+      if (socket && approval.get() === "approved" && socketAge() >= RENEW_AFTER_MS) setAside();
       if (connected.get() && approval.get() === "approved") return Promise.resolve();
       if (approval.get() === "denied") {
         return Promise.reject(new Error(DECLINED));
@@ -732,21 +791,22 @@ function createConnection(deviceId: string): RelayConnection {
     async startRun(args, handlers) {
       await conn.ready();
       // Register BEFORE sending, so a host that answers instantly can't beat us.
-      runs.set(args.runId, handlers);
+      runs.set(args.runId, { handlers, ws: socket });
       try {
         send({ type: "start", ...args });
       } catch (err) {
-        runs.delete(args.runId);
+        take(runs, args.runId);
         throw err;
       }
     },
 
     stopRun(runId: string) {
-      trySend({ type: "stop", runId });
+      trySend({ type: "stop", runId }, runs.get(runId)?.ws);
     },
 
     mcpResult(id: string, result: unknown) {
-      trySend({ type: "mcp-result", id, result });
+      trySend({ type: "mcp-result", id, result }, calls.get(id));
+      calls.delete(id);
     },
 
     close() {
@@ -756,7 +816,6 @@ function createConnection(deviceId: string): RelayConnection {
         retryTimer = null;
       }
       endAllRuns("disconnected");
-      stopPing();
       socket?.close();
       socket = null;
       connected.set(false);
