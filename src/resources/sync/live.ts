@@ -11,12 +11,15 @@ import type { Core } from "../../core/core";
 //
 // Lifecycle: open from `open()` to `close()`. Reconnects with a jittered backoff,
 // not while the page is hidden, and after 4403 (access ended) not until a read
-// succeeds. With no WebSocket at all, `connected` stays false and the document
-// polls over HTTP.
+// succeeds. A connection can be dead without a `close`, so one on which nothing
+// comes after a renewal is replaced. With no WebSocket at all, `connected` stays
+// false and the document polls over HTTP.
 import { localAgentsConfig } from "../../localAgents/config";
 import { emit } from "./emit";
 
-const RETRY_MAX_MS = 30_000;
+const [RETRY_MIN_MS, RETRY_MAX_MS] = [3000, 20_000];
+/** The server says something on the socket with each renewal. It may be behind a large update. */
+const SIGN_WAIT_MS = 10_000;
 const ACCESS_ENDED = 4403;
 
 export type LiveFrame = { type: string; [k: string]: unknown };
@@ -27,9 +30,9 @@ export interface LiveSocketOptions {
   webSocket?: typeof WebSocket;
 }
 
-/** Wait before try `tries` (from 1): 1 s up to a doubling cap, spread so clients don't return at once. */
-export function retryDelay(tries: number, maxMs: number): number {
-  return 1000 + Math.random() * (Math.min(maxMs, 1000 * 2 ** tries) - 1000);
+/** Wait before try `tries` (from 1): `minMs` up to a doubling cap, spread so clients don't return at once. */
+export function retryDelay(tries: number, maxMs: number, minMs = 1000): number {
+  return minMs + Math.random() * (Math.min(maxMs, minMs * 2 ** tries) - minMs);
 }
 
 export function pageHidden(): boolean {
@@ -58,10 +61,14 @@ export function liveSocketUrl(client: Core, path: string, explicit?: string): st
 export class LiveSocket {
   /** Server-assigned id for this connection (from `hello`); null while down. */
   clientId: string | null = null;
+  /** How many frames have come. */
+  heard = 0;
   private ws: WebSocket | null = null;
   private opened = false;
   /** The server ended our access: stay away until `allow()`. */
   private barred = false;
+  /** Someone looks at the page again, and we were barred: connect as soon as we may. */
+  private awaited = false;
   private tries = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly WS: typeof WebSocket | undefined;
@@ -94,6 +101,7 @@ export class LiveSocket {
 
   /** Connect now instead of waiting out the backoff (the page is visible again). */
   wake(): void {
+    this.awaited = this.barred;
     if (!this.barred) void this.connect();
   }
 
@@ -101,15 +109,23 @@ export class LiveSocket {
   allow(): void {
     if (!this.barred) return;
     this.barred = false;
-    this.scheduleRetry();
+    if (this.awaited) void this.connect();
+    else this.scheduleRetry();
+    this.awaited = false;
   }
 
-  /** A renewal found the connection in order, so the next drop starts the backoff anew. */
-  lasted(): void {
+  /**
+   * The server knows connection `clientId`, so the next drop starts the backoff anew. It said
+   * so on the connection too: if that doesn't come soon, the connection is dead. `before`: what
+   * `heard` was when the renewal was asked for.
+   */
+  renewed(clientId: string, before: number): void {
     this.tries = 0;
+    if (this.heard > before) return;
+    setTimeout(() => this.heard > before || this.drop(clientId), SIGN_WAIT_MS);
   }
 
-  /** The server no longer knows connection `clientId`: replace it. */
+  /** Connection `clientId` is of no use any more: replace it. */
   drop(clientId: string): void {
     if (this.clientId !== clientId) return;
     this.disconnect();
@@ -144,6 +160,7 @@ export class LiveSocket {
     this.ws = ws;
     ws.onmessage = (e) => {
       if (this.ws !== ws) return;
+      this.heard++;
       let frame: LiveFrame;
       try {
         frame = JSON.parse(String(e.data)) as LiveFrame;
@@ -172,7 +189,7 @@ export class LiveSocket {
         this.retryTimer = null;
         void this.connect();
       },
-      retryDelay(++this.tries, RETRY_MAX_MS),
+      retryDelay(++this.tries, RETRY_MAX_MS, RETRY_MIN_MS),
     );
   }
 

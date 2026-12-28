@@ -6,12 +6,14 @@
 // Incoming: remote updates reach `onUpdate` in seq order, exactly once per
 // session (until the log is replaced, see below). They arrive over the
 // document's live socket; what it missed is read over HTTP: on a gap, on each
-// (re)connect, with the renewal every 20 s, and every 3 s while there is no socket.
+// (re)connect, with the renewal every 16 to 20 s, and about every 3 s while there is no socket.
 //
 // Outgoing: edits are saved over HTTP only, one at a time, in order. Each has an
 // `op` id the server stores once, so a try whose answer was lost is repeated
 // safely. An edit leaves the queue when the answer, a broadcast or a read shows
 // its `op`, or when the server refuses it; an outage or a refused sign-in keeps it.
+// When the page is hidden it may never run again, so what is unsaved then goes at once, in
+// requests that the browser finishes without the page.
 //
 // A replaced log: every log has a random `logId`, and another one means another log
 // (a restored database, a record deleted and made again, a wrong server). Every
@@ -33,15 +35,22 @@ import {
   type SyncDocLoad,
 } from "./types";
 
-const POLL_MS = 3000;
-/** The server lets a socket receive for 45 s after each renewal. */
-const RENEW_MS = 20_000;
+/**
+ * Between two reads: while there is no socket, and with one, which receives for 45 s after each.
+ * Spread, as a restart of the live layer drops the sockets of all clients at the same moment.
+ */
+const [POLL_MIN_MS, POLL_MAX_MS] = [2250, 3750];
+const [RENEW_MIN_MS, RENEW_MAX_MS] = [16_000, 20_000];
 const GAP_WAIT_MS = 400;
 const TIMEOUT_MS = 15_000;
 /** For a read that can carry a snapshot: up to 8 MiB on a slow line. */
 const LONG_READ_TIMEOUT_MS = 60_000;
 const RETRY_MAX_MS = 15_000;
 const MAX_PRESENCE_CHARS = 4096;
+/** Browsers let the bodies of all requests that outlive a page have 64 KiB together, and fail one that is over. */
+const MAX_OUTLIVING_CHARS = 64 * 1024;
+/** How much is in such requests now, of all documents: the limit is for the page. */
+let outlivingChars = 0;
 
 interface ReadResponse {
   /** null for a document never written: it has no log yet. */
@@ -113,6 +122,24 @@ interface Pending {
   reject: (e: unknown) => void;
   /** Ends the try in flight. */
   abort: AbortController | null;
+  /** It is in a request that outlives the page. */
+  outlives: boolean;
+}
+
+/** What it takes in a request, about: base64 and a few names. */
+const sizeOf = ({ body }: Pending) => body.data.length + (body.snapshot?.length ?? 0) + 300;
+
+/**
+ * `client`, but the browser finishes its requests also when the page is gone.
+ * ponytail: `RequestOptions` has no `keepalive`; once it does, that takes the place of this.
+ */
+function outliving(client: Core): Core {
+  const { options } = client as unknown as { options: { fetch: typeof fetch } };
+  const send = (url: string | URL | Request, init?: RequestInit) =>
+    options.fetch(url, { ...init, keepalive: true });
+  const own = { ...options, fetch: send };
+  // Not a copy: a new sign-in token that one of them asks for is for both.
+  return new Proxy(client, { get: (c, key) => (key === "options" ? own : Reflect.get(c, key)) });
 }
 
 type HttpError = Error & { status?: number; code?: unknown; body?: { code?: unknown } };
@@ -174,7 +201,7 @@ export class SyncDoc {
   private readonly peers = new Map<string, PresencePeer>();
   private myPresence: unknown = null;
   private gapTimer: ReturnType<typeof setTimeout> | null = null;
-  private readTimer: ReturnType<typeof setInterval> | null = null;
+  private readTimer: ReturnType<typeof setTimeout> | undefined;
   private catchingUp: Promise<void> | null = null;
   /** A read is wanted that starts after now. */
   private readWanted = false;
@@ -182,8 +209,9 @@ export class SyncDoc {
   private renewWanted = false;
   private readonly socket: LiveSocket;
   private readonly route: string;
-  private readonly onVisibility = () => {
-    if (pageHidden()) return;
+  private readonly onVisibility = (e: Event) => {
+    if (pageHidden()) return this.sendAll();
+    if (e.type === "pagehide") return; // some browsers say it before the page is hidden
     this.socket.wake();
     this.refresh();
   };
@@ -211,6 +239,8 @@ export class SyncDoc {
     if (this.closed) throw new Error("SyncDoc is closed");
     if (typeof document !== "undefined")
       document.addEventListener("visibilitychange", this.onVisibility);
+    // A page that was hidden already says only this when it goes.
+    globalThis.addEventListener?.("pagehide", this.onVisibility);
     this.socket.open();
     const res = await this.read(0);
     // Whoever closed it has moved on, and must not get the content late.
@@ -297,10 +327,11 @@ export class SyncDoc {
         ...(opts.snapshot ? { snapshot: bytesToBase64(opts.snapshot) } : {}),
       };
       const how = { parts: null, orState, marker, madeFor: null, replaced: false, rebuild };
-      const p: Pending = { body, ...how, resolve, reject, abort: null };
+      const p: Pending = { body, ...how, resolve, reject, abort: null, outlives: false };
       if (several) this.startParts(p, data);
       this.pending.push(p);
       void this.pump();
+      if (pageHidden()) this.sendAll();
     });
   }
 
@@ -378,14 +409,19 @@ export class SyncDoc {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    if (typeof document !== "undefined")
-      document.removeEventListener("visibilitychange", this.onVisibility);
+    if (!this.pumping) this.leavePage();
     this.socket.close();
     if (this.gapTimer) clearTimeout(this.gapTimer);
     this.scheduleReads();
     this.updateListeners.clear();
     this.handBack();
     this.onClose();
+  }
+
+  private leavePage(): void {
+    if (typeof document !== "undefined")
+      document.removeEventListener("visibilitychange", this.onVisibility);
+    globalThis.removeEventListener?.("pagehide", this.onVisibility);
   }
 
   // ─── Incoming ────────────────────────────────────────────────────────────────
@@ -542,14 +578,15 @@ export class SyncDoc {
    * hidden, unless edits are held: only a read shows that their log is back.
    */
   private scheduleReads(): void {
-    if (this.readTimer) clearInterval(this.readTimer);
-    this.readTimer = null;
+    clearTimeout(this.readTimer);
     if (!this.loaded || this.closed) return;
-    this.readTimer = setInterval(
+    const [min, max] = this.live ? [RENEW_MIN_MS, RENEW_MAX_MS] : [POLL_MIN_MS, POLL_MAX_MS];
+    this.readTimer = setTimeout(
       () => {
+        this.scheduleReads();
         if (!pageHidden() || this.held) this.refresh();
       },
-      this.live ? RENEW_MS : POLL_MS,
+      min + Math.random() * (max - min),
     );
   }
 
@@ -650,6 +687,54 @@ export class SyncDoc {
     }
     this.reason = null;
     this.pumping = false;
+    if (this.closed) this.leavePage();
+  }
+
+  private fits(p: Pending): boolean {
+    return outlivingChars + sizeOf(p) <= MAX_OUTLIVING_CHARS;
+  }
+
+  /**
+   * The page may never run again: what waits for the edit before it goes now, and what is under
+   * way goes once more, in requests that outlive the page. The queue goes on as well; `op` keeps
+   * an edit from being stored twice. One that is too large for that has only the queue, and those
+   * after it wait for it: they may build on it.
+   */
+  private sendAll(): void {
+    for (const p of this.pending) {
+      if (this.isHeld(p) || p.rebuild) return; // its bytes are for another log
+      // No data: all its parts are stored.
+      if (!p.outlives && p.body.data) {
+        if (!this.fits(p)) return;
+        this.store(p).catch(() => {}); // the queue tries again
+      }
+      if (!p.orState && !p.marker) return; // the app may count on the order
+    }
+  }
+
+  /** One request for `p`, and what its answer means. While the page is hidden it outlives it, if there is room. */
+  private async store(p: Pending, abort?: AbortController): Promise<void> {
+    const { body } = p;
+    const size = pageHidden() && this.fits(p) ? sizeOf(p) : 0;
+    outlivingChars += size;
+    if (size) p.outlives = true;
+    let res: { logId: string; seq: number };
+    try {
+      res = await this.post("/updates", body, abort, size > 0);
+    } finally {
+      outlivingChars -= size;
+      if (size) p.outlives = false;
+    }
+    if (typeof res?.seq !== "number") throw new Error("the server's answer has no seq");
+    if (!this.loaded && res.logId !== this.logId) {
+      // Where our edits are, for load(): it may meet another log, with other rows there.
+      this.ahead.clear();
+      this.logId = res.logId;
+    }
+    // Sent before we knew of any log, and stored in one that has been replaced since.
+    if (!this.isOurs(res.logId)) throw logReplaced();
+    this.settle(body.op, res.seq);
+    this.arrived();
   }
 
   private drop(p: Pending): void {
@@ -686,18 +771,7 @@ export class SyncDoc {
     }
     if (p.parts && p.parts.at === p.parts.data.length) return this.finish(p, p.parts);
     p.abort = new AbortController();
-    const { body } = p;
-    const res = await this.post<{ logId: string; seq: number }>("/updates", body, p.abort);
-    if (typeof res?.seq !== "number") throw new Error("the server's answer has no seq");
-    if (!this.loaded && res.logId !== this.logId) {
-      // Where our edits are, for load(): it may meet another log, with other rows there.
-      this.ahead.clear();
-      this.logId = res.logId;
-    }
-    // Sent before we knew of any log, and stored in one that has been replaced since.
-    if (!this.isOurs(res.logId)) throw logReplaced();
-    this.settle(body.op, res.seq);
-    this.arrived();
+    await this.store(p, p.abort);
   }
 
   /** Wait `ms`, or until the socket or the browser is back online. */
@@ -728,6 +802,7 @@ export class SyncDoc {
     let ms = long ? LONG_READ_TIMEOUT_MS : TIMEOUT_MS;
     let compacted = 0;
     let from = after;
+    const { heard } = this.socket;
     for (let renew = clientId; ; renew = null) {
       const page: ReadResponse = renew
         ? await this.request(
@@ -737,7 +812,7 @@ export class SyncDoc {
           )
         : await this.request("", { method: "GET", query: { after: from } }, ms);
       if (renew && page.live === false) this.socket.drop(renew);
-      else if (renew) this.socket.lasted();
+      else if (renew) this.socket.renewed(renew, heard);
       if (page.logId !== out.logId) {
         const restart = out.logId !== null && from > 0;
         Object.assign(out, { logId: page.logId, snapshotSeq: 0, snapshot: null, updates: [] });
@@ -771,7 +846,12 @@ export class SyncDoc {
   }
 
   /** Store something in the log we know, and in no other. */
-  private async post<T>(suffix: string, body: object, abort?: AbortController): Promise<T> {
+  private async post<T>(
+    suffix: string,
+    body: object,
+    abort?: AbortController,
+    outlives = false,
+  ): Promise<T> {
     // A part or a whole state can take longer than 15 s to upload.
     const { snapshot, data } = body as { snapshot?: string; data: string };
     const ms = TIMEOUT_MS + (snapshot ?? data).length * this.msPerChar;
@@ -782,6 +862,7 @@ export class SyncDoc {
         { method: "POST", body: { ...body, ...log } },
         ms,
         abort,
+        outlives ? outliving(this.client) : this.client,
       );
     } catch (err) {
       if (codeOf(err as HttpError) === "timeout")
@@ -800,13 +881,14 @@ export class SyncDoc {
     options: RequestOptions,
     ms: number,
     abort = new AbortController(),
+    client = this.client,
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         abort.abort(Object.assign(new Error("the request timed out"), { code: "timeout" }));
       }, ms);
       abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true });
-      this.client
+      client
         .request<T>(`/api/v1${this.route}${suffix}`, {
           ...options,
           retry: false,

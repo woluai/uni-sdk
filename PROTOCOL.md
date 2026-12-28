@@ -958,6 +958,27 @@ sent again. It is then sent once more all the same: the server may have died aft
 it and before telling the others, and a repeat makes it tell them. If that read fails, the retry is sent all the same: `op` and `logId` keep
 it from being stored twice or in another log.
 
+**How often.** What is typed is merged and saved at most every 250 ms. The first edit
+after a pause goes at once. There is no pace once more than
+45 KB wait in all documents of the page together, which is about what can still leave with it
+(below), nor while the page is hidden, as a hidden page may end without a word. So something
+that goes on writing there is saved as often as one save after the other allows.
+
+**When the page is hidden** it may never run again. All that is unsaved then goes at once, also
+what is under way, with the same `op`, in requests that the browser finishes without the page
+(`keepalive`), on `visibilitychange` and on `pagehide`. Browsers allow a page 64 KiB of those at a
+time, all documents together. An edit that doesn't fit has only the ordinary request, and nothing
+after it is sent before it is stored, as it may build on it. It counts as unsaved until the server
+has it, so an app that asks before it is closed while `unsaved.count` is above 0 covers that case.
+
+**What a host has to do.** The last quarter of a second of typing may be unsaved, and two things end an app
+without the above. So the host has the app `flush()` first, and waits for it:
+
+- Before it removes an iframe with an app in it. The iframe's page is told, but a request that it
+  makes then no longer leaves, as it has to get the access token first.
+- Before it signs the user out. The server takes nothing after that: the edits stay in the page,
+  with `sign_in_again`, and are lost with it unless the same user signs in there again.
+
 **An edit over 256 KiB** (a pasted image). As a whole state it would need a moment in which
 nobody else writes, which on a slow line may never come. So the Yjs binding stores it in
 parts: ordinary updates with an `op` of their own, in between which others may write.
@@ -1048,26 +1069,29 @@ server → client
   { type: "hello",    clientId }
   { type: "update",   logId, seq, op, data }  // to everyone, the author included
   { type: "presence", clientId, userId, state }   // userId is server-stamped; null = left
+  { type: "live" }                            // its access was renewed, and this socket works
 ```
 
 - An update is **stored before** it is broadcast, and a broadcast can be lost or
   arrive out of `seq` order. Clients drop a `seq` they have, hold back gaps and
   fill them with a read. One with another `logId` is not applied; it makes them read.
 - **Renewal.** A socket receives for 45 s after its access was last checked. While
-  the page is visible the client sends `POST …/live` every 20 s with its
+  the page is visible the client sends `POST …/live` every 16 to 20 s, at random, with its
   `clientId` and `seq`: that renews access and returns whatever it missed.
   `live: false` means the live layer doesn't know the socket: open a new one. If the
   person may not read the document any more, it is refused and the socket closed with 4403.
+- **A dead socket** may never say that it closed. If nothing at all comes on it within 10 s after
+  a renewal that answered `live: true`, the client drops it and opens a new one.
 - After `hello` the client reads once, for updates stored while it was
-  connecting. While the socket is down it reads every 3 s instead. A hidden page
+  connecting. While the socket is down it reads every 2.25 to 3.75 s instead, at random. A hidden page
   does neither, unless it holds edits for a replaced log, and reads as soon as it is
   visible.
 - Presence is per socket and disappears when it closes. A new socket is sent the
   presence already there.
 - Close codes: 4403 access ended, 1008 a frame other than `presence` or too many
-  of them, 1009 too large, 1000 normal. Clients reconnect after 1–30 s with
-  jitter, starting over at 1 s only once a renewal has worked on the connection;
-  after 4403 not until a read succeeds. Unknown frame types are ignored.
+  of them, 1009 too large, 1000 normal. Clients reconnect after 3 s,
+  growing to 20 s, with jitter, starting over at 3 s only once a renewal has worked on the
+  connection; after 4403 not until a read succeeds. Unknown frame types are ignored.
 
 ## Namespace sharing
 

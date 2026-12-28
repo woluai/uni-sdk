@@ -199,6 +199,11 @@ export class FakeSyncServer {
     this.socketsRefused = on;
   }
 
+  /** From now on nothing arrives on the sockets there are, and none closes: their network went without a word. */
+  silenceSockets(): void {
+    for (const p of this.peers) p.sock.deliver = () => {};
+  }
+
   /** Store the next append, then fail its request instead of answering. */
   loseNextAnswer(): void {
     this.loseAnswer = true;
@@ -445,8 +450,9 @@ export class FakeSyncServer {
     if (tail === "live" && method === "POST") {
       if (body instanceof Response || !body.clientId || !isSeq(body.after))
         return errorResponse(400, "invalid_request");
-      const live = [...this.peers].some((p) => p.room === room && p.clientId === body.clientId);
-      return jsonResponse(200, { live, ...this.docRead(ws.docs.get(key), body.after) });
+      const peer = [...this.peers].find((p) => p.room === room && p.clientId === body.clientId);
+      peer?.sock.deliver({ type: "live" });
+      return jsonResponse(200, { live: !!peer, ...this.docRead(ws.docs.get(key), body.after) });
     }
     if (body instanceof Response) return errorResponse(400, "invalid_request");
     if (tail === "updates" && method === "POST") {

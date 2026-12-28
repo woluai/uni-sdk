@@ -8,7 +8,9 @@
 //   binding.unbind(); doc.close();
 //
 // Local Y.Doc updates are merged and appended, one append at a time; what is
-// typed meanwhile goes into the next one. An edit the server refuses stays here
+// typed meanwhile goes into the next one. A save starts at most every 250 ms.
+// After a pause, on `flush()` and `unbind()`, and while the page is hidden, it
+// starts at once. An edit the server refuses stays here
 // and is sent again with the next edit, `flush()` or `unbind()`. Remote updates
 // are applied with `REMOTE_ORIGIN`, so they are never sent back and a
 // Y.UndoManager tracking local origins ignores them. The editor whose save gets a
@@ -39,6 +41,15 @@ import { MAX_UPDATE_BYTES, type SyncDocLoad } from "../resources/sync/types";
 /** The transaction origin of updates that came from the server. */
 export const REMOTE_ORIGIN: unique symbol = Symbol("unifiedai.sync.remote");
 
+/**
+ * From the start of one save to the next: what a crash can lose, and how long others wait.
+ * ponytail: also with nobody else here; slower then, if the number of saves ever matters.
+ */
+const PAUSE_MS = 250;
+/** More than this can't all outlive the page (see `sendAll` in doc.ts), so it doesn't wait. */
+const MAX_WAITING_BYTES = 45 * 1024;
+/** What waits in each binding: the limit is for the page. */
+const waitingSizes = new Set<() => number>();
 /** Pace of the binding's own reads while the server can't be reached. */
 const READ_RETRY_MS = 3000;
 const FLUSH_TIMEOUT_MS = 15_000;
@@ -69,7 +80,10 @@ export interface BindYDocOptions {
    * before the seed is stored.
    */
   seed?: (scratch: Y.Doc) => void;
-  /** Runs right before remote updates are applied (e.g. flush pending local edits into the Y.Doc). */
+  /**
+   * Put what the Y.Doc lacks of the user's edits into it. Runs right before remote updates are
+   * applied, and when the page is hidden, before what is unsaved is sent.
+   */
   beforeRemote?: () => void;
   /**
    * The server refused an edit (e.g. plan_required). It is kept; see `unsaved`. Said once,
@@ -102,6 +116,8 @@ export interface YDocBinding {
   pause(): void;
   resume(): void;
 }
+
+const pageIsHidden = () => globalThis.document?.visibilityState === "hidden";
 
 const isMarker = (u: Uint8Array) => u.length === 2 && u[0] === 0 && u[1] === 0;
 
@@ -233,6 +249,9 @@ export async function bindYDoc(
   /** The last send, or the one waiting for it. */
   let tail = flight;
   let waiting = false;
+  /** When the last save started, and the timer of the next. */
+  let savedAt = 0;
+  let next: ReturnType<typeof setTimeout> | undefined;
   let refused: string | null = null;
   /** Typing causes no try then, only `retry` does, and `flush()`. */
   const isHopeless = () => refused === DELETED || refused === TOO_LARGE;
@@ -383,6 +402,7 @@ export async function bindYDoc(
         ? (queue[0] as Uint8Array)
         : Y.mergeUpdates(queue);
     queue = [];
+    savedAt = Date.now();
     const wasVacant = vacant;
     const last = vacant && !bound; // nothing is typed any more, so `batch` stays all we have
     let covered: Uint8Array[] = [];
@@ -419,7 +439,7 @@ export async function bindYDoc(
         vacant = false;
         queue = last ? [] : queue.filter((u) => !covered.includes(u));
         refused = null;
-        if (queue.length) void send(); // typed while no try was due
+        if (queue.length) pace(); // typed while no try was due
         void maybeCompact();
       },
       (err) => {
@@ -450,10 +470,39 @@ export async function bindYDoc(
     return tail;
   };
 
+  /** In a request it has a few names around it. What was refused is not waiting for its turn. */
+  const waitingSize = () =>
+    refused || !queue.length ? 0 : queue.reduce((n, u) => n + u.length, 225);
+
+  /** Send the queue when the next save is due: at once while hidden, as a hidden page may end without a word. */
+  const pace = () => {
+    clearTimeout(next);
+    if (isHopeless()) return;
+    const isMuch = [...waitingSizes].reduce((n, size) => n + size(), 0) > MAX_WAITING_BYTES;
+    const since = Date.now() - savedAt; // below 0: the clock was set back
+    if (isMuch || pageIsHidden() || since < 0 || since >= PAUSE_MS) void send();
+    else next = setTimeout(send, PAUSE_MS - since);
+  };
+
   const onLocal = (update: Uint8Array, origin: unknown) => {
     if (origin === REMOTE_ORIGIN) return;
     queue.push(update);
-    if (!isHopeless()) void send();
+    pace();
+  };
+  /** The page may never run again: hand over all there is, also while a save is under way. */
+  const onHide = () => {
+    if (!pageIsHidden()) return;
+    try {
+      opts.beforeRemote?.();
+    } finally {
+      if (queue.length) handOver();
+    }
+  };
+  const handOver = () => {
+    const before = flight.catch(() => {}); // what it can't store comes back into the queue
+    const now = sendQueue();
+    flight = tail = Promise.all([before, now]).then(() => {});
+    tail.catch(() => {}); // reported by onError and flush()
   };
   const offUpdate = doc.onUpdate((data, info) => {
     if (info.replay) {
@@ -509,14 +558,20 @@ export async function bindYDoc(
     if (doc.closed) throw new Error("SyncDoc is closed");
   }
 
+  waitingSizes.add(waitingSize);
   ydoc.on("update", onLocal);
+  globalThis.document?.addEventListener("visibilitychange", onHide);
+  globalThis.addEventListener?.("pagehide", onHide); // all that a hidden page says when it goes
   void maybeCompact();
 
   const binding: YDocBinding = {
     unbind() {
       if (!bound) return;
       bound = false;
+      waitingSizes.delete(waitingSize);
       ydoc.off("update", onLocal);
+      globalThis.document?.removeEventListener("visibilitychange", onHide);
+      globalThis.removeEventListener?.("pagehide", onHide);
       offUpdate();
       const last = everything();
       everything = () => last;

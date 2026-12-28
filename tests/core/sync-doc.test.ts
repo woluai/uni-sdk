@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { UnifiedAI } from "../../src/core/client";
 import type { SyncDoc, SyncDocLoad } from "../../src/resources/sync";
 import { FakeSyncServer } from "../../src/testing";
@@ -571,9 +571,9 @@ describe("sdk.sync doc: receiving", () => {
     expect(a.live).toBe(true);
     server.loseNextBroadcast();
     peerEdit(server, "quiet");
-    await pass(18_000);
+    await pass(15_000);
     expect(items).toEqual([]);
-    await pass(2_000);
+    await pass(5_000);
     expect(items).toEqual(["quiet"]);
     expect(a.live).toBe(true);
     a.close();
@@ -604,7 +604,7 @@ describe("sdk.sync doc: receiving", () => {
     known = false;
     await pass(20_000);
     expect(known).toBe(true);
-    await pass(3_000);
+    await pass(6_500);
     expect(opened).toBe(2);
     expect(a.live).toBe(true);
     expect(server.socketCount).toBe(1);
@@ -722,6 +722,108 @@ describe("sdk.sync doc: receiving", () => {
     a.close();
   });
 
+  test("renewals come at a random point between 16 and 20 s", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const at: number[] = [];
+    const a = client(server, {
+      fetch: (input, init) => {
+        if (String(input).endsWith("/live")) at.push(Date.now());
+        return server.fetch(input, init);
+      },
+    }).doc(DOC);
+    await a.load();
+    await pass(400_000);
+    const waits = at.slice(1).map((t, i) => t - (at[i] as number));
+    expect(Math.min(...waits)).toBeGreaterThanOrEqual(15_950); // steps of 50 ms
+    expect(Math.max(...waits)).toBeLessThanOrEqual(20_050);
+    expect(new Set(waits).size).toBeGreaterThan(5);
+    expect(a.live).toBe(true);
+    a.close();
+  });
+
+  test("while the live layer is down, clients don't all read at the same moment", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const all = Array.from({ length: 40 }, () => client(server).doc(DOC));
+    for (const a of all) await a.load();
+    await pass(500);
+    server.refuseSockets(true);
+    server.dropSockets();
+    const at: number[] = [];
+    let reads = server.requestCount;
+    for (let t = 50; t <= 4_000; t += 50) {
+      await pass(50);
+      for (; reads < server.requestCount; reads++) at.push(t);
+    }
+    expect(Math.min(...at)).toBeGreaterThanOrEqual(2_250);
+    expect(Math.max(...at.slice(0, 40))).toBeLessThanOrEqual(3_800);
+    const most = Math.max(...at.map((t) => at.filter((u) => u === t).length));
+    expect(most).toBeLessThan(10);
+    for (const a of all) a.close();
+  });
+
+  test("a socket on which nothing comes after a renewal is replaced, a working one is not", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let opened = 0;
+    class Counted extends server.WebSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols);
+        opened += 1;
+      }
+    }
+    const a = client(server, { webSocket: Counted }).doc(DOC);
+    const items = await replica(a);
+    await pass(100_000);
+    expect([opened, a.live]).toEqual([1, true]);
+    server.silenceSockets();
+    await pass(37_000); // a renewal, 10 s for the sign, and 6 s for the next connection
+    expect([opened, a.live]).toEqual([2, true]);
+    peerEdit(server, "heard");
+    await pass(100);
+    expect(items).toEqual(["heard"]);
+    a.close();
+  });
+
+  test("reconnects after 3 s, growing to 20 s, and not all at the same moment", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const at: number[] = [];
+    class Timed extends server.WebSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols);
+        at.push(Date.now());
+      }
+    }
+    const waits = async (random: number) => {
+      const spy = spyOn(Math, "random").mockReturnValue(random);
+      at.length = 0;
+      server.refuseSockets(true);
+      const a = client(server, { webSocket: Timed }).doc(DOC);
+      await a.load();
+      await pass(90_000);
+      a.close();
+      spy.mockRestore();
+      return at.slice(1, 5).map((t, i) => Math.round((t - (at[i] as number)) / 500) / 2);
+    };
+    expect(await waits(0)).toEqual([3, 3, 3, 3]);
+    expect(await waits(1)).toEqual([6, 12, 20, 20]);
+    // It starts over once a renewal has worked.
+    const spy = spyOn(Math, "random").mockReturnValue(1);
+    const a = client(server, { webSocket: Timed }).doc(DOC);
+    await a.load();
+    await pass(30_000);
+    server.refuseSockets(false);
+    await pass(60_000);
+    expect(a.live).toBe(true);
+    server.dropSockets();
+    await pass(6_100);
+    expect(a.live).toBe(true);
+    a.close();
+    spy.mockRestore();
+  });
+
   test("a renewal that hangs does not hold up the next one", async () => {
     jest.useFakeTimers();
     const server = new FakeSyncServer();
@@ -817,7 +919,14 @@ describe("sdk.sync doc: receiving", () => {
       show("visible");
       await pass(50);
       expect(items).toEqual(["while hidden"]);
-      await pass(3_000);
+      await pass(100);
+      expect(a.live).toBe(true);
+      // Nobody came back to the page this time, so the wait is the usual one.
+      server.dropSockets(4403);
+      await a.catchUp();
+      await pass(2_500);
+      expect(a.live).toBe(false);
+      await pass(20_000);
       expect(a.live).toBe(true);
       a.close();
     } finally {
@@ -1212,6 +1321,44 @@ describe("sdk.sync doc: a replaced log", () => {
     await pass(20_000);
     expect(await saved).toEqual({ seq: 4 });
     a.close();
+  });
+
+  test("a page that is hidden sends no edit of the old log to the new one", async () => {
+    jest.useFakeTimers();
+    const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    (globalThis as { document?: unknown }).document = page;
+    try {
+      const s = switched();
+      peerEdit(s.good, "1");
+      peerEdit(s.other, "x");
+      let up = true;
+      const ws = client(s.good, {
+        fetch: async (input, init) =>
+          isAppend(input) && !up ? new Promise(() => {}) : s[s.at].fetch(input, init),
+      });
+      const orState = { marker: enc("marker"), state: () => enc("merged") };
+      const [strict, merging] = [ws.doc(DOC), ws.doc(DOC)];
+      await strict.load();
+      await merging.load();
+      up = false;
+      strict.append(enc("strict")).catch(() => {});
+      merging.append(enc("merging"), { orState }).catch(() => {});
+      s.at = "other";
+      // Read, so both know the new log, and before either has tried again.
+      await Promise.all([strict.catchUp(), merging.catchUp()]);
+      up = true;
+      page.visibilityState = "hidden";
+      page.dispatchEvent(new Event("visibilitychange"));
+      await pass(5_000);
+      const { snapshot, updates } = await ws.doc(DOC).readFrom();
+      expect([snapshot && dec(snapshot), updates.map(dec)]).toEqual(["merged", []]);
+      expect(strict.unsaved).toEqual({ count: 1, reason: "doc_log_replaced" });
+      strict.close();
+      merging.close();
+    } finally {
+      // biome-ignore lint/performance/noDelete: `typeof document` must be "undefined" again
+      delete (globalThis as { document?: unknown }).document;
+    }
   });
 
   test("when the new log stays, close() hands the held edits back, and new handles go on", async () => {
@@ -1645,6 +1792,237 @@ describe("sdk.sync doc: an edit in several updates", () => {
     void a.append(enc("x"));
     await pass(100);
     expect(a.unsaved).toEqual({ count: 0, reason: null });
+    a.close();
+  });
+});
+
+describe("sdk.sync doc: the page goes away", () => {
+  const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const hide = () => {
+    page.visibilityState = "hidden";
+    page.dispatchEvent(new Event("visibilitychange"));
+  };
+  beforeEach(() => {
+    page.visibilityState = "visible";
+    (globalThis as { document?: unknown }).document = page;
+  });
+  afterEach(() => {
+    // biome-ignore lint/performance/noDelete: `typeof document` must be "undefined" again
+    delete (globalThis as { document?: unknown }).document;
+  });
+  const reads = async (server: FakeSyncServer) => {
+    const d = client(server).doc(DOC);
+    const { updates } = await d.load();
+    d.close();
+    return updates.map(dec);
+  };
+  /** What runs before any timer: all that a page still does when it goes. */
+  const tick = async () => {
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+  };
+  /** Requests take 100 ms to the server. Those that don't outlive the page end with it. */
+  function browser(server: Pick<FakeSyncServer, "fetch">) {
+    const sent: { op: string; outlives: boolean }[] = [];
+    const state = { gone: false, sent };
+    const fetch: Fetch = async (input, init) => {
+      if (state.gone) return new Promise(() => {});
+      const outlives = init?.keepalive === true;
+      if (isAppend(input)) sent.push({ op: opOf(init), outlives });
+      await new Promise((r) => setTimeout(r, 100));
+      return state.gone && !outlives ? new Promise(() => {}) : server.fetch(input, init);
+    };
+    return { state, fetch };
+  }
+
+  test("an edit under way when the page goes is stored, once", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const { state, fetch } = browser(server);
+    const a = client(server, { fetch }).doc(DOC);
+    await Promise.all([a.load(), pass(200)]);
+    a.append(enc("last")).catch(() => {});
+    await pass(50);
+    hide();
+    globalThis.dispatchEvent(new Event("pagehide")); // the other thing a page may say then
+    await tick();
+    state.gone = true;
+    await pass(500);
+    expect(await reads(server)).toEqual(["last"]);
+    expect(state.sent.map((s) => s.outlives)).toEqual([false, true]);
+    expect(new Set(state.sent.map((s) => s.op)).size).toBe(1);
+    a.close();
+  });
+
+  test("also after close(), and from a page that was hidden already", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const { state, fetch } = browser(server);
+    const a = client(server, { fetch }).doc(DOC);
+    await Promise.all([a.load(), pass(200)]);
+    a.append(enc("1")).catch(() => {});
+    await pass(50);
+    a.close();
+    page.visibilityState = "hidden"; // no event: it was so all along
+    const left = spyOn(page, "removeEventListener");
+    globalThis.dispatchEvent(new Event("pagehide"));
+    await tick();
+    expect(left).not.toHaveBeenCalled();
+    state.gone = true;
+    await pass(500);
+    expect(left).toHaveBeenCalled(); // all is stored: it has left the page
+    left.mockRestore();
+    expect(await reads(server)).toEqual(["1"]);
+  });
+
+  test("a request that fails as the page is hidden is made again the next time", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let fails = false;
+    const { state, fetch } = browser({
+      fetch: async (input, init) => {
+        if (fails && isAppend(input)) throw new TypeError("Failed to fetch");
+        return server.fetch(input, init);
+      },
+    });
+    const a = client(server, { fetch }).doc(DOC);
+    await Promise.all([a.load(), pass(200)]);
+    fails = true;
+    a.append(enc("1")).catch(() => {});
+    await pass(50);
+    hide();
+    await pass(300);
+    page.visibilityState = "visible";
+    fails = false;
+    state.sent.length = 0;
+    hide(); // before the queue's next try
+    await tick();
+    expect(state.sent.map((s) => s.outlives)).toEqual([true]);
+    state.gone = true;
+    await pass(500);
+    expect(await reads(server)).toEqual(["1"]);
+    a.close();
+  });
+
+  test("what waits behind a marker leaves with it", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const { state, fetch } = browser(server);
+    const a = client(server, { fetch }).doc(DOC);
+    await Promise.all([a.load(), pass(200)]);
+    const orState = { marker: enc("marker"), state: () => enc("state") };
+    a.append(enc("marker"), { marker: true }).catch(() => {});
+    a.append(enc("typed"), { orState }).catch(() => {});
+    hide();
+    await tick();
+    state.gone = true;
+    await pass(500);
+    expect((await reads(server)).sort()).toEqual(["marker", "typed"]);
+    a.close();
+  });
+
+  test("the last part of an edit leaves with the page, and so does what waits behind it", async () => {
+    for (const at of [150, 250]) {
+      // While the last part is on its way, and while the log is read to see that it counts.
+      jest.useFakeTimers();
+      page.visibilityState = "visible";
+      const server = new FakeSyncServer();
+      const { state, fetch } = browser(server);
+      const a = client(server, { fetch }).doc(DOC);
+      await Promise.all([a.load(), pass(200)]);
+      const orState = { marker: enc("marker"), state: () => enc("state"), again: () => null };
+      a.append([enc("p1"), enc("p2")], { orState }).catch(() => {});
+      a.append(enc("typed"), { orState }).catch(() => {});
+      await pass(at);
+      state.sent.length = 0;
+      hide();
+      await tick();
+      expect(state.sent).toHaveLength(at === 150 ? 2 : 1);
+      state.gone = true;
+      await pass(500);
+      expect(await reads(server)).toEqual(["p1", "p2", "typed"]);
+      a.close();
+    }
+  });
+
+  test("a sign-in token that ran out is asked for once, also by a request that outlives the page", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const { fetch } = browser({
+      fetch: async (input, init) => {
+        if (new Headers(init?.headers).get("authorization") === "Bearer new" || !isAppend(input))
+          return server.fetch(input, init);
+        // The one that outlives the page is refused first.
+        if (!init?.keepalive) await new Promise((r) => setTimeout(r, 100));
+        return new Response("{}", { status: 401 });
+      },
+    });
+    let ranOut = false;
+    let asked = 0;
+    const token = async () => {
+      if (!ranOut) return "old";
+      asked++;
+      await new Promise((r) => setTimeout(r, 200));
+      return "new";
+    };
+    const sdk = new UnifiedAI({
+      apiUrl: server.baseUrl,
+      token,
+      fetch: fetch as unknown as typeof globalThis.fetch,
+    });
+    const a = sdk.sync.workspace("ws", { webSocket: server.WebSocket }).doc(DOC);
+    await Promise.all([a.load(), pass(200)]);
+    a.append(enc("1")).catch(() => {});
+    await pass(50);
+    hide();
+    await tick();
+    ranOut = true; // both requests are out, with the old one
+    await pass(300);
+    expect(asked).toBe(1);
+    await pass(1_000);
+    expect(await reads(server)).toEqual(["1"]);
+    a.close();
+  });
+
+  test("a page about to go does not ask for news", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const a = client(server).doc(DOC);
+    await a.load();
+    await pass(500);
+    const before = server.requestCount;
+    globalThis.dispatchEvent(new Event("pagehide")); // still said to be visible
+    await pass(100);
+    expect(server.requestCount).toBe(before);
+    a.close();
+  });
+
+  test("a hidden page keeps the order of edits that only the app can merge", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const { state, fetch } = browser(server);
+    const a = client(server, { fetch }).doc(DOC);
+    await Promise.all([a.load(), pass(200)]);
+    const all = ["1", "2", "3"].map((s) => a.append(enc(s)));
+    await pass(50);
+    hide();
+    await tick();
+    expect(new Set(state.sent.map((s) => s.op)).size).toBe(1); // "2" waits for "1"
+    await pass(1_000);
+    await Promise.all(all);
+    expect(await reads(server)).toEqual(["1", "2", "3"]);
+    a.close();
+  });
+
+  test("a page that stays asks once, however many edits it had", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const { state, fetch } = browser(server);
+    const a = client(server, { fetch }).doc(DOC);
+    await Promise.all([a.load(), pass(200)]);
+    await Promise.all([a.append(enc("1")), pass(500)]);
+    hide();
+    await pass(1_000);
+    expect(state.sent).toHaveLength(1); // nothing is unsaved: nothing is sent
     a.close();
   });
 });

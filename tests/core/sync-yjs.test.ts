@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import * as Y from "yjs";
 import { UnifiedAI } from "../../src/core/client";
 import { FakeSyncServer } from "../../src/testing";
@@ -8,13 +8,13 @@ const DOC = { ns: "docs", collection: "documents", id: "d1" };
 
 type Fetch = FakeSyncServer["fetch"];
 
-function open(server: FakeSyncServer, fetchImpl: Fetch = server.fetch) {
+function open(server: FakeSyncServer, fetchImpl: Fetch = server.fetch, id = DOC.id) {
   const sdk = new UnifiedAI({
     apiUrl: server.baseUrl,
     token: "t",
     fetch: fetchImpl as unknown as typeof fetch,
   });
-  return sdk.sync.workspace("ws", { webSocket: server.WebSocket }).doc(DOC);
+  return sdk.sync.workspace("ws", { webSocket: server.WebSocket }).doc({ ...DOC, id });
 }
 
 async function until(cond: () => boolean, timeoutMs = 2000): Promise<void> {
@@ -884,8 +884,7 @@ describe("@unifiedai/sdk/yjs", () => {
     ya.getText("t").insert(0, "one ");
     await pass(100);
     current = empty;
-    await pass(3_500);
-    expect(refused).toBe(true);
+    while (!refused) await pass(50);
     ya.getText("t").insert(4, "two");
     ba.unbind();
     da.close();
@@ -942,7 +941,7 @@ describe("@unifiedai/sdk/yjs", () => {
     reads = false;
     for (const c of "123") {
       ya.getText("t").insert(0, c);
-      await pass(100);
+      await pass(1_000); // a row for each: the third is what compacts
     }
     expect(ba.unsaved).toEqual({ count: 0, reason: "doc_log_replaced" });
     let first = "";
@@ -1665,6 +1664,7 @@ describe("updates in parts, and snapshots", () => {
     };
     const opts = { compactEvery: 5 };
     const [b, c] = [await bound(open(server, slowState), opts), await bound(open(server), opts)];
+    await pass(100);
     for (let i = 0; i < 7; i++) {
       b.type("b");
       await pass(300);
@@ -1847,7 +1847,7 @@ describe("updates in parts, and snapshots", () => {
     put(server, first);
     for (const _ of "12") {
       b.type("b");
-      await pass(200);
+      await pass(1_000);
     }
     expect(log(server)).toMatchObject({ seq: 3, snapshotSeq: 0 });
     put(server, last);
@@ -1954,12 +1954,15 @@ describe("updates in parts, and snapshots", () => {
       }),
       { compactEvery: 5 },
     );
+    const other = open(server);
+    await Promise.all([other.load(), pass(0)]);
     reads = 0;
-    for (let i = 0; i < 45; i++) {
+    for (let i = 0; i < 15; i++) {
       b.type("b");
-      await pass(100);
+      await pass(300);
     }
     expect([reads, states]).toEqual([1, 1]);
+    other.close();
     random.mockRestore();
     b.end();
   });
@@ -1978,7 +1981,7 @@ describe("updates in parts, and snapshots", () => {
     );
     for (let i = 0; i < 40; i++) {
       b.type("b");
-      await pass(100);
+      await pass(1_000);
     }
     expect([failed, b.b.unsaved]).toEqual([4, { count: 0, reason: null }]);
     b.end();
@@ -2043,7 +2046,7 @@ describe("updates in parts, and snapshots", () => {
     );
     for (let i = 0; i < 12; i++) {
       a.type("b");
-      await pass(500);
+      await pass(1_000);
     }
     expect([large, a.b.unsaved, log(server).seq]).toEqual([0, { count: 0, reason: null }, 45]);
     full = true;
@@ -2141,12 +2144,398 @@ describe("updates in parts, and snapshots", () => {
     const saved = a.b.flush(); // now, without waiting for the next try
     await pass(100);
     a.type("c");
-    await pass(1_000);
+    await pass(2_000);
     await saved;
     expect(a.b.unsaved).toEqual({ count: 0, reason: null });
     a.type("d"); // the next letter goes at once again
     await pass(500);
     expect(await reopened(server)).toBe(a.text());
     for (const e of editors) e.end();
+  });
+});
+
+describe("the pace of saves", () => {
+  const log = (server: FakeSyncServer) =>
+    server.docLog("ws", DOC.ns, DOC.collection, DOC.id)?.seq ?? 0;
+  const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const show = (state: "visible" | "hidden") => {
+    page.visibilityState = state;
+    page.dispatchEvent(new Event("visibilitychange"));
+  };
+  beforeEach(() => {
+    jest.useFakeTimers();
+    page.visibilityState = "visible";
+    (globalThis as { document?: unknown }).document = page;
+  });
+  afterEach(() => {
+    // biome-ignore lint/performance/noDelete: `typeof document` must be "undefined" again
+    delete (globalThis as { document?: unknown }).document;
+  });
+
+  /** What runs before any timer: all that a page still does when it goes. */
+  const tick = async () => {
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+  };
+  /**
+   * Someone with the document open, in `tab`. `there` ms pass before a request is at the server,
+   * `back` ms after.
+   */
+  async function editor(
+    server: FakeSyncServer,
+    { there = 20, back = 20, opts = {}, id = DOC.id, tab = { gone: false, outliving: 0 } } = {},
+  ) {
+    const e = { requests: [] as string[], tab };
+    const fetch: Fetch = async (input, init) => {
+      if (tab.gone) return new Promise(() => {});
+      if (isUpdate(input, init)) e.requests.push(String(init?.body));
+      // As browsers do it.
+      const size = init?.keepalive ? String(init.body).length : 0;
+      if (size && tab.outliving + size > 65_536) throw new TypeError("Failed to fetch");
+      tab.outliving += size;
+      await new Promise((r) => setTimeout(r, there));
+      if (tab.gone && !init?.keepalive) return new Promise(() => {});
+      const res = await server.fetch(input, init);
+      await new Promise((r) => setTimeout(r, back));
+      tab.outliving -= size;
+      return res;
+    };
+    const doc = open(server, fetch, id);
+    const y = new Y.Doc();
+    const opening = bindYDoc(doc, y, opts);
+    await pass(1_000);
+    const b = await opening;
+    const text = y.getText("t");
+    const type = (s: string) => text.insert(text.length, s);
+    const end = () => {
+      b.unbind();
+      doc.close();
+    };
+    return Object.assign(e, { doc, y, b, type, end, text: () => text.toString() });
+  }
+  const reopened = async (server: FakeSyncServer, id = DOC.id) => {
+    const r = await editor(server, { id });
+    r.end();
+    return r.text();
+  };
+
+  test("30 s of typing: a save every 250 ms", async () => {
+    const server = new FakeSyncServer();
+    const a = await editor(server);
+    const b = await editor(server);
+    let typed = "";
+    for (let i = 0; i < 200; i++) {
+      const c = String.fromCharCode(97 + (i % 26));
+      typed += c;
+      a.type(c);
+      await pass(150);
+    }
+    expect(a.requests.length).toBeGreaterThanOrEqual(90);
+    expect(a.requests.length).toBeLessThanOrEqual(121);
+    await pass(300);
+    expect([a.b.unsaved, b.text()]).toEqual([{ count: 0, reason: null }, typed]);
+    expect(await reopened(server)).toBe(typed);
+    a.end();
+    b.end();
+  });
+
+  test("the first letter after a pause goes at once; flush() and unbind() don't wait either", async () => {
+    const server = new FakeSyncServer();
+    const a = await editor(server);
+    for (const round of [1, 2]) {
+      a.type("1");
+      await pass(100);
+      expect(log(server)).toBe(3 * round - 2);
+      a.type("2");
+      await pass(100);
+      expect([log(server), a.b.unsaved]).toEqual([3 * round - 2, { count: 1, reason: null }]);
+      const saved = a.b.flush();
+      await pass(150);
+      await saved;
+      expect(log(server)).toBe(3 * round - 1);
+      a.type("3");
+      await pass(50); // "2" would have been due by now, "3" is not
+      expect(log(server)).toBe(3 * round - 1);
+      if (round === 1) await pass(2_000);
+    }
+    a.end();
+    await pass(200);
+    expect([log(server), await reopened(server)]).toEqual([6, "123123"]);
+  });
+
+  test("whatever the moment at which the page is closed, all that was typed is stored", async () => {
+    for (let seed = 1; seed <= 150; seed++) {
+      const r = dice(seed);
+      const server = new FakeSyncServer();
+      let onScreen = ""; // as an editor that writes to the Y.Doc only now and then
+      const flushDom = () => {
+        const had = a.text().length;
+        if (onScreen.length > had) a.type(onScreen.slice(had));
+      };
+      const times = { there: r(400), back: r(400) };
+      const a = await editor(server, { ...times, opts: { beforeRemote: () => flushDom() } });
+      const letters = 1 + r(20);
+      for (let i = 0; i < letters; i++) {
+        onScreen += String.fromCharCode(97 + r(26));
+        if (r(3)) flushDom();
+        await pass(r(5) ? r(6) * 50 : r(2_000));
+      }
+      const hiddenFirst = r(2);
+      if (hiddenFirst) {
+        show("hidden");
+        await pass(r(300));
+        onScreen += "z"; // something else goes on editing
+        flushDom();
+        await pass(r(300));
+      }
+      if (hiddenFirst) globalThis.dispatchEvent(new Event("pagehide"));
+      else show("hidden");
+      await tick();
+      a.tab.gone = true;
+      await pass(1_000);
+      expect([seed, await reopened(server)]).toEqual([seed, onScreen]);
+      a.end();
+    }
+  }, 30_000);
+
+  test("more than outlives a page: it is not said to be saved, and stored if the page goes on", async () => {
+    const paste = "x".repeat(100_000);
+    for (const goes of [false, true]) {
+      const server = new FakeSyncServer();
+      const a = await editor(server, { there: 300 });
+      a.type("a");
+      await pass(50);
+      a.type(paste);
+      await pass(400);
+      expect(a.requests).toHaveLength(2); // it doesn't wait for its turn
+      a.type("b"); // builds on the paste, so without it "b" is of no use to anyone
+      show("hidden");
+      await tick();
+      expect(a.requests).toHaveLength(2);
+      a.tab.gone = goes;
+      expect(a.b.unsaved.count).toBeGreaterThan(0);
+      await pass(2_000);
+      const all = `a${paste}b`;
+      expect((await reopened(server)) === (goes ? "a" : all)).toBe(true);
+      expect(a.b.unsaved.count > 0).toBe(goes);
+      show("visible");
+      a.end();
+    }
+  });
+
+  test("the clock set back while someone types without a pause changes nothing", async () => {
+    const server = new FakeSyncServer();
+    const a = await editor(server);
+    a.type("a");
+    await pass(300);
+    jest.setSystemTime(Date.now() - 60_000);
+    const before = a.requests.length;
+    for (let i = 1; i <= 100; i++) {
+      a.type("x");
+      await pass(100);
+    }
+    expect(a.requests.length - before).toBeGreaterThan(30);
+    expect(a.requests.length - before).toBeLessThan(45);
+    a.end();
+  });
+
+  test("what waits is saved before it is too much to outlive the page, over all documents", async () => {
+    const KB = 1024;
+    for (const waiting of [[[44, 5]], [[40], [40]], [[25], [25], [25]], Array(60).fill([1])]) {
+      const server = new FakeSyncServer();
+      const tab = { gone: false, outliving: 0 };
+      const all = await Promise.all(
+        waiting.map((_, i) => editor(server, { there: 150, back: 150, id: `d${i}`, tab })),
+      );
+      for (const a of all) a.type("a");
+      await pass(400);
+      const most = Math.max(...waiting.map((sizes) => sizes.length));
+      for (let n = 0; n < most; n++) {
+        for (const [i, a] of all.entries()) a.type("x".repeat((waiting[i]?.[n] ?? 0) * KB));
+        await pass(100);
+      }
+      await pass(300);
+      show("hidden");
+      await tick();
+      tab.gone = true;
+      await pass(1_000);
+      page.visibilityState = "visible";
+      for (const [i, sizes] of waiting.entries()) {
+        const length = 1 + sizes.reduce((n: number, kb: number) => n + kb * KB, 0);
+        expect((await reopened(server, `d${i}`)).length).toBe(length);
+      }
+      for (const a of all) a.end();
+    }
+  });
+
+  test("a large paste that was refused doesn't speed up the saves of another document", async () => {
+    const server = new FakeSyncServer();
+    const { fetch } = server;
+    server.fetch = async (input, init) =>
+      isUpdate(input, init) && String(init?.body).length > 50_000
+        ? Response.json({ code: "plan_required" }, { status: 403 })
+        : fetch(input, init);
+    const a = await editor(server);
+    const b = await editor(server, { id: "d2" });
+    a.type("x".repeat(60_000));
+    await pass(1_000);
+    expect(a.b.unsaved).toEqual({ count: 1, reason: "plan_required" });
+    for (let i = 0; i < 50; i++) {
+      b.type("x");
+      await pass(100);
+    }
+    expect(b.requests.length).toBeLessThan(25); // 50 without a pace
+    a.end();
+    b.end();
+  });
+
+  test("two documents of a hidden page: what doesn't fit beside the other goes as usual", async () => {
+    const server = new FakeSyncServer();
+    const tab = { gone: false, outliving: 0 };
+    const both = [await editor(server, { tab }), await editor(server, { id: "d2", tab })];
+    show("hidden");
+    for (const e of both) e.type("x".repeat(40_000));
+    await pass(300);
+    for (const e of both) {
+      expect([e.requests.length, e.b.unsaved]).toEqual([1, { count: 0, reason: null }]);
+      e.end();
+    }
+  });
+
+  test("a hidden page saves at once, whatever the size, and in requests that outlive it", async () => {
+    const server = new FakeSyncServer();
+    const a = await editor(server);
+    show("hidden");
+    const paste = "x".repeat(100_000);
+    a.type(paste); // more than outlives a page
+    await pass(1_000);
+    expect(a.b.unsaved).toEqual({ count: 0, reason: null });
+    let typed = "";
+    for (let i = 0; i < 80; i++) {
+      const more = String(i % 10).repeat(1_000);
+      typed += more;
+      a.type(more);
+      await pass(200);
+    }
+    // The page ends without a word.
+    a.type("1");
+    await pass(150);
+    a.type("2");
+    await tick();
+    a.tab.gone = true;
+    await pass(500);
+    page.visibilityState = "visible";
+    expect((await reopened(server)) === `${paste}${typed}12`).toBe(true);
+    a.end();
+  });
+
+  test("an edit refused before the page was hidden, and stored then: flush() says so", async () => {
+    const server = new FakeSyncServer();
+    let takes = false;
+    const { fetch } = server;
+    server.fetch = async (input, init) =>
+      isUpdate(input, init) && !takes
+        ? Response.json({ code: "plan_required" }, { status: 403 })
+        : fetch(input, init);
+    const a = await editor(server);
+    a.type("1");
+    await pass(200);
+    expect(a.b.unsaved).toEqual({ count: 1, reason: "plan_required" });
+    takes = true;
+    show("hidden");
+    await pass(200);
+    expect(a.b.unsaved).toEqual({ count: 0, reason: null });
+    await Promise.all([a.b.flush(), pass(200)]);
+    a.end();
+  });
+
+  test("an app that fails to hand in its last edits doesn't keep the others from leaving", async () => {
+    const server = new FakeSyncServer();
+    let fails = false;
+    const beforeRemote = () => {
+      if (fails) throw new Error("no editor");
+    };
+    const heard = spyOn(page, "addEventListener");
+    const a = await editor(server, { opts: { beforeRemote } });
+    const listeners = heard.mock.calls.map(([, listener]) => listener as (e: Event) => void);
+    heard.mockRestore();
+    a.type("1");
+    await pass(100);
+    a.type("2");
+    fails = true;
+    page.visibilityState = "hidden";
+    let thrown = 0;
+    for (const listener of listeners) {
+      try {
+        listener(new Event("visibilitychange"));
+      } catch {
+        thrown++; // a browser reports it, and goes on
+      }
+    }
+    expect(thrown).toBe(1);
+    await tick();
+    a.tab.gone = true;
+    await pass(500);
+    page.visibilityState = "visible";
+    fails = false;
+    expect(await reopened(server)).toBe("12");
+    a.end();
+  });
+
+  test("after unbind() neither others nor a hidden page make it try again", async () => {
+    const server = new FakeSyncServer();
+    const { fetch } = server;
+    server.fetch = async (input, init) =>
+      isUpdate(input, init)
+        ? Response.json({ code: "plan_required" }, { status: 403 })
+        : fetch(input, init);
+    const a = await editor(server);
+    const b = await editor(server);
+    a.type("1");
+    await pass(200);
+    a.b.unbind();
+    await pass(200);
+    const before = a.requests.length;
+    b.doc.setPresence({ name: "B" });
+    await pass(1_500);
+    show("hidden");
+    globalThis.dispatchEvent(new Event("pagehide"));
+    await pass(500);
+    expect([before, a.requests.length]).toEqual([2, 2]);
+    a.doc.close();
+    b.end();
+  });
+
+  test("flush() waits also for the save that was under way when the page was hidden", async () => {
+    const server = new FakeSyncServer();
+    const a = await editor(server);
+    let slow = "";
+    let release = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const { fetch } = server;
+    server.fetch = async (input, init) => {
+      if (slow && String(init?.body).includes(slow)) await gate;
+      return fetch(input, init);
+    };
+    a.type("1");
+    await tick();
+    slow = (JSON.parse(a.requests[0] as string) as { op: string }).op;
+    a.type("2");
+    show("hidden");
+    await pass(200);
+    show("visible");
+    expect(log(server)).toBe(1); // "2" didn't wait for "1"
+    let flushed = false;
+    const saved = a.b.flush().then(() => {
+      flushed = true;
+    });
+    await pass(500);
+    expect([flushed, a.b.unsaved.count]).toEqual([false, 1]);
+    release();
+    await pass(200);
+    await saved;
+    expect([a.b.unsaved, await reopened(server)]).toEqual([{ count: 0, reason: null }, "12"]);
+    a.end();
   });
 });
