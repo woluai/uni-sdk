@@ -905,7 +905,7 @@ POST /sync/:workspaceId/docs/:ns/:collection/:id/updates
      Body: { op: uuid, data: base64, logId?: string, expectSeq?: number, snapshot?: base64 }
      → { logId, seq }
 POST /sync/:workspaceId/docs/:ns/:collection/:id/snapshot
-     Body: { data: base64, seq: number, logId: string }              → { snapshotSeq, stored }
+     Body: { data: base64, seq: number, logId: string }              → { logId, snapshotSeq, stored }
 GET  /sync/:workspaceId/docs/:ns/:collection/:id/live                → WebSocket upgrade
 POST /sync/:workspaceId/docs/:ns/:collection/:id/live
      Body: { clientId, after: number }                               → { live, …the read's body }
@@ -916,13 +916,14 @@ POST /sync/:workspaceId/docs/:ns/:collection/:id/live
   `snapshotSeq`. Pages are about 4 MiB. With `more: true`, read again with
   `after` = the last `seq` on the page (or `snapshotSeq` if it has no updates);
   a later page may carry a newer snapshot, which replaces the pages before it.
-  Without `more`, `seq` is the head. `op` is null on rows older than op ids.
+  `seq` is the head, on every page. `op` is null on rows older than op ids.
 - **updates** appends one update (at most 256 KiB). `op` names the edit and is
   stored once: the same `op` with the same `data` and `snapshot` answers with the
   first `seq`, even if `expectSeq` no longer matches; with other bytes, or from
   someone else, it is 409 `doc_op_reused`. `expectSeq` makes the append
   conditional on the log still being at that seq; `0` = only into an empty log.
-  A mismatch is 409 `doc_seq_conflict`. A tombstoned record is 410 `doc_deleted`.
+  A mismatch is 409 `doc_seq_conflict`. A tombstoned record is 409 `doc_deleted`:
+  it can be made again, so a client that holds edits tries again now and then.
 - **`logId` in a write** says which log it is for. If the document has another log now,
   or none, nothing is stored: 409 `doc_log_replaced` with the current `logId` and `seq`.
   It is checked after `doc_deleted` and before `op` and `expectSeq`, and is not part of
@@ -930,8 +931,8 @@ POST /sync/:workspaceId/docs/:ns/:collection/:id/live
   replaces history must have it: **snapshot**, and an append with `snapshot` and an
   `expectSeq` above 0. Those are 400 without it.
 - **updates with `snapshot`** (at most 8 MiB, needs `expectSeq`) stores the update
-  and the whole state including it in one step, for a change too large for one
-  update. The update is then only a marker: a reader that gets it over the socket
+  and the whole state including it in one step, for a log that is full or was
+  replaced. The update is then only a marker: a reader that gets it over the socket
   reads from just before its `seq` and gets the snapshot.
   The writer reads the log to its head, builds the state from it plus its own
   change, and sends the head as `expectSeq`. On `doc_seq_conflict` someone else
@@ -940,6 +941,7 @@ POST /sync/:workspaceId/docs/:ns/:collection/:id/live
 - **snapshot** stores a state covering every update through `seq` (at most
   8 MiB) and drops those updates. An older snapshot answers `stored: false`; a
   `seq` past the head is 400 `doc_seq_ahead`.
+- ns, collection and id together have at most 1,024 bytes; more is 400 `bad_ops`.
 - A log whose updates since the last snapshot reach about 16 MiB is 413
   `doc_log_full`; an append with `snapshot` is still taken.
 - Writes need Pro (403 `plan_required`); reads stay open to members.
@@ -952,8 +954,30 @@ answer, a broadcast or a read of the same log, whichever is first. Network error
 401, 408, 429 and 5xx keep it, and so does `doc_log_replaced` (below); any other 4xx is
 final and hands the bytes back to the caller. Leaving a document doesn't stop its queue.
 Before a retry the client reads, so a save whose answer was lost is usually found rather than
-sent again. If that read fails, the retry is sent all the same: `op` and `logId` keep
+sent again. It is then sent once more all the same: the server may have died after storing
+it and before telling the others, and a repeat makes it tell them. If that read fails, the retry is sent all the same: `op` and `logId` keep
 it from being stored twice or in another log.
+
+**An edit over 256 KiB** (a pasted image). As a whole state it would need a moment in which
+nobody else writes, which on a slow line may never come. So the Yjs binding stores it in
+parts: ordinary updates with an `op` of their own, in between which others may write.
+
+```
+part = 00 00 | id: 8 random bytes, the same in every part | index: 1 byte | count: 1 byte | bytes
+```
+
+- A reader joins the bytes of all `count` parts in order of `index` and applies them as one
+  update. To Yjs itself each part is an empty update, so a reader that knows nothing of
+  parts goes on working, but **must not store a snapshot**: it would drop what it missed.
+- Nobody stores a snapshot while they lack a part. After 60 s without another one its author
+  has probably left: then a snapshot goes in with `expectSeq`, through **updates**.
+- After the last part the author reads the log. If `snapshotSeq` is not below the first
+  part's `seq`, someone may have dropped the parts before it: all are sent again, with a new `op` each.
+- A state over 8 MiB is not sent in parts, as nobody could store a snapshot of it any more.
+
+**When a snapshot is made.** By the client whose own append got a `seq` that 100 divides, once
+it has every update up to there. One that finds more than 200 updates since the last snapshot
+it knows of waits a random time up to 2 s, reads, and makes it if that is still so.
 
 **A replaced log.** `seq` counts within one log, and a log can be replaced: a
 database is restored, a record is deleted and made again, or a wrong server answers
@@ -991,7 +1015,9 @@ What becomes of the edits depends on who can merge them:
 
 While edits are held, or the new log is not read yet, `unsaved.reason` is
 `doc_log_replaced`. When the Yjs binding finds a different document, it also calls
-`onError` with that code. Show "saved" only when `count` is 0 and `reason` null.
+`onError` with that code. `reason` is also set, with `count` 0, while the server refuses to let
+the client read (its code, e.g. `not_a_member`, or `sign_in_again`): nothing arrives any more.
+Show "saved" only when `count` is 0 and `reason` null.
 
 ### Sync live socket
 
@@ -1016,7 +1042,8 @@ server → client
 - **Renewal.** A socket receives for 45 s after its access was last checked. While
   the page is visible the client sends `POST …/live` every 20 s with its
   `clientId` and `seq`: that renews access and returns whatever it missed.
-  `live: false` means the live layer doesn't know the socket: open a new one.
+  `live: false` means the live layer doesn't know the socket: open a new one. If the
+  person may not read the document any more, it is refused and the socket closed with 4403.
 - After `hello` the client reads once, for updates stored while it was
   connecting. While the socket is down it reads every 3 s instead. A hidden page
   does neither, unless it holds edits for a replaced log, and reads as soon as it is

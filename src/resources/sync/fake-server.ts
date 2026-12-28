@@ -63,7 +63,13 @@ const MAX_DOC_SNAPSHOT_BYTES = 8_388_608;
 const MAX_DOC_LOG_BYTES = 16_777_216;
 const DOC_PAGE_BYTES = 4_194_304;
 const MAX_PRESENCE_CHARS = 4096;
+/** ns, collection and id together. */
+const MAX_DOC_NAME_BYTES = 1024;
+const MAX_RENEWAL_BYTES = 4096;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const isSeq = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+const isBase64 = (v: unknown): v is string =>
+  typeof v === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(v);
 
 function b64Bytes(b64: string): number {
   const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
@@ -300,19 +306,26 @@ export class FakeSyncServer {
   ):
     | { logId: string; seq: number }
     | { status: number; code: string; current?: { logId: string | null; seq: number } } {
-    const { op, data, expectSeq } = body;
-    const snapshot = body.snapshot === undefined ? undefined : String(body.snapshot);
-    if (typeof op !== "string" || !UUID.test(op)) return { status: 400, code: "bad_request" };
-    if (typeof data !== "string" || !data) return { status: 400, code: "doc_update_empty" };
-    // A snapshot replaces history, so it says whose; an empty log has none.
-    if (snapshot !== undefined && !(expectSeq === 0 || (Number(expectSeq) > 0 && body.logId)))
-      return { status: 400, code: "bad_request" };
+    const { data, snapshot, logId } = body;
+    const op = String(body.op).toLowerCase();
+    const expectSeq = body.expectSeq === undefined ? undefined : Number(body.expectSeq);
+    if (
+      !UUID.test(op) ||
+      !isBase64(data) ||
+      (snapshot !== undefined && !isBase64(snapshot)) ||
+      (expectSeq !== undefined && !isSeq(expectSeq)) ||
+      (logId !== undefined && !UUID.test(String(logId)))
+    )
+      return { status: 422, code: "invalid_request" };
+    // Half a group, or a snapshot, which replaces history, without saying whose (an empty log has none).
+    if (data.length % 4 || (snapshot !== undefined && !(expectSeq === 0 || (expectSeq && logId))))
+      return { status: 400, code: "bad_ops" };
     if (b64Bytes(data) > MAX_DOC_UPDATE_BYTES) return { status: 413, code: "doc_update_too_large" };
     if (snapshot !== undefined && b64Bytes(snapshot) > MAX_DOC_SNAPSHOT_BYTES)
       return { status: 413, code: "doc_snapshot_too_large" };
     const ws = this.ws(workspaceId);
     const key = pkOf(ref.ns, ref.collection, ref.id);
-    if (ws.records.get(key)?.deleted) return { status: 410, code: "doc_deleted" };
+    if (ws.records.get(key)?.deleted) return { status: 409, code: "doc_deleted" };
     const current = this.otherLog(ws.docs.get(key), body.logId);
     if (current) return { status: 409, code: "doc_log_replaced", current };
     const log: DocLog = ws.docs.get(key) ?? {
@@ -330,7 +343,7 @@ export class FakeSyncServer {
         ? { logId: log.logId, seq: stored.seq }
         : { status: 409, code: "doc_op_reused" };
     }
-    if (typeof expectSeq === "number" && expectSeq !== log.seq)
+    if (expectSeq !== undefined && expectSeq !== log.seq)
       return { status: 409, code: "doc_seq_conflict" };
     if (snapshot === undefined) {
       let bytes = b64Bytes(data);
@@ -362,25 +375,24 @@ export class FakeSyncServer {
 
   /** One page of the log after `after`; `more` when it stops before the head. */
   private docRead(log: DocLog | undefined, after: number) {
-    if (!log) return { logId: null, seq: 0, snapshotSeq: 0, updates: [], more: false };
+    if (!log) return { logId: null, seq: 0, updates: [], more: false };
     const snapshot = after < log.snapshotSeq ? log.snapshot : null;
-    let bytes = snapshot ? b64Bytes(snapshot) : 0;
+    let bytes = 0; // the snapshot comes on top
     const updates: { seq: number; op: string; data: string }[] = [];
     let seq = Math.max(after, log.snapshotSeq);
     for (; seq < log.seq; seq++) {
       const u = log.updates.get(seq + 1) as { op: string; data: string };
       bytes += b64Bytes(u.data);
-      if (bytes > DOC_PAGE_BYTES && (updates.length || snapshot)) break;
+      if (bytes > DOC_PAGE_BYTES && updates.length) break;
       updates.push({ seq: seq + 1, ...u });
     }
-    const more = seq < log.seq;
     return {
       logId: log.logId,
-      seq: more ? seq : log.seq,
-      snapshotSeq: log.snapshotSeq,
+      seq: log.seq, // the head, on every page
+      ...(log.snapshotSeq ? { snapshotSeq: log.snapshotSeq } : {}),
       ...(snapshot ? { snapshot } : {}),
       updates,
-      more,
+      more: seq < log.seq,
     };
   }
 
@@ -418,19 +430,25 @@ export class FakeSyncServer {
     const ws = this.ws(workspaceId);
     const key = pkOf(ns, collection, id);
     if (this.offline) return errorResponse(503, "unavailable");
+    if (new TextEncoder().encode(ns + collection + id).length > MAX_DOC_NAME_BYTES)
+      return errorResponse(400, "bad_ops");
     if (tail === undefined && method === "GET") {
-      const after = Math.max(0, Number(url.searchParams.get("after") ?? 0) || 0);
+      const after = Number(url.searchParams.get("after") ?? 0);
+      if (!isSeq(after)) return errorResponse(422, "invalid_request");
       return jsonResponse(200, this.docRead(ws.docs.get(key), after));
     }
+    if (tail === "live" && method === "GET")
+      return new Response("expected a websocket", { status: 426 });
+    if (tail === "live" && String(init?.body).length > MAX_RENEWAL_BYTES)
+      return errorResponse(413, "body_too_large");
     const body = readBody(init);
-    if (body instanceof Response) return body;
     if (tail === "live" && method === "POST") {
+      if (body instanceof Response || !body.clientId || !isSeq(body.after))
+        return errorResponse(400, "invalid_request");
       const live = [...this.peers].some((p) => p.room === room && p.clientId === body.clientId);
-      return jsonResponse(200, {
-        live,
-        ...this.docRead(ws.docs.get(key), Number(body.after) || 0),
-      });
+      return jsonResponse(200, { live, ...this.docRead(ws.docs.get(key), body.after) });
     }
+    if (body instanceof Response) return errorResponse(400, "invalid_request");
     if (tail === "updates" && method === "POST") {
       if (this.stallAppend) {
         this.stallAppend = false;
@@ -441,7 +459,7 @@ export class FakeSyncServer {
       const out = this.docAppend(workspaceId, ref, body);
       if ("code" in out)
         return jsonResponse(out.status, { code: out.code, message: out.code, ...out.current });
-      this.publishDoc(room, { ...out, op: String(body.op), data: String(body.data) });
+      this.publishDoc(room, { ...out, op: String(body.op).toLowerCase(), data: String(body.data) });
       if (this.loseAnswer) {
         this.loseAnswer = false;
         throw new TypeError("connection lost before the answer");
@@ -450,10 +468,11 @@ export class FakeSyncServer {
     }
     if (tail === "snapshot" && method === "POST") {
       const data = String(body.data ?? "");
-      const seq = Number(body.seq);
+      const { seq } = body;
+      if (!isSeq(seq) || !seq) return errorResponse(422, "invalid_request");
       if (b64Bytes(data) > MAX_DOC_SNAPSHOT_BYTES)
         return errorResponse(413, "doc_snapshot_too_large");
-      if (!body.logId) return errorResponse(400, "bad_request");
+      if (!body.logId || !data) return errorResponse(400, "bad_ops");
       const log = ws.docs.get(key);
       const current = this.otherLog(log, body.logId);
       if (current)
@@ -462,10 +481,10 @@ export class FakeSyncServer {
           message: "doc_log_replaced",
           ...current,
         });
-      if (!log || !(seq >= 1) || seq > log.seq) return errorResponse(400, "doc_seq_ahead");
+      if (!log || seq > log.seq) return errorResponse(400, "doc_seq_ahead");
       const stored = seq > log.snapshotSeq;
       if (stored) this.docCompact(log, data, seq);
-      return jsonResponse(200, { snapshotSeq: log.snapshotSeq, stored });
+      return jsonResponse(200, { logId: log.logId, snapshotSeq: log.snapshotSeq, stored });
     }
     return errorResponse(404, "route_not_found");
   }

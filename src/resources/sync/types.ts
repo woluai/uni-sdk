@@ -188,6 +188,9 @@ export interface DocRef {
   id: string;
 }
 
+/** The server's cap on one update of a document log, in bytes. */
+export const MAX_UPDATE_BYTES = 256 * 1024;
+
 /** What `SyncDoc.load()` returns: apply `snapshot` (if any), then `updates` in order. */
 export interface SyncDocLoad {
   snapshot: Uint8Array | null;

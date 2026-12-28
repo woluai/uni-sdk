@@ -261,8 +261,95 @@ describe("sdk.sync doc: saving", () => {
     expect(await a.append(enc("x"))).toEqual({ seq: 1 });
     expect(await a.append(enc("y"))).toEqual({ seq: 2 });
     expect(log(server)?.updates).toBe(2);
-    expect(sent).toBe(2); // the read before the retry found the first one
+    // The read before the retry found the first one. It is sent once more all the same: the
+    // server may have died before it told the others.
+    expect(sent).toBe(3);
     a.close();
+  });
+
+  test("an edit stored by a server that died before telling anyone reaches the others at once", async () => {
+    const server = new FakeSyncServer();
+    const [a, b] = [client(server).doc(DOC), client(server).doc(DOC)];
+    await a.load();
+    const got = await replica(b);
+    await until(() => a.live && b.live);
+    await a.append(enc("1"));
+    await until(() => got.length === 1);
+    server.loseNextBroadcast();
+    server.loseNextAnswer();
+    await a.append(enc("2"));
+    await until(() => got.length === 2, 1000); // not with the next renewal, up to 20 s later
+    expect([got, log(server)?.updates]).toEqual([["1", "2"], 2]);
+    a.close();
+    b.close();
+  });
+
+  test("being refused the document is said, also with nothing to save, until it is read again", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let answer: Response | null = null;
+    const a = client(server, {
+      fetch: async (input, init) => answer?.clone() ?? server.fetch(input, init),
+    }).doc(DOC);
+    await a.load();
+    await pass(200);
+    expect(a.unsaved).toEqual({ count: 0, reason: null });
+    for (const [res, reason] of [
+      [Response.json({ code: "not_a_member" }, { status: 403 }), "not_a_member"],
+      [Response.json({}, { status: 401 }), "sign_in_again"],
+      [null, null],
+      [Response.json({}, { status: 503 }), null], // passes by itself
+    ] as const) {
+      answer = res;
+      await pass(65_000);
+      expect(a.unsaved).toEqual({ count: 0, reason });
+    }
+    answer = Response.json({ code: "not_a_member" }, { status: 403 });
+    await pass(65_000);
+    a.close();
+    expect(a.unsaved).toEqual({ count: 0, reason: null }); // there is nothing left to say it for
+  });
+
+  test("the fake server refuses and answers what the real one does", async () => {
+    const server = new FakeSyncServer();
+    const ask = async (path: string, body?: unknown, id = "d1") => {
+      const url = `${server.baseUrl}/api/v1/sync/ws/docs/docs/documents/${id}${path}`;
+      const res = await server.fetch(
+        url,
+        body ? { method: "POST", body: JSON.stringify(body) } : {},
+      );
+      const json = res.status === 426 ? {} : ((await res.json()) as Record<string, unknown>);
+      return { status: res.status, ...json };
+    };
+    const op = "abcdefab-0000-4000-8000-000000000001";
+    const { logId } = (await ask("/updates", { op, data: "AAAA" })) as { logId?: string };
+    expect(await ask("/updates", { op: op.toUpperCase(), data: "AAAA" })).toMatchObject({ seq: 1 });
+    expect(await ask("?after=0")).not.toHaveProperty("snapshotSeq"); // there is no snapshot
+    const invalid = { status: 422, code: "invalid_request" };
+    for (const wrong of [
+      { data: "*" },
+      { data: "" },
+      { op: "x" },
+      { expectSeq: -1 },
+      { logId: null },
+    ])
+      expect(await ask("/updates", { op, data: "AAAA", ...wrong })).toMatchObject(invalid);
+    expect(await ask("?after=-1")).toMatchObject(invalid);
+    expect(await ask("/live")).toMatchObject({ status: 426 });
+    expect(await ask("/live", { clientId: "c" })).toMatchObject({ code: "invalid_request" });
+    const long = { clientId: "c".repeat(5000), after: 0 };
+    expect(await ask("/live", long)).toMatchObject({ status: 413, code: "body_too_large" });
+    for (const path of ["", "/live"])
+      expect(await ask(path, path && { clientId: "c", after: 0 }, "é".repeat(600))).toMatchObject({
+        status: 400,
+        code: "bad_ops",
+      });
+    expect(await ask("/snapshot", { data: "BBBB", seq: 1 })).toMatchObject({ code: "bad_ops" });
+    const stored = { status: 200, logId, snapshotSeq: 1, stored: true };
+    expect(await ask("/snapshot", { data: "BBBB", seq: 1, logId })).toEqual(stored);
+    server.applyOps("ws", [{ ...DOC, delete: true }]);
+    const gone = await ask("/updates", { op: crypto.randomUUID(), data: "AAAA" });
+    expect(gone).toMatchObject({ status: 409, code: "doc_deleted" });
   });
 
   test("the server stores an op once, and refuses it with other bytes", async () => {
@@ -284,7 +371,7 @@ describe("sdk.sync doc: saving", () => {
     expect(logId).toBe(await logIdOf(server));
     expect(await post(first)).toEqual({ status: 200, logId, seq: 1 }); // before `expectSeq` is looked at
     expect(await post({ op, data: btoa("b") })).toMatchObject({ code: "doc_op_reused" });
-    expect(await post({ data: btoa("b") })).toMatchObject({ status: 400 });
+    expect(await post({ data: btoa("b") })).toMatchObject({ status: 422 });
     const next = { op: crypto.randomUUID(), data: btoa("b"), snapshot: btoa("ab") };
     expect(await post(next)).toMatchObject({ status: 400 }); // a snapshot needs `expectSeq`
     expect(await post({ ...next, expectSeq: 0 })).toMatchObject({ code: "doc_seq_conflict" });

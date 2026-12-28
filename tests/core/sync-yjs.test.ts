@@ -41,6 +41,17 @@ async function reopen(server: FakeSyncServer): Promise<string> {
 
 const BIG = "x".repeat(300 * 1024);
 
+const isUpdate = (input: string | URL | Request, init?: RequestInit) =>
+  init?.method === "POST" && String(input).endsWith("/updates");
+
+/** A server whose log has no room for the parts of a paste, so that it must go in as a state. */
+const noRoom =
+  (fetch: Fetch): Fetch =>
+  async (input, init) =>
+    isUpdate(input, init) && !storesState(input, init) && String(init?.body).length > 10_000
+      ? Response.json({ code: "doc_log_full" }, { status: 413 })
+      : fetch(input, init);
+
 /** An update by someone new that inserts `text`. */
 function updateOf(text: string): Uint8Array {
   const y = new Y.Doc();
@@ -149,20 +160,31 @@ describe("@unifiedai/sdk/yjs", () => {
     db.close();
   });
 
-  test("an update over 256 KiB goes in as a snapshot and peers re-read", async () => {
+  test("an update over 256 KiB goes in as parts, which a peer joins without a read", async () => {
     const server = new FakeSyncServer();
-    const [da, db] = [open(server), open(server)];
+    let reads = 0;
+    const da = open(server);
+    const db = open(server, (input, init) => {
+      if (init?.method !== "POST") reads++;
+      return server.fetch(input, init);
+    });
     const [ya, yb] = [new Y.Doc(), new Y.Doc()];
     const [ba, bb] = [await bindYDoc(da, ya), await bindYDoc(db, yb)];
     await until(() => da.live && db.live);
-    const big = "x".repeat(300 * 1024);
-    ya.getText("t").insert(0, big);
+    ya.getText("t").insert(0, "first "); // so that B knows the log, which takes a read
+    await until(() => yb.getText("t").length > 0);
+    await new Promise((r) => setTimeout(r, 20));
+    reads = 0;
+    ya.getText("t").insert(0, BIG);
     await ba.flush();
-    expect(server.docLog("ws", DOC.ns, DOC.collection, DOC.id)).toMatchObject({
-      seq: 1,
-      snapshotSeq: 1,
+    expect(server.docLog("ws", DOC.ns, DOC.collection, DOC.id)).toEqual({
+      seq: 3,
+      snapshotSeq: 0,
+      updates: 3,
     });
-    await until(() => yb.getText("t").length === big.length);
+    await until(() => yb.getText("t").length > 6);
+    expect([short(yb.getText("t").toString()), reads]).toEqual(["[BIG]first ", 0]);
+    expect(short(await reopen(server))).toBe("[BIG]first ");
     ba.unbind();
     bb.unbind();
     da.close();
@@ -212,11 +234,11 @@ describe("@unifiedai/sdk/yjs", () => {
     db.close();
   });
 
-  test("a paste over 256 KiB is stored after its first full-state request fails", async () => {
+  test("a paste over 256 KiB is stored after one of its requests fails", async () => {
     const server = new FakeSyncServer();
     let failures = 0;
     const da = open(server, async (input, init) => {
-      if (storesState(input, init) && failures++ === 0) return new Response("{}", { status: 503 });
+      if (isUpdate(input, init) && failures++ === 1) return new Response("{}", { status: 503 });
       return server.fetch(input, init);
     });
     const db = open(server);
@@ -225,7 +247,7 @@ describe("@unifiedai/sdk/yjs", () => {
     await until(() => da.live && db.live);
     ya.getText("t").insert(0, BIG);
     await until(() => yb.getText("t").length > 0, 4000).catch(() => {});
-    expect(failures).toBeGreaterThan(0);
+    expect(failures).toBeGreaterThan(1);
     expect(short(yb.getText("t").toString())).toBe("[BIG]");
     expect(short(await reopen(server))).toBe("[BIG]");
     ba.unbind();
@@ -298,13 +320,14 @@ describe("@unifiedai/sdk/yjs", () => {
     const server = new FakeSyncServer();
     let release = () => {};
     let waiting = false;
+    let sent = 0;
     const gate = new Promise<void>((r) => {
       release = r;
     });
     const da = open(server);
     const db = open(server, async (input, init) => {
-      if (storesState(input, init) && !waiting) {
-        waiting = true;
+      if (isUpdate(input, init) && sent++ === 1) {
+        waiting = true; // with the first part
         await gate;
       }
       return server.fetch(input, init);
@@ -454,7 +477,7 @@ describe("@unifiedai/sdk/yjs", () => {
     yb.getText("t").insert(0, "peer");
     await bb.flush();
     const log = () => server.docLog("ws", DOC.ns, DOC.collection, DOC.id);
-    await until(() => log()?.seq === 2, 5000);
+    await until(() => log()?.seq === 3, 5000);
     const text = short(await reopen(server));
     expect(text).toContain("[BIG]");
     expect(text).toContain("peer");
@@ -467,17 +490,21 @@ describe("@unifiedai/sdk/yjs", () => {
     let release = () => {};
     let hold = false;
     let holding = false;
+    let reads = 0;
     const gate = new Promise<void>((r) => {
       release = r;
     });
-    const da = open(server, async (input, init) => {
-      const res = await server.fetch(input, init);
-      if (hold && !holding && String(input).endsWith("?after=0")) {
-        holding = true;
-        await gate; // the writer has the log as it was before the peer's edit
-      }
-      return res;
-    });
+    const da = open(
+      server,
+      noRoom(async (input, init) => {
+        const res = await server.fetch(input, init);
+        if (hold && String(input).endsWith("?after=0") && ++reads === 2) {
+          holding = true;
+          await gate; // the writer has the log as it was before the peer's edit
+        }
+        return res;
+      }),
+    );
     const db = open(server);
     const [ya, yb] = [new Y.Doc(), new Y.Doc()];
     const [ba, bb] = [await bindYDoc(da, ya), await bindYDoc(db, yb)];
@@ -502,7 +529,7 @@ describe("@unifiedai/sdk/yjs", () => {
   test("a peer that can't read the state behind a marker tries again", async () => {
     const server = new FakeSyncServer();
     let failures = 0;
-    const da = open(server);
+    const da = open(server, noRoom(server.fetch));
     const db = open(server, async (input, init) => {
       if (String(input).endsWith("?after=1") && db.seq === 2 && failures++ === 0)
         return new Response("{}", { status: 503 });
@@ -633,7 +660,7 @@ describe("@unifiedai/sdk/yjs", () => {
       }
       return server.fetch(input, init);
     });
-    const db = open(server);
+    const db = open(server, noRoom(server.fetch));
     const [ya, yb] = [new Y.Doc(), new Y.Doc()];
     const ba = await bindYDoc(da, ya, { compactEvery: 3 });
     const bb = await bindYDoc(db, yb);
@@ -1180,11 +1207,14 @@ describe("@unifiedai/sdk/yjs", () => {
     other.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, updateOf("someone else's"));
     let wrong = 0;
     let pasted = false;
-    const da = open(server, (input, init) => {
-      // One read, the one the paste is built on, reaches the other server: also at seq 1.
-      const at = pasted && String(input).endsWith("after=0") && wrong++ === 0 ? other : server;
-      return at.fetch(input, init);
-    });
+    const da = open(
+      server,
+      noRoom((input, init) => {
+        // One read, the one the paste is built on, reaches the other server: also at seq 1.
+        const at = pasted && String(input).endsWith("after=0") && wrong++ === 0 ? other : server;
+        return at.fetch(input, init);
+      }),
+    );
     const ya = new Y.Doc();
     const ba = await bindYDoc(da, ya);
     ya.getText("t").insert(0, "before ");
@@ -1301,4 +1331,214 @@ describe("@unifiedai/sdk/yjs", () => {
       expect(text.length - letters.length).toBe(pastes * BIG.length);
       expect(failedStates).toBeGreaterThan(0);
     }, 60_000);
+
+  test("of many editors only one stores each snapshot", async () => {
+    const server = new FakeSyncServer();
+    let snapshots = 0;
+    const editors = await Promise.all(
+      Array.from({ length: 6 }, async () => {
+        const doc = open(server, (input, init) => {
+          if (storesState(input, init)) snapshots++;
+          return server.fetch(input, init);
+        });
+        const y = new Y.Doc();
+        return { doc, y, b: await bindYDoc(doc, y, { compactEvery: 10 }) };
+      }),
+    );
+    await until(() => editors.every((e) => e.doc.live));
+    for (let i = 0; i < 20; i++) {
+      for (const { y } of editors) y.getText("t").insert(0, "x");
+      await Promise.all(editors.map((e) => e.b.flush()));
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    const { seq, snapshotSeq } = server.docLog("ws", DOC.ns, DOC.collection, DOC.id) ?? {
+      seq: 0,
+      snapshotSeq: 0,
+    };
+    expect(seq).toBe(120);
+    expect(snapshotSeq).toBeGreaterThan(80);
+    expect(snapshots).toBeLessThanOrEqual(12);
+    expect(await reopen(server)).toBe("x".repeat(120));
+    for (const { doc, b } of editors) {
+      b.unbind();
+      doc.close();
+    }
+  });
+
+  test("a snapshot that nobody made is made by who finds it overdue", async () => {
+    const server = new FakeSyncServer();
+    // 12 edits by someone who left: the next number that 5 divides is not in sight.
+    for (let i = 0; i < 12; i++)
+      server.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, updateOf(`${i} `));
+    let snapshots = 0;
+    const counted: Fetch = (input, init) => {
+      if (storesState(input, init)) snapshots++;
+      return server.fetch(input, init);
+    };
+    const docs = [open(server, counted), open(server, counted), open(server, counted)];
+    const bound = await Promise.all(docs.map((d) => bindYDoc(d, new Y.Doc(), { compactEvery: 5 })));
+    await new Promise((r) => setTimeout(r, 2200));
+    expect(server.docLog("ws", DOC.ns, DOC.collection, DOC.id)).toEqual({
+      seq: 12,
+      snapshotSeq: 12,
+      updates: 0,
+    });
+    expect(snapshots).toBeLessThan(3);
+    for (const b of bound) b.unbind();
+    for (const d of docs) d.close();
+  });
+
+  test("an app that waits for each save still gets its snapshots", async () => {
+    const server = new FakeSyncServer();
+    const da = open(server);
+    const ya = new Y.Doc();
+    const ba = await bindYDoc(da, ya, { compactEvery: 5 });
+    for (let i = 0; i < 12; i++) {
+      ya.getText("t").insert(0, "x");
+      await Promise.resolve();
+      await Promise.resolve(); // the edit is on its way when flush() is called
+      await ba.flush();
+    }
+    await until(
+      () => (server.docLog("ws", DOC.ns, DOC.collection, DOC.id)?.snapshotSeq ?? 0) >= 10,
+    );
+    ba.unbind();
+    da.close();
+  });
+
+  test("a paste over 256 KiB on a slow line is saved while someone else types without a pause", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const da = open(server, async (input, init) => {
+      await new Promise((r) => setTimeout(r, 300)); // up
+      return server.fetch(input, init);
+    });
+    const db = open(server);
+    const [ya, yb] = [new Y.Doc(), new Y.Doc()];
+    const [opening, bb] = [bindYDoc(da, ya), await bindYDoc(db, yb)];
+    await pass(1_000);
+    const ba = await opening;
+    let typed = 0;
+    const typist = setInterval(() => {
+      typed++;
+      yb.getText("t").insert(0, "b");
+    }, 100);
+    await pass(1_000);
+    ya.getText("t").insert(ya.getText("t").length, BIG);
+    await pass(3_000);
+    expect(ba.unsaved).toEqual({ count: 0, reason: null });
+    clearInterval(typist);
+    await pass(500);
+    const text = yb.getText("t").toString();
+    expect(text).toHaveLength(BIG.length + typed);
+    expect(ya.getText("t").toString()).toBe(text);
+    // A reader that knows nothing of parts takes them for empty updates.
+    const raw = open(server);
+    const loading = raw.load();
+    await pass(100);
+    const plain = new Y.Doc();
+    for (const u of (await loading).updates) Y.applyUpdate(plain, u);
+    expect(plain.getText("t").toString()).toBe("b".repeat(typed));
+    ba.unbind();
+    bb.unbind();
+    for (const d of [da, db, raw]) d.close();
+  });
+
+  test("a snapshot stored between the parts of a paste does not lose it", async () => {
+    const server = new FakeSyncServer();
+    let sent = 0;
+    const at = `${server.baseUrl}/api/v1/sync/ws/docs/${DOC.ns}/${DOC.collection}/${DOC.id}`;
+    const da = open(server, async (input, init) => {
+      const res = await server.fetch(input, init);
+      if (isUpdate(input, init) && ++sent === 1) {
+        // By someone who had only the first part, and did not look.
+        const { logId, seq } = (await res.clone().json()) as { logId: string; seq: number };
+        const data = btoa(String.fromCharCode(...updateOf("peer")));
+        const body = JSON.stringify({ data, seq, logId });
+        expect((await server.fetch(`${at}/snapshot`, { method: "POST", body })).status).toBe(200);
+      }
+      return res;
+    });
+    const ya = new Y.Doc();
+    const ba = await bindYDoc(da, ya);
+    ya.getText("t").insert(0, BIG);
+    await ba.flush();
+    const text = short(await reopen(server));
+    expect(text).toContain("[BIG]");
+    expect(text).toContain("peer");
+    ba.unbind();
+    da.close();
+  });
+
+  test("the parts of someone who left do not keep the log from being compacted, nor lose a paste", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let sent = 0;
+    let gone = false;
+    const da = open(server, async (input, init) => {
+      if (gone || (isUpdate(input, init) && sent++ === 1)) {
+        gone = true;
+        throw new TypeError("offline");
+      }
+      return server.fetch(input, init);
+    });
+    const db = open(server);
+    const [ya, yb] = [new Y.Doc(), new Y.Doc()];
+    const ba = await bindYDoc(da, ya);
+    const bb = await bindYDoc(db, yb, { compactEvery: 2 });
+    await pass(500);
+    ya.getText("t").insert(0, BIG);
+    await pass(500);
+    const log = () => server.docLog("ws", DOC.ns, DOC.collection, DOC.id);
+    expect([gone, log()?.seq]).toEqual([true, 1]);
+    const type = async () => {
+      yb.getText("t").insert(0, "b");
+      await pass(3_000);
+    };
+    for (let i = 0; i < 6; i++) await type();
+    expect(log()?.snapshotSeq).toBe(0); // its rest may still come
+    await pass(60_000);
+    for (let i = 0; i < 6; i++) await type();
+    expect(log()?.snapshotSeq).toBeGreaterThan(7);
+    // They were not gone for good. The first part is no longer in the log.
+    gone = false;
+    await pass(60_000);
+    expect(ba.unsaved).toEqual({ count: 0, reason: null });
+    const text = short(yb.getText("t").toString());
+    expect(text.replaceAll("b", "")).toBe("[BIG]");
+    expect(short(ya.getText("t").toString())).toBe(text);
+    ba.unbind();
+    bb.unbind();
+    da.close();
+    db.close();
+  });
+
+  test("a document deleted and made again gets the text without anyone typing", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const record = { ns: DOC.ns, collection: DOC.collection, id: DOC.id };
+    server.applyOps("ws", [{ ...record, patch: { title: "x" } }]);
+    const da = open(server);
+    const ya = new Y.Doc();
+    const errors: unknown[] = [];
+    const ba = await bindYDoc(da, ya, {
+      onError: (e) => errors.push((e as { code: string }).code),
+    });
+    ya.getText("t").insert(0, "one ");
+    await pass(500);
+    server.applyOps("ws", [{ ...record, delete: true }]);
+    ya.getText("t").insert(0, "two ");
+    await pass(30_000);
+    expect(ba.unsaved).toEqual({ count: 1, reason: "doc_deleted" });
+    server.applyOps("ws", [{ ...record, patch: { title: "y" } }]);
+    await pass(60_000);
+    expect(ba.unsaved).toEqual({ count: 0, reason: null });
+    const text = reopen(server);
+    await pass(100);
+    expect(await text).toBe("two one ");
+    expect(errors).toEqual(["doc_deleted"]); // said once
+    ba.unbind();
+    da.close();
+  });
 });

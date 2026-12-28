@@ -11,11 +11,13 @@
 // typed meanwhile goes into the next one. An edit the server refuses stays here
 // and is sent again with the next edit, `flush()` or `unbind()`. Remote updates
 // are applied with `REMOTE_ORIGIN`, so they are never sent back and a
-// Y.UndoManager tracking local origins ignores them. Every `compactEvery`
-// updates past the snapshot, the binding stores a new snapshot.
+// Y.UndoManager tracking local origins ignores them. The editor whose save gets a
+// number that `compactEvery` divides stores a new snapshot, so that not everyone does.
 //
-// An update over the server's 256 KiB cap (a pasted image) can't go into the log.
-// An empty marker takes its place, stored in one step with the whole state
+// An update over the server's 256 KiB cap (a pasted image) goes into the log in parts,
+// which every reader joins again. No snapshot is made while one lacks a part: the server
+// drops what a snapshot covers. If the log has no room for the parts, or is another one
+// by then, an empty marker takes their place, stored in one step with the whole state
 // (`orState` in doc.ts); peers that see the marker read that state.
 //
 // When the server has another log than before (a restored database, a record deleted
@@ -28,7 +30,7 @@
 // with `doc_log_replaced`, until the server's log does share something.
 import * as Y from "yjs";
 import type { SyncDoc } from "../resources/sync/doc";
-import type { SyncDocLoad } from "../resources/sync/types";
+import { MAX_UPDATE_BYTES, type SyncDocLoad } from "../resources/sync/types";
 
 /** The transaction origin of updates that came from the server. */
 export const REMOTE_ORIGIN: unique symbol = Symbol("unifiedai.sync.remote");
@@ -38,9 +40,22 @@ const READ_RETRY_MS = 3000;
 const FLUSH_TIMEOUT_MS = 15_000;
 /** An empty Yjs update. Yjs never emits it for a real change, so it is safe as a marker. */
 const RESYNC_MARKER = new Uint8Array([0, 0]);
+/** The server's cap on a state. A document over it is refused whole, so it must not go into the log in parts. */
+const MAX_STATE_BYTES = 8 * 1024 * 1024;
+/**
+ * What a part begins with: the marker, so that Yjs by itself takes it for an empty update,
+ * 8 random bytes that all parts of one update have, its place, and how many there are.
+ */
+const PART_HEAD = 12;
+/** Whoever sent parts and then none for this long has probably left. */
+const PARTS_WAIT_MS = 60_000;
+/** Editors who find a snapshot overdue look at different moments within this. */
+const OVERDUE_SPREAD_MS = 2000;
+/** Pace of trying a deleted document again: doubling from the first to the second. */
+const [DELETED_RETRY_MS, DELETED_RETRY_MAX_MS] = [2000, 300_000];
 
 export interface BindYDocOptions {
-  /** Snapshot after this many updates past the last snapshot. Default 100. */
+  /** A snapshot about every so many updates. Default 100. */
   compactEvery?: number;
   /**
    * First content for a document whose log is empty (e.g. a body saved before
@@ -85,10 +100,54 @@ export interface YDocBinding {
 
 const isMarker = (u: Uint8Array) => u.length === 2 && u[0] === 0 && u[1] === 0;
 
-/** A read as Yjs updates: the snapshot, then what follows it, without resync markers. */
+/** Updates that came in parts, by their 8 bytes. */
+type Parts = Map<string, { have: Uint8Array[]; whole: boolean; at: number }>;
+
+function split(update: Uint8Array): Uint8Array[] {
+  const size = MAX_UPDATE_BYTES - PART_HEAD;
+  const count = Math.ceil(update.length / size);
+  const id = crypto.getRandomValues(new Uint8Array(8));
+  return Array.from({ length: count }, (_, i) => {
+    const bytes = update.subarray(i * size, (i + 1) * size);
+    const part = new Uint8Array(PART_HEAD + bytes.length);
+    part.set([...RESYNC_MARKER, ...id, i, count]);
+    part.set(bytes, PART_HEAD);
+    return part;
+  });
+}
+
+/**
+ * The Yjs updates in these rows of a log: without markers, and one that came in parts where
+ * its last part is. `parts` remembers what it has seen of those, over several calls.
+ */
+function join(rows: Uint8Array[], parts: Parts = new Map()): Uint8Array[] {
+  return rows.flatMap((row) => {
+    if (isMarker(row)) return [];
+    if (row.length < PART_HEAD || row[0] || row[1]) return [row];
+    const id = row.subarray(2, 10).join();
+    const update = parts.get(id) ?? { have: [], whole: false, at: 0 };
+    parts.set(id, update);
+    update.at = Date.now();
+    if (update.whole) return [];
+    update.have[row[10] as number] = row.subarray(PART_HEAD);
+    const have = update.have.filter(Boolean); // without holes
+    if (have.length < (row[11] as number)) return [];
+    update.whole = true;
+    update.have = [];
+    const joined = new Uint8Array(have.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const p of have) {
+      joined.set(p, at);
+      at += p.length;
+    }
+    return [joined];
+  });
+}
+
+/** A read as Yjs updates: the snapshot, then what follows it. */
 const contentOf = ({ snapshot, updates }: SyncDocLoad) => [
   ...(snapshot ? [snapshot] : []),
-  ...updates.filter((u) => !isMarker(u)),
+  ...join(updates),
 ];
 
 function applyMerged(ydoc: Y.Doc, updates: Uint8Array[]): void {
@@ -127,6 +186,7 @@ function unrelated(log: Uint8Array[], mine: Uint8Array): boolean {
   return theirs.size > 0 && ours.size > 0 && ![...ours].some((c) => theirs.has(c));
 }
 
+const DELETED = "doc_deleted";
 const logReplaced = () =>
   Object.assign(new Error("the server has a different document under this id"), {
     code: "doc_log_replaced",
@@ -151,7 +211,15 @@ export async function bindYDoc(
   let tail = flight;
   let waiting = false;
   let refused: string | null = null;
+  /** Tries of a deleted document, and the next one. */
+  let deletedTries = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   let compacting = false;
+  /** Finding out whether a snapshot is overdue. */
+  let looking = false;
+  /** The number of our own save that makes the next snapshot ours to store. */
+  let due = 0;
+  const parts: Parts = new Map();
   let bound = true;
   let paused = false;
   let held: Uint8Array[] = [];
@@ -168,6 +236,14 @@ export async function bindYDoc(
 
   /** Everything we have, as one update. */
   let everything = () => Y.mergeUpdates([Y.encodeStateAsUpdate(ydoc), ...held]);
+
+  /** `contentOf`, and what the parts in it complete. */
+  const take = (log: SyncDocLoad) => {
+    // A state has replaced what came before it, also the parts of someone who left.
+    if (log.snapshot) for (const [id, p] of parts) if (!p.whole && isOld(p)) parts.delete(id);
+    return [...contentOf(log), ...join(log.updates, parts)];
+  };
+  const isOld = ({ at }: { at: number }) => Date.now() - at > PARTS_WAIT_MS;
 
   const applyRemote = (updates: Uint8Array[]) => {
     if (!bound || !updates.length) return;
@@ -213,8 +289,9 @@ export async function bindYDoc(
       if (era !== started || !bound || doc.closed) return;
       if (log) {
         missing--;
-        if (foreign || vacant) takeLog(contentOf(log));
-        else applyRemote(contentOf(log));
+        const content = take(log);
+        if (foreign || vacant) takeLog(content);
+        else applyRemote(content);
         return;
       }
       await new Promise((r) => setTimeout(r, READ_RETRY_MS));
@@ -224,23 +301,59 @@ export async function bindYDoc(
 
   // Only when `ydoc` holds exactly the log through `doc.seq`: the server drops
   // every update the snapshot is said to cover.
-  const maybeCompact = () => {
-    if (compacting || !bound || paused || missing || foreign) return;
-    if (waiting || queue.length || doc.unsaved.count || doc.unsaved.reason) return;
-    if (doc.seq - doc.snapshotSeq < compactEvery) return;
+  const canCompact = () => {
+    if (!bound || paused || missing || foreign) return false;
+    if (waiting || queue.length || doc.unsaved.count || doc.unsaved.reason) return false;
+    // Not while the rest of an update is on its way.
+    return ![...parts.values()].some((p) => !p.whole && !isOld(p));
+  };
+
+  /** So long that whoever was to make the snapshot must have left. */
+  const overdue = () => doc.seq - doc.snapshotSeq >= 2 * compactEvery;
+
+  /** The next snapshot is ours, and we have all that came before that save. */
+  const isDue = () => due > doc.snapshotSeq && doc.seq >= due;
+
+  const maybeCompact = async () => {
+    if (!canCompact()) return;
+    if (isDue()) return compact();
+    if (!overdue() || looking) return;
+    looking = true;
+    // Everyone finds it overdue at once, and we hear of another's snapshot only by reading.
+    await new Promise((r) => setTimeout(r, Math.random() * OVERDUE_SPREAD_MS));
+    if (canCompact()) await doc.readFrom(doc.seq).catch(() => {});
+    looking = false;
+    if (canCompact() && overdue()) await compact();
+  };
+
+  const compact = async () => {
+    if (compacting) return;
     compacting = true;
-    doc
-      .snapshot(Y.encodeStateAsUpdate(ydoc), doc.seq)
-      .catch(() => {})
-      .finally(() => {
-        compacting = false;
-      });
+    try {
+      const state = Y.encodeStateAsUpdate(ydoc);
+      if ([...parts.values()].every((p) => p.whole)) return await doc.snapshot(state, doc.seq);
+      // Parts without their rest. If their author comes back, this shows in the log, and all are
+      // sent again; a plain snapshot could arrive after the author has looked.
+      const given = () => {
+        throw logReplaced(); // else it would be held for the old log
+      };
+      const orState = { marker: RESYNC_MARKER, state: given };
+      await doc.append(RESYNC_MARKER, { expectSeq: doc.seq, snapshot: state, orState });
+      for (const [id, p] of parts) if (!p.whole) parts.delete(id);
+    } catch {
+      // The next save tries again.
+    } finally {
+      compacting = false;
+    }
   };
 
   const sendQueue = (): Promise<void> => {
     waiting = false;
     if (foreign) return Promise.reject(logReplaced());
-    if (!queue.length) return flight;
+    if (!queue.length) {
+      void maybeCompact(); // someone waiting for this save kept the one before from doing it
+      return flight;
+    }
     // Into an empty log goes all we have: the send before, which had it, may be refused.
     const batch = vacant
       ? everything()
@@ -261,12 +374,16 @@ export async function bindYDoc(
     const orState = { marker: RESYNC_MARKER, state };
     // Into a log that came empty only while it is: whoever writes first decides what it is.
     const only = vacant ? { expectSeq: 0 } : {};
-    flight = doc.append(batch, { ...only, orState }).then(
-      () => {
+    const isBig = batch.length > MAX_UPDATE_BYTES && !vacant;
+    const data = isBig && everything().length <= MAX_STATE_BYTES ? split(batch) : batch;
+    flight = doc.append(data, { ...only, orState }).then(
+      ({ seq }) => {
+        if (seq % compactEvery === 0) due = seq;
+        deletedTries = 0;
         vacant = false;
         queue = last ? [] : queue.filter((u) => !covered.includes(u));
         refused = null;
-        maybeCompact();
+        void maybeCompact();
       },
       (err) => {
         queue.unshift(batch);
@@ -274,8 +391,15 @@ export async function bindYDoc(
         const code = (err as { code?: string }).code ?? refused ?? "closed";
         if (code === "doc_log_replaced") setForeign(err);
         else {
+          // Said once of a deleted document, however often it is tried.
+          if (code !== refused || code !== DELETED) opts.onError?.(err);
           refused = code;
-          opts.onError?.(err);
+          if (code === DELETED && bound && !doc.closed) {
+            // It may be made again, and this the only copy of its text.
+            clearTimeout(retry);
+            const wait = Math.min(DELETED_RETRY_MS * 2 ** deletedTries++, DELETED_RETRY_MAX_MS);
+            retry = setTimeout(() => void send(), wait);
+          }
         }
         throw err;
       },
@@ -303,24 +427,30 @@ export async function bindYDoc(
       if (info.seq === 0) {
         const log: Uint8Array[] = [];
         replayed = log;
+        parts.clear();
+        due = 0;
         era++;
         missing = 1; // no compaction before it is taken
         // The rest of the replay comes in this same step.
         queueMicrotask(() => {
           missing = 0;
-          if (bound) takeLog(log);
+          if (bound) takeLog(join(log, parts));
         });
-      } else if (!isMarker(data)) replayed.push(data);
-    } else if (foreign && !missing && unrelated([data], everything())) {
-      // not ours to show
-    } else if (foreign || vacant)
+      } else replayed.push(data);
+      return;
+    }
+    if (isMarker(data)) return void readFrom(foreign || vacant ? 1 : info.seq);
+    const [update] = join([data], parts);
+    if (!update) return; // its last part is not here yet
+    if (foreign && !missing && unrelated([update], everything())) return; // not ours to show
+    if (foreign || vacant)
       void readFrom(1); // judge the whole log again
-    else if (isMarker(data)) void readFrom(info.seq);
-    else applyRemote([data]);
+    else applyRemote([update]);
+    if (due > doc.snapshotSeq) queueMicrotask(() => void maybeCompact()); // when `doc.seq` has moved on
   });
 
   const loaded = await doc.load();
-  applyMerged(ydoc, contentOf(loaded));
+  applyMerged(ydoc, take(loaded));
 
   if (opts.seed && loaded.seq === 0 && !loaded.snapshot) {
     const scratch = new Y.Doc();
@@ -345,12 +475,13 @@ export async function bindYDoc(
   }
 
   ydoc.on("update", onLocal);
-  maybeCompact();
+  void maybeCompact();
 
   const binding: YDocBinding = {
     unbind() {
       if (!bound) return;
       bound = false;
+      clearTimeout(retry);
       ydoc.off("update", onLocal);
       offUpdate();
       const last = everything();
