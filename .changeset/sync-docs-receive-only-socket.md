@@ -11,11 +11,16 @@ Needs the matching unified-api: the document routes and frames changed.
 - `SyncDoc.close()` leaves the document but keeps sending what is unsaved.
   `SyncDoc.unsaved` is `{ count, reason }`.
 - `append(data, { expectSeq, snapshot })` stores a snapshot in the same step.
-- A server with an empty or older log, or one that refuses the sign-in, never
-  clears unsent edits; they are sent once after it recovers. Until then
-  `unsaved.reason` is `doc_behind`, also with `count` 0: show "saved" only when
-  `count` is 0 and `reason` is null.
-- `onUpdate` gets `replay: true` with updates delivered again from the log's start.
+- Every log has a `logId`, and every write names the one it is for. When the server
+  has another log (a restored database, a record deleted and made again, a wrong
+  server), nothing is written into it by mistake. `onUpdate` gets the new log from its
+  start with `replay: true`; the first call has zero bytes at `seq` 0: drop what you
+  had. Unsent edits are held and sent if their own log comes back; `close()` rejects
+  them with `doc_log_replaced`. Edits made after the replay are saved in the new log.
+- `unsaved.reason` is `doc_log_replaced` until then. Show "saved" only when `count` is 0
+  and `reason` is null.
+- Build the state for `snapshot()` and call it in one step: a state made before a replay
+  would replace the new log's updates.
 - **Removed:** the workspace socket, the `live` option of `sync.workspace()` and
   its "poke". Each open document has its own socket; records are still polled.
 - `setPresence()` throws on a state over 4,096 characters.
@@ -29,9 +34,12 @@ Needs the matching unified-api: the document routes and frames changed.
   the whole state, and redone when someone else wrote in between
   (`append(data, { orState })`).
 - It compacts only when the Y.Doc holds everything the snapshot is said to cover.
-- After a restore it stores again what the Y.Doc has and the log lost.
+- After a restore it merges, and stores again what the Y.Doc has and the log lost. If
+  the server now has a different document under the same id, nothing is merged or sent:
+  the edits stay in the Y.Doc, and `onError` and `unsaved.reason` say `doc_log_replaced`.
 - `flush(timeoutMs = 15000)` rejects when the server refuses an edit, or when the
-  time is up. A refused edit is kept and sent with the next one.
+  time is up. A refused edit is kept and sent with the next one. After a replaced log it
+  also waits until the new one is read and has what it lacked.
 - `unbind()` hands over what is unsent, so `unbind()` then `close()` loses nothing.
 - `binding.unsaved` is `{ count, reason }`, refused edits included.
 - `load()` and `bindYDoc()` reject when the document is closed before they are done.

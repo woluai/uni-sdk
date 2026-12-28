@@ -27,6 +27,10 @@ function client(
 const log = (server: FakeSyncServer) => server.docLog("ws", DOC.ns, DOC.collection, DOC.id);
 const peerEdit = (server: FakeSyncServer, text: string) =>
   server.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, enc(text));
+const logIdOf = async (server: FakeSyncServer) => {
+  const url = `${server.baseUrl}/api/v1/sync/ws/docs/${DOC.ns}/${DOC.collection}/${DOC.id}?after=0`;
+  return ((await (await server.fetch(url)).json()) as { logId: string | null }).logId;
+};
 const isAppend = (input: string | URL | Request) => String(input).endsWith("/updates");
 const opOf = (init?: RequestInit) => (JSON.parse(String(init?.body)) as { op: string }).op;
 
@@ -275,17 +279,64 @@ describe("sdk.sync doc: saving", () => {
     };
     const op = crypto.randomUUID();
     const first = { op, data: btoa("a"), expectSeq: 0 };
-    expect(await post(first)).toEqual({ status: 200, seq: 1 });
-    expect(await post(first)).toEqual({ status: 200, seq: 1 }); // before `expectSeq` is looked at
+    const { logId, ...stored } = await post(first);
+    expect(stored).toEqual({ status: 200, seq: 1 });
+    expect(logId).toBe(await logIdOf(server));
+    expect(await post(first)).toEqual({ status: 200, logId, seq: 1 }); // before `expectSeq` is looked at
     expect(await post({ op, data: btoa("b") })).toMatchObject({ code: "doc_op_reused" });
     expect(await post({ data: btoa("b") })).toMatchObject({ status: 400 });
     const next = { op: crypto.randomUUID(), data: btoa("b"), snapshot: btoa("ab") };
     expect(await post(next)).toMatchObject({ status: 400 }); // a snapshot needs `expectSeq`
     expect(await post({ ...next, expectSeq: 0 })).toMatchObject({ code: "doc_seq_conflict" });
     expect(log(server)).toEqual({ seq: 1, snapshotSeq: 0, updates: 1 });
-    expect(await post({ ...next, expectSeq: 1 })).toEqual({ status: 200, seq: 2 });
+    expect(await post({ ...next, expectSeq: 1 })).toMatchObject({ status: 400 }); // nor whose
+    expect(await post({ ...next, expectSeq: 1, logId })).toEqual({ status: 200, logId, seq: 2 });
     expect(log(server)).toEqual({ seq: 2, snapshotSeq: 2, updates: 0 });
-    expect(await post(first)).toEqual({ status: 200, seq: 1 }); // also after compaction
+    expect(await post(first)).toEqual({ status: 200, logId, seq: 1 }); // also after compaction
+  });
+
+  test("the server stores nothing for a log it no longer has", async () => {
+    const server = new FakeSyncServer();
+    const post = async (what: string, body: object): Promise<Record<string, unknown>> => {
+      const res = await server.fetch(
+        `${server.baseUrl}/api/v1/sync/ws/docs/docs/documents/d1/${what}`,
+        { method: "POST", body: JSON.stringify(body) },
+      );
+      return { status: res.status, ...((await res.json()) as Record<string, unknown>) };
+    };
+    const edit = (extra: object) => ({ op: crypto.randomUUID(), data: btoa("a"), ...extra });
+    const old = crypto.randomUUID();
+    const replaced = { status: 409, code: "doc_log_replaced" };
+    // Never written: there is no log to name.
+    expect(await logIdOf(server)).toBeNull();
+    expect(await post("updates", edit({ logId: old }))).toMatchObject({
+      ...replaced,
+      logId: null,
+      seq: 0,
+    });
+    expect(log(server)).toBeNull();
+
+    peerEdit(server, "1");
+    peerEdit(server, "2");
+    const logId = await logIdOf(server);
+    const first = edit({ logId });
+    expect(await post("updates", first)).toEqual({ status: 200, logId, seq: 3 });
+    // Before the op is looked up, and before `expectSeq`; the id is no part of the op.
+    const current = { ...replaced, logId, seq: 3 };
+    expect(await post("updates", { ...first, logId: old })).toMatchObject(current);
+    expect(await post("updates", edit({ logId: old, expectSeq: 0 }))).toMatchObject(current);
+    expect(await post("updates", { ...first, logId: undefined })).toMatchObject({ seq: 3 });
+    expect(await post("snapshot", { data: btoa("s"), seq: 1, logId: old })).toMatchObject(current);
+    expect(await post("snapshot", { data: btoa("s"), seq: 1 })).toMatchObject({ status: 400 });
+    expect(log(server)).toEqual({ seq: 3, snapshotSeq: 0, updates: 3 });
+
+    // After "deleted"; made again, the document has a new log.
+    server.seed("ws", [{ ...DOC, metadata: {} }]);
+    server.remove("ws", DOC.ns, DOC.collection, DOC.id);
+    expect(await post("updates", edit({ logId: old }))).toMatchObject({ code: "doc_deleted" });
+    server.seed("ws", [{ ...DOC, metadata: {} }]);
+    peerEdit(server, "new");
+    expect(await logIdOf(server)).not.toBe(logId);
   });
 
   test("an answer that never comes does not hold up the next edit", async () => {
@@ -475,6 +526,8 @@ describe("sdk.sync doc: receiving", () => {
 
   test("frames out of order apply in order; old ones are dropped; a gap is read", async () => {
     const server = new FakeSyncServer();
+    peerEdit(server, "1");
+    const logId = await logIdOf(server);
     let reads = 0;
     const a = client(server, {
       webSocket: HandSocket as unknown as typeof WebSocket,
@@ -490,18 +543,18 @@ describe("sdk.sync doc: receiving", () => {
     await until(() => reads === 2);
     await new Promise((r) => setTimeout(r, 5));
     const update = (seq: number, text: string) =>
-      sock.deliver({ type: "update", seq, op: crypto.randomUUID(), data: btoa(text) });
-    for (const s of ["1", "2", "3", "4", "5"]) peerEdit(server, s);
+      sock.deliver({ type: "update", logId, seq, op: crypto.randomUUID(), data: btoa(text) });
+    for (const s of ["2", "3", "4", "5", "6"]) peerEdit(server, s);
+    update(4, "4");
     update(3, "3");
+    expect(items).toEqual(["1"]);
     update(2, "2");
-    expect(items).toEqual([]);
-    update(1, "1");
-    update(2, "2");
-    expect(items).toEqual(["1", "2", "3"]);
+    update(3, "3");
+    expect(items).toEqual(["1", "2", "3", "4"]);
     expect(reads).toBe(2);
-    update(5, "5"); // 4 never comes
-    await until(() => items.length === 5);
-    expect(items).toEqual(["1", "2", "3", "4", "5"]);
+    update(6, "6"); // 5 never comes
+    await until(() => items.length === 6);
+    expect(items).toEqual(["1", "2", "3", "4", "5", "6"]);
     expect(reads).toBe(3);
     a.close();
   });
@@ -535,13 +588,14 @@ describe("sdk.sync doc: receiving", () => {
         return Response.json(
           String(input).endsWith("after=0")
             ? {
+                logId: "L",
                 seq: 6,
                 snapshotSeq: 2,
                 snapshot: btoa("S2"),
                 updates: [3, 4, 5, 6].map(row),
                 more: true,
               }
-            : { seq: 7, snapshotSeq: 5, updates: [row(7)], more: false },
+            : { logId: "L", seq: 7, snapshotSeq: 5, updates: [row(7)], more: false },
         );
       },
     }).doc(DOC);
@@ -688,7 +742,7 @@ describe("sdk.sync doc: receiving", () => {
 
 // Nothing a server says, short of refusing an edit, may clear unsent edits or
 // what the client already has.
-describe("sdk.sync doc: a server that lost its place", () => {
+describe("sdk.sync doc: a replaced log", () => {
   /** Two servers behind one address; `at` is the one that answers. */
   function switched() {
     const s = {
@@ -704,7 +758,9 @@ describe("sdk.sync doc: a server that lost its place", () => {
   test.each([
     ["an empty document", 0],
     ["a lower head", 1],
-  ])("%s: the edit is held, then sent once", async (_name, rows) => {
+    ["the same head", 3],
+    ["a higher head", 5],
+  ])("%s: the edit is held for its own log, one made meanwhile is not", async (_name, rows) => {
     jest.useFakeTimers();
     const s = switched();
     for (let i = 0; i < rows; i++) peerEdit(s.other, "old");
@@ -720,21 +776,199 @@ describe("sdk.sync doc: a server that lost its place", () => {
     await pass(5_000);
     s.at = "other";
     await pass(60_000);
-    const later = a.append(enc("later"));
-    await pass(20_000);
-    expect(a.unsaved).toEqual({ count: 2, reason: "doc_behind" });
-    expect(a.seq).toBe(3);
-    expect(got).toEqual([]);
+    expect(a.unsaved).toEqual({ count: 1, reason: "doc_log_replaced" });
+    expect(a.seq).toBe(rows);
+    expect(got).toEqual(["", ...Array(rows).fill("old")]); // "": drop all you had
     expect(log(s.other)?.seq ?? 0).toBe(rows); // nothing went into the wrong log
+    // Made on what the other log gave, so it belongs there.
+    const later = a.append(enc("later"));
+    await pass(1_000);
+    expect(await later).toEqual({ seq: rows + 1 });
+    expect(a.unsaved).toEqual({ count: 1, reason: "doc_log_replaced" });
 
     s.good.setOffline(false);
     s.at = "good";
     await pass(20_000);
     expect(await saved).toEqual({ seq: 4 });
-    expect(await later).toEqual({ seq: 5 });
-    expect(log(s.good)).toEqual({ seq: 5, snapshotSeq: 0, updates: 5 });
+    expect(log(s.good)).toEqual({ seq: 4, snapshotSeq: 0, updates: 4 });
+    expect(log(s.other)?.seq).toBe(rows + 1);
+    expect(got.slice(1 + rows)).toEqual(["", "1", "2", "3"]);
     expect(a.unsaved).toEqual({ count: 0, reason: null });
     a.close();
+  });
+
+  test("an edit made while there is no log goes into the first there is", async () => {
+    jest.useFakeTimers();
+    const s = switched();
+    peerEdit(s.good, "1");
+    const a = s.ws.doc(DOC);
+    await a.load();
+    const got: string[] = [];
+    a.onUpdate((data) => got.push(dec(data)));
+    s.at = "other";
+    await pass(4_000);
+    s.other.setOffline(true);
+    const saved = a.append(enc("mine"));
+    await pass(100);
+    s.at = "good";
+    await pass(20_000);
+    expect(await saved).toEqual({ seq: 2 });
+    expect(got).toEqual(["", "1"]); // to the caller, someone else wrote first
+    a.close();
+  });
+
+  test("an edit that the new log already has counts as stored", async () => {
+    jest.useFakeTimers();
+    const s = switched();
+    let body = "";
+    const a = client(s.good, {
+      fetch: async (input, init) => {
+        const res = await s[s.at].fetch(input, init);
+        if (!isAppend(input) || body) return res;
+        // Restored to just after the edit, whose answer is lost.
+        body = String(init?.body);
+        for (const b of [{ op: crypto.randomUUID(), data: btoa("1") }, JSON.parse(body)])
+          await s.other.fetch(input, {
+            method: "POST",
+            body: JSON.stringify({ ...b, logId: undefined }),
+          });
+        s.at = "other";
+        throw new TypeError("lost");
+      },
+    }).doc(DOC);
+    peerEdit(s.good, "1");
+    await a.load();
+    const saved = a.append(enc("mine"));
+    await pass(10_000);
+    expect(await saved).toEqual({ seq: 2 });
+    expect(a.unsaved).toEqual({ count: 0, reason: null });
+    expect(log(s.other)?.seq).toBe(2);
+    a.close();
+  });
+
+  test("readFrom() gives nothing of another log", async () => {
+    const s = switched();
+    peerEdit(s.good, "1");
+    const a = s.ws.doc(DOC);
+    await a.load();
+    peerEdit(s.other, "other");
+    s.at = "other";
+    await expect(a.readFrom(0)).rejects.toMatchObject({ code: "doc_log_replaced" });
+    a.close();
+  });
+
+  test.each([
+    ["the log it loads", 2],
+    ["one that is still empty then", 0],
+  ])("an edit stored in another log before load() hides no update of %s", async (_name, rows) => {
+    jest.useFakeTimers();
+    const s = switched();
+    for (let i = 1; i <= rows; i++) peerEdit(s.good, `${i}`);
+    const a = client(s.good, {
+      fetch: async (input, init) => {
+        if (isAppend(input)) return s.other.fetch(input, init);
+        await new Promise((r) => setTimeout(r, 500));
+        return s.good.fetch(input, init);
+      },
+    }).doc(DOC);
+    for (let i = 0; i < rows; i++) peerEdit(s.other, "x");
+    const loaded = a.load();
+    const saved = a.append(enc("mine"));
+    await pass(1_000);
+    expect(await saved).toEqual({ seq: rows + 1 });
+    expect((await loaded).seq).toBe(rows);
+    const got: string[] = [];
+    a.onUpdate((data) => got.push(dec(data)));
+    peerEdit(s.good, "next");
+    await pass(5_000);
+    expect(got.filter((text) => text)).toEqual(["next"]);
+    a.close();
+  });
+
+  test("without load() there is no log to hold an edit for", async () => {
+    jest.useFakeTimers();
+    const s = switched();
+    const a = s.ws.doc(DOC);
+    const first = a.append(enc("1"));
+    await pass(100);
+    expect(await first).toEqual({ seq: 1 });
+    s.at = "other";
+    const second = a.append(enc("2"));
+    await pass(5_000);
+    expect(log(s.other)?.seq).toBe(1);
+    expect(await second).toEqual({ seq: 1 });
+    a.close();
+  });
+
+  test("an edit stored while load() reads the still empty log is not given back as new", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    server.refuseSockets(true);
+    const a = client(server, {
+      fetch: async (input, init) => {
+        const res = await server.fetch(input, init);
+        await new Promise((r) => setTimeout(r, isAppend(input) ? 100 : 500));
+        return res;
+      },
+    }).doc(DOC);
+    const got: string[] = [];
+    a.onUpdate((data) => got.push(dec(data)));
+    const loaded = a.load();
+    const saved = a.append(enc("mine"));
+    await pass(1_000);
+    expect(await saved).toEqual({ seq: 1 });
+    expect((await loaded).seq).toBe(0);
+    peerEdit(server, "theirs");
+    await pass(5_000);
+    expect(got).toEqual(["theirs"]);
+    a.close();
+  });
+
+  test("a late answer about the old log's snapshot says nothing about the new log", async () => {
+    jest.useFakeTimers();
+    const s = switched();
+    for (const text of ["1", "2", "3"]) peerEdit(s.good, text);
+    peerEdit(s.other, "other");
+    const a = client(s.good, {
+      fetch: async (input, init) => {
+        const res = await s[s.at].fetch(input, init);
+        if (String(input).endsWith("/snapshot")) await new Promise((r) => setTimeout(r, 9_000));
+        return res;
+      },
+    }).doc(DOC);
+    await a.load();
+    const stored = a.snapshot(enc("123"), 3);
+    await pass(100);
+    s.at = "other";
+    await pass(10_000);
+    await stored;
+    expect(a.seq).toBe(1);
+    expect(a.snapshotSeq).toBe(0);
+    a.close();
+  });
+
+  test("a hidden page with a held edit still finds its log again", async () => {
+    jest.useFakeTimers();
+    const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    (globalThis as { document?: unknown }).document = page;
+    try {
+      const s = switched();
+      peerEdit(s.good, "1");
+      const a = s.ws.doc(DOC);
+      await a.load();
+      s.at = "other";
+      const saved = a.append(enc("mine"));
+      await pass(4_000);
+      page.visibilityState = "hidden";
+      s.at = "good";
+      await pass(20_000);
+      expect(log(s.good)?.seq).toBe(2);
+      expect(await saved).toEqual({ seq: 2 });
+      a.close();
+    } finally {
+      // biome-ignore lint/performance/noDelete: `typeof document` must be "undefined" again
+      delete (globalThis as { document?: unknown }).document;
+    }
   });
 
   test("the first retry after an outage reads before it writes", async () => {
@@ -747,7 +981,7 @@ describe("sdk.sync doc: a server that lost its place", () => {
     await until(() => a.unsaved.reason !== null);
     s.at = "other";
     dispatchEvent(new Event("online")); // retries at once, before any poll
-    await until(() => a.unsaved.reason === "doc_behind");
+    await until(() => a.unsaved.reason === "doc_log_replaced");
     expect(log(s.other)).toBeNull();
     s.good.setOffline(false);
     s.at = "good";
@@ -756,7 +990,7 @@ describe("sdk.sync doc: a server that lost its place", () => {
     a.close();
   });
 
-  test("the first edit after an outage is not sent before a read has worked", async () => {
+  test("the first edit after an outage does not land in another log", async () => {
     jest.useFakeTimers();
     const s = switched();
     peerEdit(s.good, "1");
@@ -768,7 +1002,7 @@ describe("sdk.sync doc: a server that lost its place", () => {
     const saved = a.append(enc("mine"));
     await pass(20_000);
     expect(log(s.other)).toBeNull();
-    expect(a.unsaved).toEqual({ count: 1, reason: "doc_behind" });
+    expect(a.unsaved).toEqual({ count: 1, reason: "doc_log_replaced" });
     s.good.setOffline(false);
     s.at = "good";
     await pass(20_000);
@@ -797,7 +1031,7 @@ describe("sdk.sync doc: a server that lost its place", () => {
     a.close();
   });
 
-  test("a retry waits while the read before it fails", async () => {
+  test("a retry whose read fails is refused by a server with another log", async () => {
     jest.useFakeTimers();
     const [good, other] = [new FakeSyncServer(), new FakeSyncServer()];
     good.refuseSockets(true);
@@ -814,7 +1048,7 @@ describe("sdk.sync doc: a server that lost its place", () => {
     down = true;
     await pass(60_000);
     expect(log(other)).toBeNull();
-    expect(a.unsaved).toEqual({ count: 1, reason: "unavailable" });
+    expect(a.unsaved).toEqual({ count: 1, reason: "doc_log_replaced" });
     good.setOffline(false);
     down = false;
     await pass(20_000);
@@ -840,8 +1074,7 @@ describe("sdk.sync doc: a server that lost its place", () => {
     const a = ws.doc(DOC);
     await a.load();
     s.at = "other";
-    await pass(4_000); // a poll sees the empty log
-    const saved = a.append(enc("mine")); // without a condition of its own
+    const saved = a.append(enc("mine"));
     await pass(100);
     s.at = "good"; // the next poll finds it before the 409 is here
     await pass(20_000);
@@ -850,7 +1083,7 @@ describe("sdk.sync doc: a server that lost its place", () => {
     a.close();
   });
 
-  test("nothing counts as saved while the head is below what we saw, and reads stay small", async () => {
+  test("another log is read whole once, not with every poll", async () => {
     jest.useFakeTimers();
     const s = switched();
     for (const text of ["1", "2", "3"]) peerEdit(s.good, text);
@@ -867,72 +1100,154 @@ describe("sdk.sync doc: a server that lost its place", () => {
     s.at = "other";
     whole = 0;
     await pass(60_000);
-    expect(a.unsaved).toEqual({ count: 0, reason: "doc_behind" });
-    expect(whole).toBe(0);
-    s.at = "good";
-    await pass(4_000);
-    expect(a.unsaved).toEqual({ count: 0, reason: null });
+    expect(a.seq).toBe(1);
     expect(whole).toBe(1);
+    s.at = "good";
+    await pass(60_000);
+    expect(a.seq).toBe(3);
+    expect(a.unsaved).toEqual({ count: 0, reason: null });
+    expect(whole).toBe(2);
     a.close();
   });
 
-  test("a try that reached the wrong server is not taken for saved, whoever reports it", async () => {
+  test("a try that reaches the wrong server is not stored there", async () => {
     jest.useFakeTimers();
     const s = switched();
     for (const text of ["1", "2", "3"]) peerEdit(s.good, text);
     const a = s.ws.doc(DOC);
     await a.load();
     s.at = "other"; // nothing has failed yet, so the edit goes out
-    s.other.loseNextAnswer();
     const saved = a.append(enc("mine"));
     await pass(30_000);
-    expect(log(s.other)?.seq).toBe(1); // below what we saw: this can't be our log
-    expect(a.unsaved).toEqual({ count: 1, reason: "doc_behind" });
+    expect(log(s.other)).toBeNull();
+    expect(a.unsaved).toEqual({ count: 1, reason: "doc_log_replaced" });
     s.at = "good";
     await pass(20_000);
     expect(await saved).toEqual({ seq: 4 });
     a.close();
   });
 
-  test("the same when the wrong log stays: the edit settles once that log is taken over", async () => {
+  test("when the new log stays, close() hands the held edits back, and new handles go on", async () => {
     jest.useFakeTimers();
     const s = switched();
     for (const text of ["1", "2", "3"]) peerEdit(s.good, text);
     const a = s.ws.doc(DOC);
     await a.load();
+    const got: string[] = [];
+    a.onUpdate((data) => got.push(dec(data)));
     s.at = "other";
-    const saved = a.append(enc("mine"));
+    const refused: unknown[] = [];
+    for (const text of ["mine", "later"])
+      a.append(enc(text)).catch((e) => refused.push([text, e.code]));
     await pass(10_000);
-    expect(a.unsaved.count).toBe(1);
     for (const text of ["x", "y", "z"]) peerEdit(s.other, text);
     await pass(20_000);
-    expect(await saved).toEqual({ seq: 1 });
+    expect(got).toEqual(["", "x", "y", "z"]);
+    expect(refused).toEqual([]);
+    expect(a.unsaved).toEqual({ count: 2, reason: "doc_log_replaced" });
+    a.close();
+    await pass(100);
+    expect(refused).toEqual([
+      ["mine", "doc_log_replaced"],
+      ["later", "doc_log_replaced"],
+    ]);
+    const b = s.ws.doc(DOC);
+    await b.load();
+    expect(await b.append(enc("mine again"))).toEqual({ seq: 4 });
+    b.close();
     expect(log(s.other)?.updates).toBe(4);
-    expect(a.unsaved).toEqual({ count: 0, reason: null });
+  });
+
+  test("an edit that finds its log replaced after close() is handed back too", async () => {
+    jest.useFakeTimers();
+    const s = switched();
+    peerEdit(s.good, "1");
+    const a = s.ws.doc(DOC);
+    await a.load();
+    s.good.setOffline(true);
+    let code = "";
+    a.append(enc("mine")).catch((e) => {
+      code = e.code;
+    });
+    a.close();
+    await pass(1_000);
+    s.at = "other";
+    await pass(20_000);
+    expect(code).toBe("doc_log_replaced");
+    expect(a.unsaved.count).toBe(0);
+    expect(log(s.other)).toBeNull();
+  });
+
+  test("an update of another log is not applied, nor one still waiting when the log is replaced", async () => {
+    jest.useFakeTimers();
+    const s = switched();
+    peerEdit(s.good, "1");
+    const logId = await logIdOf(s.good);
+    const a = client(s.good, {
+      webSocket: HandSocket as unknown as typeof WebSocket,
+      fetch: (input, init) => s[s.at].fetch(input, init),
+    }).doc(DOC);
+    await a.load();
+    await pass(100);
+    const frame = (logId: string | null, seq: number, text: string) =>
+      HandSocket.last.deliver({
+        type: "update",
+        logId,
+        seq,
+        op: crypto.randomUUID(),
+        data: btoa(text),
+      });
+    HandSocket.last.deliver({ type: "hello", clientId: "c1" });
+    await pass(100);
+    const got: string[] = [];
+    a.onUpdate((data) => got.push(dec(data)));
+    frame(crypto.randomUUID(), 2, "stray"); // the next seq, of some other log
+    await pass(1_000);
+    expect(got).toEqual([]);
+    expect(a.seq).toBe(1);
+
+    frame(logId, 3, "3"); // 2 never came
+    for (const n of [1, 2]) peerEdit(s.other, `other ${n}`);
+    s.at = "other";
+    await pass(1_000);
+    peerEdit(s.other, "other 3");
+    HandSocket.last.onclose?.({ code: 1006 }); // the next poll reads
+    await pass(4_000);
+    expect(got).toEqual(["", "other 1", "other 2", "other 3"]);
     a.close();
   });
 
-  test("a head below an update still waiting behind a gap is a lower head too", async () => {
+  test("a log replaced between two pages is read again from its start", async () => {
     jest.useFakeTimers();
-    const server = new FakeSyncServer();
-    peerEdit(server, "1");
-    const a = client(server, { webSocket: HandSocket as unknown as typeof WebSocket }).doc(DOC);
+    const s = switched();
+    const body = "x".repeat(250_000);
+    for (let i = 0; i < 20; i++) peerEdit(s.good, `old ${i}:${body}`);
+    for (let i = 0; i < 25; i++) peerEdit(s.other, `new ${i}:${body}`);
+    const a = client(s.good, {
+      fetch: async (input, init) => {
+        const res = await s[s.at].fetch(input, init);
+        s.at = "other";
+        return res;
+      },
+    }).doc(DOC);
+    const { updates } = await a.load();
+    expect(updates.map((u) => dec(u).split(":")[0])).toEqual(
+      [...Array(25).keys()].map((i) => `new ${i}`),
+    );
+    expect(a.seq).toBe(25);
+    a.close();
+  });
+
+  test("a snapshot of the old log does not replace the new one's updates", async () => {
+    jest.useFakeTimers();
+    const s = switched();
+    for (const text of ["1", "2", "3"]) peerEdit(s.good, text);
+    for (const text of ["a", "b", "c", "d"]) peerEdit(s.other, text);
+    const a = s.ws.doc(DOC);
     await a.load();
-    await pass(100);
-    HandSocket.last.deliver({ type: "hello", clientId: "c1" });
-    await pass(100);
-    // Stored at 3 before the restore, and 2 never came.
-    HandSocket.last.deliver({ type: "update", seq: 3, op: crypto.randomUUID(), data: btoa("3") });
-    peerEdit(server, "other 2");
-    await pass(1_000);
-    expect(a.unsaved.reason).toBe("doc_behind");
-    const got: string[] = [];
-    a.onUpdate((data) => got.push(dec(data)));
-    peerEdit(server, "other 3");
-    await pass(4_000);
-    HandSocket.last.onclose?.({ code: 1006 }); // the next poll reads
-    await pass(4_000);
-    expect(got).toEqual(["1", "other 2", "other 3"]);
+    s.at = "other";
+    await expect(a.snapshot(enc("123"), a.seq)).rejects.toMatchObject({ status: 409 });
+    expect(log(s.other)).toEqual({ seq: 4, snapshotSeq: 0, updates: 4 });
     a.close();
   });
 
@@ -947,10 +1262,10 @@ describe("sdk.sync doc: a server that lost its place", () => {
     s.at = "other";
     peerEdit(s.other, "new 1");
     await pass(4_000);
-    expect(got).toEqual([]);
+    expect(got).toEqual(["", "new 1"]);
     for (const n of [2, 3, 4]) peerEdit(s.other, `new ${n}`);
     await pass(4_000);
-    expect(got).toEqual(["new 1", "new 2", "new 3", "new 4"]);
+    expect(got).toEqual(["", "new 1", "new 2", "new 3", "new 4"]);
     expect(a.seq).toBe(4);
     expect(await a.append(enc("mine"))).toEqual({ seq: 5 });
     a.close();

@@ -201,8 +201,9 @@ export interface DocUpdateInfo {
   seq: number;
   snapshot: boolean;
   /**
-   * The server's head had been below a `seq` we saw, so its whole log is delivered
-   * again: it may be another one, or lack edits it once stored.
+   * The server has another log than before (a restored database, a record deleted and
+   * made again), delivered from its start. The first call has zero bytes at `seq` 0:
+   * drop everything received so far. The new log may lack edits the old one had stored.
    */
   replay: boolean;
 }

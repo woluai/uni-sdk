@@ -41,6 +41,13 @@ async function reopen(server: FakeSyncServer): Promise<string> {
 
 const BIG = "x".repeat(300 * 1024);
 
+/** An update by someone new that inserts `text`. */
+function updateOf(text: string): Uint8Array {
+  const y = new Y.Doc();
+  y.getText("t").insert(0, text);
+  return Y.encodeStateAsUpdate(y);
+}
+
 /** Shorten a pasted run so a failed comparison stays readable. */
 const short = (text: string) => text.replaceAll(BIG, "[BIG]");
 
@@ -103,6 +110,19 @@ describe("@unifiedai/sdk/yjs", () => {
     bb.unbind();
     da.close();
     db.close();
+  });
+
+  test("the one whose seed comes second opens without waiting for a retry", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    server.refuseSockets(true); // each connection would end the wait
+    const docs = [open(server), open(server)];
+    const seed = (y: Y.Doc) => y.getText("t").insert(0, "seed");
+    let opened = 0;
+    for (const d of docs) bindYDoc(d, new Y.Doc(), { seed }).then(() => opened++);
+    await pass(500);
+    expect(opened).toBe(2);
+    for (const d of docs) d.close();
   });
 
   test("pause holds remote updates; beforeRemote runs first", async () => {
@@ -484,7 +504,7 @@ describe("@unifiedai/sdk/yjs", () => {
     let failures = 0;
     const da = open(server);
     const db = open(server, async (input, init) => {
-      if (String(input).endsWith("?after=0") && db.seq === 1 && failures++ === 0)
+      if (String(input).endsWith("?after=1") && db.seq === 2 && failures++ === 0)
         return new Response("{}", { status: 503 });
       return server.fetch(input, init);
     });
@@ -492,12 +512,14 @@ describe("@unifiedai/sdk/yjs", () => {
     const ba = await bindYDoc(da, ya);
     const bb = await bindYDoc(db, yb, { compactEvery: 1 });
     await until(() => da.live && db.live);
+    ya.getText("t").insert(0, "first ");
+    await until(() => db.seq === 1);
     ya.getText("t").insert(0, BIG);
     await ba.flush();
     await until(() => failures === 1);
     yb.getText("t").insert(0, "peer"); // must not compact the paste away meanwhile
     await bb.flush();
-    await until(() => yb.getText("t").length > 4, 5000);
+    await until(() => yb.getText("t").length > 10, 5000);
     expect(short(yb.getText("t").toString())).toContain("[BIG]");
     expect(short(await reopen(server))).toBe(short(yb.getText("t").toString()));
     ba.unbind();
@@ -532,20 +554,23 @@ describe("@unifiedai/sdk/yjs", () => {
     da.close();
   }, 15_000);
 
-  test("a paste waits for a server that is behind, and lands in no other log", async () => {
-    const [server, empty] = [new FakeSyncServer(), new FakeSyncServer()];
+  test("a paste waits while the server has another document, and does not land in it", async () => {
+    const [server, other] = [new FakeSyncServer(), new FakeSyncServer()];
     server.refuseSockets(true);
+    other.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, updateOf("someone else's"));
     let current = server;
     const da = open(server, (input, init) => current.fetch(input, init));
     const ya = new Y.Doc();
     const ba = await bindYDoc(da, ya);
     ya.getText("t").insert(0, "before ");
     await ba.flush();
-    current = empty;
+    current = other;
     ya.getText("t").insert(7, BIG);
-    await expect(ba.flush(50)).rejects.toMatchObject({ code: "doc_behind" });
-    expect(empty.docLog("ws", DOC.ns, DOC.collection, DOC.id)).toBeNull();
+    await expect(ba.flush(50)).rejects.toMatchObject({ code: "doc_log_replaced" });
+    await until(() => da.unsaved.count === 0); // refused by the binding, not only by the server
+    expect(await reopen(other)).toBe("someone else's");
     current = server;
+    await until(() => ba.unsaved.reason === null, 5000);
     await ba.flush();
     expect(short(await reopen(server))).toBe("before [BIG]");
     ba.unbind();
@@ -596,7 +621,7 @@ describe("@unifiedai/sdk/yjs", () => {
     expect(da.unsaved.count).toBe(0);
   });
 
-  test("a marker read answered by a server that is behind does not lose the paste", async () => {
+  test("a marker read answered by another server does not lose the paste", async () => {
     jest.useFakeTimers();
     const [server, empty] = [new FakeSyncServer(), new FakeSyncServer()];
     let wrong = 0;
@@ -655,11 +680,11 @@ describe("@unifiedai/sdk/yjs", () => {
     bound.catch(() => {});
     await pass(500);
     expect(da.live).toBe(true);
-    const db = open(server); // its seed lands first, and A gets the marker over the socket
+    const db = open(server); // its seed lands first, and A hears of it over the socket
     const opened = bindYDoc(db, new Y.Doc(), { seed });
     await pass(8_000);
     const bb = await opened;
-    expect(da.seq).toBe(1);
+    expect(da.unsaved.count).toBe(1); // A's seed; it can't read B's yet
     da.close(); // the app gives up and shows the saved row itself
     seed(ya);
     down = false;
@@ -673,11 +698,252 @@ describe("@unifiedai/sdk/yjs", () => {
     db.close();
   });
 
+  test.each([
+    ["the same document", "same", "theirs"],
+    ["a different document", "different", "other"],
+    ["nothing", "empty", "theirs"],
+  ])("a log replaced by %s while the seed is unsent: opens, mixes nothing", async (_n, by, end) => {
+    jest.useFakeTimers();
+    const [server, next] = [new FakeSyncServer(), new FakeSyncServer()];
+    for (const s of [server, next]) s.refuseSockets(true);
+    let current = server;
+    let block = true;
+    const da = open(server, (input, init) =>
+      block && String(input).endsWith("/updates")
+        ? Promise.reject(new TypeError("no connection"))
+        : current.fetch(input, init),
+    );
+    const put = (s: FakeSyncServer, u: Uint8Array) =>
+      s.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, u);
+    const ya = new Y.Doc();
+    const errors: string[] = [];
+    let ba: Awaited<ReturnType<typeof bindYDoc>> | undefined;
+    bindYDoc(da, ya, {
+      seed: (s) => s.getText("t").insert(0, "seed"),
+      onError: (e) => errors.push((e as { code: string }).code),
+    }).then((b) => {
+      ba = b;
+    });
+    await pass(100);
+    const theirs = updateOf("theirs"); // someone else seeds first, and A hears of it
+    put(server, theirs);
+    await pass(4_000);
+    if (by === "same") put(next, theirs);
+    if (by === "different") put(next, updateOf("other"));
+    current = next;
+    await pass(4_000);
+    block = false;
+    await pass(30_000);
+    expect(ba?.unsaved.reason).toBe(by === "different" ? "doc_log_replaced" : null);
+    expect(errors).toEqual(by === "different" ? ["doc_log_replaced"] : []);
+    expect(ya.getText("t").toString()).toBe("theirs");
+    const y = new Y.Doc();
+    const reader = open(next);
+    const opened = bindYDoc(reader, y);
+    await pass(100);
+    (await opened).unbind();
+    expect(y.getText("t").toString()).toBe(end);
+    expect(next.docLog("ws", DOC.ns, DOC.collection, DOC.id)?.updates).toBe(1); // stored once
+    ba?.unbind();
+    for (const d of [da, reader]) d.close();
+  });
+
+  test("a seed stored by a wrong server is not mixed with the document read since", async () => {
+    jest.useFakeTimers();
+    const [server, other] = [new FakeSyncServer(), new FakeSyncServer()];
+    for (const s of [server, other]) s.refuseSockets(true);
+    let current = server;
+    let lost = false;
+    const da = open(server, async (input, init) => {
+      if (!String(input).endsWith("/updates") || lost) return current.fetch(input, init);
+      lost = true;
+      await other.fetch(input, init); // stored there, and the answer is lost
+      server.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, updateOf("theirs"));
+      throw new TypeError("lost");
+    });
+    const ya = new Y.Doc();
+    let ba: Awaited<ReturnType<typeof bindYDoc>> | undefined;
+    bindYDoc(da, ya, { seed: (s) => s.getText("t").insert(0, "seed") }).then((b) => {
+      ba = b;
+    });
+    await pass(100);
+    void da.catchUp(); // the right log, before the retry
+    await pass(100);
+    expect(ya.getText("t").toString()).toBe("theirs");
+    current = other;
+    await pass(20_000);
+    expect(ya.getText("t").toString()).toBe("theirs");
+    expect(ba?.unsaved.reason).toBe("doc_log_replaced");
+    expect(other.docLog("ws", DOC.ns, DOC.collection, DOC.id)?.seq).toBe(1);
+    ba?.unbind();
+    da.close();
+  });
+
+  test("a seed given up by close() does not go into the log that comes next", async () => {
+    jest.useFakeTimers();
+    const [server, empty] = [new FakeSyncServer(), new FakeSyncServer()];
+    server.refuseSockets(true);
+    let current = server;
+    const da = open(server, async (input, init) => {
+      if (current === server && String(input).endsWith("/updates")) throw new TypeError("lost");
+      return current.fetch(input, init);
+    });
+    const ya = new Y.Doc();
+    const bound = bindYDoc(da, ya, { seed: (s) => s.getText("t").insert(0, "seed") });
+    bound.catch(() => {});
+    await pass(100);
+    server.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, updateOf("theirs"));
+    await pass(4_000);
+    da.close();
+    current = empty;
+    await pass(30_000);
+    await expect(bound).rejects.toThrow();
+    expect(empty.docLog("ws", DOC.ns, DOC.collection, DOC.id)).toBeNull();
+    expect(ya.getText("t").toString()).toBe("theirs");
+  });
+
+  test("a peer's saved edit that only a paused editor still has is stored again", async () => {
+    const t = await replaced(5, [], 1000);
+    t.ba.pause();
+    t.server.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, updateOf("p"));
+    await pass(4_000);
+    t.swap();
+    await pass(20_000);
+    expect([...(await t.stored())].sort().join("")).toBe("12345p");
+    expect(t.ba.unsaved).toEqual({ count: 0, reason: null });
+    t.end();
+  });
+
+  test("a refusal is forgotten once a log has the edit", async () => {
+    jest.useFakeTimers();
+    const [server, other] = [new FakeSyncServer(), new FakeSyncServer()];
+    server.refuseSockets(true);
+    let current = server;
+    const da = open(server, async (input, init) =>
+      current === other && String(input).endsWith("/updates")
+        ? Response.json({ code: "plan_required" }, { status: 403 })
+        : current.fetch(input, init),
+    );
+    const ya = new Y.Doc();
+    const ba = await bindYDoc(da, ya);
+    ya.getText("t").insert(0, "one");
+    await pass(100);
+    current = other; // lacks it, and refuses it
+    await pass(10_000);
+    expect(ba.unsaved).toEqual({ count: 1, reason: "plan_required" });
+    current = server;
+    await pass(10_000);
+    expect(ba.unsaved).toEqual({ count: 0, reason: null });
+    await ba.flush();
+    ba.unbind();
+    da.close();
+  });
+
+  test("leaving while an empty new log refuses the document: the next save has all of it", async () => {
+    jest.useFakeTimers();
+    const [server, empty] = [new FakeSyncServer(), new FakeSyncServer()];
+    server.refuseSockets(true);
+    let refused = false;
+    let current = server;
+    const da = open(server, async (input, init) => {
+      if (current === server || refused || !String(input).endsWith("/updates"))
+        return current.fetch(input, init);
+      refused = true;
+      await new Promise((r) => setTimeout(r, 1_000));
+      return Response.json({ code: "forbidden" }, { status: 403 });
+    });
+    const ya = new Y.Doc();
+    const ba = await bindYDoc(da, ya);
+    ya.getText("t").insert(0, "one ");
+    await pass(100);
+    current = empty;
+    await pass(3_500);
+    expect(refused).toBe(true);
+    ya.getText("t").insert(4, "two");
+    ba.unbind();
+    da.close();
+    await pass(20_000);
+    const reader = open(empty);
+    const y = new Y.Doc();
+    const opened = bindYDoc(reader, y);
+    await pass(100);
+    (await opened).unbind();
+    reader.close();
+    expect(y.getText("t").toString()).toBe("one two");
+    expect(ba.unsaved).toEqual({ count: 0, reason: null });
+  });
+
+  test("an edit refused while leaving keeps the server's reason", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    server.refuseSockets(true);
+    const da = open(server, async (input, init) => {
+      if (!String(input).endsWith("/updates")) return server.fetch(input, init);
+      await new Promise((r) => setTimeout(r, 500));
+      return Response.json({ code: "forbidden" }, { status: 403 });
+    });
+    const ya = new Y.Doc();
+    const ba = await bindYDoc(da, ya);
+    ya.getText("t").insert(0, "1");
+    await pass(100);
+    const flushed = ba.flush();
+    flushed.catch(() => {});
+    ba.unbind();
+    da.close();
+    await pass(5_000);
+    await expect(flushed).rejects.toThrow();
+    expect(ba.unsaved).toEqual({ count: 1, reason: "forbidden" });
+  });
+
+  test("flush() waits for a replaced log to be read, and for what it lacks", async () => {
+    jest.useFakeTimers();
+    const [server, empty] = [new FakeSyncServer(), new FakeSyncServer()];
+    server.refuseSockets(true);
+    let current = server;
+    let reads = true;
+    const da = open(server, async (input, init) => {
+      const url = String(input);
+      if (!reads && url.includes("after=")) return new Response("{}", { status: 503 });
+      const res = await current.fetch(input, init);
+      // The compaction after the third edit is the first to meet the new log.
+      if (url.endsWith("/updates") && log(server) === 3) current = empty;
+      return res;
+    });
+    const log = (s: FakeSyncServer) => s.docLog("ws", DOC.ns, DOC.collection, DOC.id)?.seq ?? 0;
+    const ya = new Y.Doc();
+    const ba = await bindYDoc(da, ya, { compactEvery: 3 });
+    reads = false;
+    for (const c of "123") {
+      ya.getText("t").insert(0, c);
+      await pass(100);
+    }
+    expect(ba.unsaved).toEqual({ count: 0, reason: "doc_log_replaced" });
+    let first = "";
+    ba.flush().catch((e) => {
+      first = e.code;
+    });
+    await pass(16_000);
+    expect(first).toBe("doc_log_replaced");
+    let second = false;
+    ba.flush().then(() => {
+      second = true;
+    });
+    await pass(1_000);
+    expect(second).toBe(false);
+    reads = true;
+    await pass(5_000);
+    expect(second).toBe(true);
+    expect(log(empty)).toBe(1);
+    ba.unbind();
+    da.close();
+  });
+
   /**
    * A has saved "12345", then a server answers whose log holds only the first `kept`
    * edits and what C ("a" or "b" and so on, one row each) wrote after them.
    */
   async function replaced(kept: number, cEdits: string[], compactEvery: number) {
+    const errors: unknown[] = [];
     jest.useFakeTimers();
     const [server, other] = [new FakeSyncServer(), new FakeSyncServer()];
     server.refuseSockets(true);
@@ -685,7 +951,10 @@ describe("@unifiedai/sdk/yjs", () => {
     let current = server;
     const da = open(server, (input, init) => current.fetch(input, init));
     const ya = new Y.Doc();
-    const ba = await bindYDoc(da, ya, { compactEvery });
+    const ba = await bindYDoc(da, ya, {
+      compactEvery,
+      onError: (e) => errors.push((e as { code: string }).code),
+    });
     let n = 0;
     ya.on("update", (u: Uint8Array) => {
       if (n++ < kept) other.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, u);
@@ -705,22 +974,32 @@ describe("@unifiedai/sdk/yjs", () => {
       yc,
       ba,
       bc,
+      errors,
       type,
       swap: () => {
         current = other;
+      },
+      swapBack: () => {
+        current = server;
       },
       cTypes: async () => {
         for (const c of cEdits) await type(yc, c);
       },
       /** What someone opening the document on the new server reads. */
-      stored: async () => {
-        const doc = open(other);
+      stored: async (from = other) => {
+        const doc = open(from);
         const y = new Y.Doc();
         const b = bindYDoc(doc, y);
         await pass(100);
         (await b).unbind();
         doc.close();
         return y.getText("t").toString();
+      },
+      server,
+      other,
+      leave: () => {
+        ba.unbind();
+        da.close();
       },
       end: () => {
         ba.unbind();
@@ -731,7 +1010,7 @@ describe("@unifiedai/sdk/yjs", () => {
     };
   }
 
-  test("an edit held for a server that was behind is stored once", async () => {
+  test("an edit made while an empty server answered is stored once in its own log", async () => {
     jest.useFakeTimers();
     const [server, empty] = [new FakeSyncServer(), new FakeSyncServer()];
     server.refuseSockets(true);
@@ -753,12 +1032,11 @@ describe("@unifiedai/sdk/yjs", () => {
     da.close();
   });
 
-  test("no compaction while the log is not the one we knew: a peer's edits stay", async () => {
+  test("compacting a restored log keeps a peer's edits", async () => {
     const t = await replaced(3, ["x", "y"], 3);
     t.swap();
-    await pass(3_500); // A sees the lower head
-    expect(t.ba.unsaved).toEqual({ count: 0, reason: "doc_behind" });
-    await t.cTypes(); // the head is at A's seq again
+    await pass(3_500);
+    await t.cTypes();
     await t.type(t.ya, "6", 1_000);
     await pass(10_000);
     const text = await t.stored();
@@ -768,8 +1046,8 @@ describe("@unifiedai/sdk/yjs", () => {
     t.end();
   });
 
-  test("a log replaced unnoticed is found by its missing updates, before compacting", async () => {
-    const t = await replaced(0, ["a", "b", "c", "d", "e", "f", "g"], 3);
+  test("a restored log already past ours is merged, not taken for a continuation", async () => {
+    const t = await replaced(3, ["a", "b", "c", "d", "e", "f", "g"], 3);
     await t.cTypes();
     t.swap(); // already past A's seq at A's next read
     await pass(3_500);
@@ -778,10 +1056,181 @@ describe("@unifiedai/sdk/yjs", () => {
     expect([...text].sort().join("")).toBe("123456abcdefg");
     expect(t.ya.getText("t").toString()).toBe(text);
     expect(t.yc.getText("t").toString()).toBe(text);
+    expect(t.errors).toEqual([]);
     t.end();
   });
 
-  test("saved edits a restored server lost are stored again once its log is ours to write", async () => {
+  test("a different document under the same id is neither merged nor written", async () => {
+    const t = await replaced(0, ["a", "b", "c", "d", "e", "f", "g"], 3);
+    await t.cTypes();
+    t.swap();
+    await pass(3_500);
+    await t.type(t.ya, "6", 10_000);
+    await t.type(t.yc, "h", 4_000);
+    expect(await t.stored()).toBe("abcdefgh");
+    expect(t.yc.getText("t").toString()).toBe("abcdefgh");
+    expect(t.ya.getText("t").toString()).toBe("123456");
+    expect(t.ba.unsaved).toEqual({ count: 1, reason: "doc_log_replaced" });
+    expect(t.errors).toEqual(["doc_log_replaced"]);
+    await expect(t.ba.flush()).rejects.toMatchObject({ code: "doc_log_replaced" });
+
+    t.swapBack(); // it was only a wrong server
+    await pass(4_000);
+    expect(t.ba.unsaved).toEqual({ count: 0, reason: null });
+    expect(await t.stored(t.server)).toBe("123456");
+    t.swap();
+    t.leave();
+    await pass(20_000);
+    expect(await t.stored()).toBe("abcdefgh");
+    t.end();
+  });
+
+  test("a different document that turns out to share edits is merged after all", async () => {
+    const t = await replaced(0, ["a", "b"], 1000);
+    await t.cTypes();
+    t.swap();
+    await pass(3_500);
+    expect(t.ba.unsaved.reason).toBe("doc_log_replaced");
+    // Someone with A's document, who never knew the old log, stores it here; then C goes on.
+    const put = (u: Uint8Array) => t.other.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, u);
+    put(Y.encodeStateAsUpdate(t.ya));
+    await t.type(t.yc, "c", 10_000);
+    await t.type(t.ya, "6", 4_000);
+    const text = await t.stored();
+    expect([...text].sort().join("")).toBe("123456abc");
+    expect(t.ya.getText("t").toString()).toBe(text);
+    expect(t.yc.getText("t").toString()).toBe(text);
+    expect(t.ba.unsaved).toEqual({ count: 0, reason: null });
+    t.end();
+  });
+
+  test("a new seed of the same document counts as a different one: the text is not doubled", async () => {
+    const t = await replaced(0, [], 1000);
+    t.other.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, updateOf("12345"));
+    t.swap();
+    await pass(3_500);
+    await t.type(t.ya, "6", 10_000);
+    expect(t.ya.getText("t").toString()).toBe("123456");
+    expect(await t.stored()).toBe("12345");
+    expect(t.errors).toEqual(["doc_log_replaced"]);
+    t.end();
+  });
+
+  test("an empty new log gets the whole document, once, whoever is first", async () => {
+    jest.useFakeTimers();
+    const [server, empty] = [new FakeSyncServer(), new FakeSyncServer()];
+    for (const s of [server, empty]) s.refuseSockets(true);
+    let current = server;
+    const docs = [0, 1].map(() => open(server, (input, init) => current.fetch(input, init)));
+    const ys = [new Y.Doc(), new Y.Doc()] as const;
+    const opened = Promise.all(docs.map((d, i) => bindYDoc(d, ys[i] as Y.Doc)));
+    await pass(100);
+    const bindings = await opened;
+    ys[0].getText("t").insert(0, "saved ");
+    await pass(4_000);
+    current = empty;
+    ys[0].getText("t").insert(6, "A");
+    ys[1].getText("t").insert(6, "B");
+    await pass(30_000);
+    const texts = ys.map((y) => y.getText("t").toString());
+    expect([...(texts[0] as string)].sort().join("")).toBe([..."saved AB"].sort().join(""));
+    expect(texts[1]).toBe(texts[0] as string);
+    expect(bindings.map((b) => b.unsaved)).toEqual([
+      { count: 0, reason: null },
+      { count: 0, reason: null },
+    ]);
+    const reader = open(empty);
+    const y = new Y.Doc();
+    const b = bindYDoc(reader, y);
+    await pass(100);
+    (await b).unbind();
+    expect(y.getText("t").toString()).toBe(texts[0] as string);
+    for (const b of bindings) b.unbind();
+    for (const d of [...docs, reader]) d.close();
+  });
+
+  test("an empty new log that someone else fills first is not written", async () => {
+    jest.useFakeTimers();
+    const [server, empty] = [new FakeSyncServer(), new FakeSyncServer()];
+    server.refuseSockets(true);
+    let current = server;
+    const da = open(server, async (input, init) => {
+      if (current === empty && String(input).endsWith("/updates") && count() === 0)
+        empty.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, updateOf("theirs"));
+      return current.fetch(input, init);
+    });
+    const count = () => empty.docLog("ws", DOC.ns, DOC.collection, DOC.id)?.seq ?? 0;
+    const ya = new Y.Doc();
+    const ba = await bindYDoc(da, ya);
+    ya.getText("t").insert(0, "mine");
+    await pass(100);
+    current = empty;
+    await pass(20_000);
+    expect(count()).toBe(1);
+    expect(ya.getText("t").toString()).toBe("mine");
+    expect(ba.unsaved).toEqual({ count: 1, reason: "doc_log_replaced" });
+    ba.unbind();
+    da.close();
+  });
+
+  test("a paste is not built on what another server answered in between", async () => {
+    jest.useFakeTimers();
+    const [server, other] = [new FakeSyncServer(), new FakeSyncServer()];
+    server.refuseSockets(true);
+    other.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, updateOf("someone else's"));
+    let wrong = 0;
+    let pasted = false;
+    const da = open(server, (input, init) => {
+      // One read, the one the paste is built on, reaches the other server: also at seq 1.
+      const at = pasted && String(input).endsWith("after=0") && wrong++ === 0 ? other : server;
+      return at.fetch(input, init);
+    });
+    const ya = new Y.Doc();
+    const ba = await bindYDoc(da, ya);
+    ya.getText("t").insert(0, "before ");
+    await pass(100);
+    pasted = true;
+    ya.getText("t").insert(7, BIG);
+    await pass(20_000);
+    expect(wrong).toBeGreaterThan(0);
+    expect(ba.unsaved).toEqual({ count: 0, reason: null });
+    const reader = open(server);
+    const y = new Y.Doc();
+    const opened = bindYDoc(reader, y);
+    await pass(100);
+    (await opened).unbind();
+    expect(short(y.getText("t").toString())).toBe("before [BIG]");
+    ba.unbind();
+    for (const d of [da, reader]) d.close();
+  });
+
+  test("an edit left behind by unbind() and close() is merged into the restored log", async () => {
+    const t = await replaced(3, ["x"], 1000);
+    await t.cTypes();
+    t.server.setOffline(true);
+    await t.type(t.ya, "6", 1_000);
+    t.leave();
+    t.swap();
+    await pass(30_000);
+    expect([...(await t.stored())].sort().join("")).toBe("123456x");
+    t.end();
+  });
+
+  test("an edit left behind is not written into a different document", async () => {
+    const t = await replaced(0, ["x"], 1000);
+    await t.cTypes();
+    t.server.setOffline(true);
+    await t.type(t.ya, "6", 1_000);
+    t.leave();
+    t.swap();
+    await pass(30_000);
+    expect(await t.stored()).toBe("x");
+    expect(t.ba.unsaved).toEqual({ count: 1, reason: "doc_log_replaced" });
+    expect(t.errors).toEqual(["doc_log_replaced"]);
+    t.end();
+  });
+
+  test("saved edits a restored server lost are stored again", async () => {
     const t = await replaced(3, ["x", "y", "z"], 1000);
     t.swap();
     await pass(3_500);

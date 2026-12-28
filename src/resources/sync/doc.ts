@@ -4,7 +4,7 @@
 // Yjs via `@unifiedai/sdk/yjs`, or a strict op log with `expectSeq`).
 //
 // Incoming: remote updates reach `onUpdate` in seq order, exactly once per
-// session (one exception under "A server that is behind"). They arrive over the
+// session (until the log is replaced, see below). They arrive over the
 // document's live socket; what it missed is read over HTTP: on a gap, on each
 // (re)connect, with the renewal every 20 s, and every 3 s while there is no socket.
 //
@@ -13,13 +13,13 @@
 // safely. An edit leaves the queue when the answer, a broadcast or a read shows
 // its `op`, or when the server refuses it; an outage or a refused sign-in keeps it.
 //
-// A server that is behind: a head below a seq we have already seen (an empty or
-// restored database, a wrong deployment) never clears the queue or moves `seq`
-// back. Edits then go out only on condition that the log is at our seq, so they
-// can't land in the wrong log. Once the head is back the whole log is delivered
-// again (`replay`), in case it is not the one we knew. After any failed request
-// or dropped socket the next edit waits for a read that works: only a read shows
-// that the server is behind.
+// A replaced log: every log has a random `logId`, and another one means another log
+// (a restored database, a record deleted and made again, a wrong server). Every
+// write names the log we read, so the server refuses it in any other. The new log
+// is then read and delivered from its start (`replay`). An edit made for the old one
+// is stored as a whole state if it has an `orState` that can merge it. Without one
+// only the app can tell what it is worth in the new log: it is held until its own log
+// is back or `close()` hands it back. Edits made after the replay go into the new log.
 import { base64ToBytes, bytesToBase64 } from "../../core/_internal/base64";
 import type { Core, RequestOptions } from "../../core/core";
 import { emit } from "./emit";
@@ -40,6 +40,8 @@ const MAX_PRESENCE_CHARS = 4096;
 const MAX_UPDATE_BYTES = 256 * 1024;
 
 interface ReadResponse {
+  /** null for a document never written: it has no log yet. */
+  logId: string | null;
   seq: number;
   snapshotSeq?: number;
   snapshot?: string | null;
@@ -51,8 +53,9 @@ interface ReadResponse {
   live?: boolean;
 }
 
-/** Every page of a read, joined. */
+/** Every page of a read, joined. All of one log. */
 interface Read {
+  logId: string | null;
   seq: number;
   /** What `snapshot` covers; 0 without one. */
   snapshotSeq: number;
@@ -64,15 +67,20 @@ interface Read {
 export interface WholeState {
   /** Stored in the update's place; a peer that gets it reads the snapshot (`readFrom(seq - 1)`). */
   marker: Uint8Array;
-  /** The state to store: everything in `log` plus the update. */
-  state: (log: SyncDocLoad) => Uint8Array;
+  /**
+   * The state to store: everything in `log` plus the update. `replaced`: `log` is not
+   * the one the update was made for. Throw to have `append()` reject with that error.
+   */
+  state: (log: SyncDocLoad, replaced: boolean) => Uint8Array;
 }
 
 interface Pending {
   body: { op: string; data: string; expectSeq?: number; snapshot?: string };
   orState: WholeState | undefined;
-  /** `SyncDoc.seen` when it was made: our log can only store it at a later seq. */
-  after: number;
+  /** The log it was made for, if that was replaced since. null: the one we have now. */
+  madeFor: string | null;
+  /** The log was replaced since it was made. */
+  replaced: boolean;
   /** Before the next try, replace `body` with one made by `orState`. */
   rebuild: boolean;
   resolve: (r: { seq: number }) => void;
@@ -92,8 +100,9 @@ function codeOf(e: HttpError): string {
 /** Ends the request of an edit that something else showed stored: not a failure. */
 const STORED = new Error("already stored");
 
-const serverBehind = () =>
-  Object.assign(new Error("the server is behind"), { code: "doc_seq_conflict" });
+const LOG_REPLACED = "doc_log_replaced";
+const logReplaced = () =>
+  Object.assign(new Error("the document's log was replaced"), { code: LOG_REPLACED });
 
 /** The server will never take this edit. Sign-in, rate limits, outages and lost requests pass. */
 function isRefusal({ status }: HttpError): boolean {
@@ -109,7 +118,7 @@ function decodeRead(res: Read): SyncDocLoad {
 }
 
 export class SyncDoc {
-  /** Highest seq delivered (or loaded) without a gap. Never goes down. */
+  /** Highest seq delivered (or loaded) without a gap. Goes down only when the log is replaced. */
   seq = 0;
   /** The server's snapshot covers every update through this seq, as far as we know. */
   snapshotSeq = 0;
@@ -117,6 +126,10 @@ export class SyncDoc {
   /** `close()` was called. */
   closed = false;
   private loaded = false;
+  /** The log everything here is about. null until there is one: then `seq` is 0. */
+  private logId: string | null = null;
+  /** Something showed that the server has another log, and it is not read yet. */
+  private stale = false;
   /** seq → bytes, or null for our own stored update (already applied locally). */
   private readonly ahead = new Map<number, Uint8Array | null>();
   private readonly pending: Pending[] = [];
@@ -124,10 +137,6 @@ export class SyncDoc {
   private pumping = false;
   /** Ends the wait between two tries. */
   private wake: (() => void) | null = null;
-  /** The server's head was below `seen`, and the log has not been replayed since. */
-  private behind = false;
-  /** What last failed (a request, the socket), until a read that started later works. */
-  private doubt: { error: unknown } | null = null;
   /** The last read of what's new timed out, so the next one gets longer. */
   private slow = false;
   private readonly updateListeners = new Set<(data: Uint8Array, info: DocUpdateInfo) => void>();
@@ -177,11 +186,14 @@ export class SyncDoc {
     // Whoever closed it has moved on, and must not get the content late.
     if (this.closed) throw new Error("SyncDoc is closed");
     this.seq = Math.max(this.seq, res.seq);
+    if (res.logId && res.logId !== this.logId) this.ahead.clear();
+    // null: the read was before our first edit was stored, or the next one shows otherwise.
+    this.logId = res.logId ?? this.logId;
     this.loaded = true;
     // Not now: the caller must have the content before the updates that follow it.
     setTimeout(() => this.arrived(), 0);
     this.scheduleReads();
-    // The socket opened during the read: an update stored between the two is in neither.
+    // The socket opened, or an update arrived, during the read: it may not have it.
     if (this.readWanted) void this.catchUp();
     return decodeRead(res);
   }
@@ -193,6 +205,10 @@ export class SyncDoc {
    */
   async readFrom(after = 0): Promise<SyncDocLoad> {
     const res = await this.read(after);
+    if (!this.isOurs(res.logId)) {
+      void this.catchUp();
+      throw logReplaced();
+    }
     this.drain();
     return decodeRead(res);
   }
@@ -210,10 +226,15 @@ export class SyncDoc {
    * `expectSeq` makes it conditional on the log still being at that seq
    * (0 = only into an empty log); a mismatch rejects with `doc_seq_conflict`.
    * `snapshot` (needs `expectSeq`) is the whole state including this update,
-   * stored in the same step.
-   * `orState` (not with those two) is for an update over 256 KiB, or a full log:
-   * the log is read to its head and `state(log)` stored, on condition that nobody
-   * wrote in between; else it is read and built again, as often as it takes.
+   * stored in the same step; past an empty log only after `load()`. Like `snapshot()`,
+   * build it and pass it in one step.
+   * `orState` is for an update over 256 KiB, a full or replaced log, or an `expectSeq`
+   * that didn't match: the log is read to its head and `state(log)` stored, on condition
+   * that nobody wrote in between; else it is read and built again, as often as it takes.
+   * Without it, an edit made for a log that was
+   * replaced is held while `onUpdate` gives the new content (`replay`). It is sent if
+   * its own log comes back, and rejects with `doc_log_replaced` on `close()`. An edit
+   * made after the replay is for the new log, and is sent there.
    */
   append(
     data: Uint8Array,
@@ -229,37 +250,47 @@ export class SyncDoc {
         ...(opts.expectSeq !== undefined ? { expectSeq: opts.expectSeq } : {}),
         ...(opts.snapshot ? { snapshot: bytesToBase64(opts.snapshot) } : {}),
       };
-      const after = this.seen;
-      this.pending.push({ body, orState, after, rebuild, resolve, reject, abort: null });
+      const how = { orState, madeFor: null, replaced: false, rebuild };
+      this.pending.push({ body, ...how, resolve, reject, abort: null });
       void this.pump();
     });
-  }
-
-  /** The highest seq the server has shown us, delivered or not. */
-  private get seen(): number {
-    return Math.max(this.seq, ...this.ahead.keys());
   }
 
   /**
    * Edits not known to be stored yet, and why the last try failed (`null` while
    * none has): a server code, `sign_in_again`, `timeout`, `network_error`, or
-   * `doc_behind` when the server's log is older than what we have seen. That one is
-   * also given with `count` 0: edits it had stored may be gone. So everything is saved
-   * only when `count` is 0 and `reason` null. A refused edit is not counted:
-   * `append()` gave it back.
+   * `doc_log_replaced`: they are held (see `append()`), or the new log is not read
+   * yet, which is also said with `count` 0. So everything is saved only when `count`
+   * is 0 and `reason` null. A refused edit is not counted: `append()` gave it back.
    */
   get unsaved(): { count: number; reason: string | null } {
-    const reason = this.pending.length ? this.reason : null;
-    return { count: this.pending.length, reason: reason ?? (this.behind ? "doc_behind" : null) };
+    const count = this.pending.length;
+    if (this.stale || this.held) return { count, reason: LOG_REPLACED };
+    return { count, reason: count ? this.reason : null };
   }
 
-  /** Store a state covering every update through `seq`; the server drops those updates. */
+  private get held(): boolean {
+    return this.pending.some((p) => this.isHeld(p));
+  }
+
+  /** It can't be sent: it was made for another log, and has no `orState` to merge it. */
+  private isHeld({ orState, madeFor }: Pending): boolean {
+    return !orState && madeFor !== null && madeFor !== this.logId;
+  }
+
+  /**
+   * Store a state covering every update through `seq`; the server drops those updates.
+   * Build `state` and call this in one step, with nothing awaited in between: after a
+   * replay (`onUpdate`) a state of the old log would replace the new log's updates.
+   */
   async snapshot(state: Uint8Array, seq: number): Promise<void> {
+    const { logId } = this;
     const res = await this.post<{ snapshotSeq: number }>("/snapshot", {
       data: bytesToBase64(state),
       seq,
     });
-    this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
+    // Not if the log was replaced meanwhile: this says nothing about the new one.
+    if (logId === this.logId) this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
   }
 
   /**
@@ -289,7 +320,10 @@ export class SyncDoc {
     return this.socket.connected;
   }
 
-  /** Leave the document at once. Edits still unsaved keep being sent in the background. */
+  /**
+   * Leave the document at once. Edits still unsaved keep being sent in the background;
+   * those held for a replaced log reject with `doc_log_replaced`.
+   */
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -299,6 +333,7 @@ export class SyncDoc {
     if (this.gapTimer) clearTimeout(this.gapTimer);
     this.scheduleReads();
     this.updateListeners.clear();
+    this.handBack();
     this.onClose();
   }
 
@@ -306,6 +341,8 @@ export class SyncDoc {
 
   private onFrame(frame: LiveFrame): void {
     if (frame.type === "update") {
+      // Of another log, or the first of ours. Only a read tells which one the server has now.
+      if (frame.logId !== this.logId) return void this.catchUp();
       const seq = Number(frame.seq);
       this.settle(frame.op, seq);
       if (seq > this.seq && !this.ahead.has(seq))
@@ -325,12 +362,9 @@ export class SyncDoc {
       if (this.myPresence !== null) this.socket.send({ type: "presence", state: this.myPresence });
       void this.catchUp();
       this.wake?.();
-    } else {
-      this.doubt = { error: new Error("the live socket dropped") };
-      if (this.peers.size) {
-        this.peers.clear();
-        this.emitPresence();
-      }
+    } else if (this.peers.size) {
+      this.peers.clear();
+      this.emitPresence();
     }
     this.scheduleReads();
   }
@@ -374,28 +408,60 @@ export class SyncDoc {
         this.readWanted = false;
         const clientId = this.renewWanted ? this.socket.clientId : null;
         this.renewWanted = false;
-        const from = this.seq;
-        let known = this.seen;
+        const { logId } = this;
         try {
-          let res = await this.read(from, clientId);
+          const res = await this.read(this.seq, clientId);
           this.slow = false;
-          const replay = this.behind;
-          if (replay && res.seq >= known) {
-            known = this.seen;
-            res = await this.read(0);
+          const replay = res.logId !== this.logId;
+          if (replay && this.logId !== logId) {
+            // An append had us learn our log meanwhile, and this read may be from before it.
+            this.readWanted = true;
+            continue;
           }
-          if (res.seq < known) continue; // `read()` noted it
-          this.behind = false;
-          if (replay) for (const p of this.pending) p.after = 0; // this is our log from now on
+          if (replay) this.adopt(res);
+          this.stale = false;
           this.deliver(res, replay);
+          void this.pump(); // edits held until now may be for this log
         } catch (err) {
           // The next poll, renewal or reconnect tries again.
-          this.doubt = { error: err };
           this.slow = !this.slow && codeOf(err as HttpError) === "timeout";
         }
       }
     } finally {
       this.catchingUp = null;
+    }
+  }
+
+  /** Whether `logId` is the log we know. The first one there is becomes it. */
+  private isOurs(logId: string | null): boolean {
+    if (!this.loaded) return true;
+    this.logId ??= logId;
+    return logId === this.logId;
+  }
+
+  /** The server has another log than ours, and `res` is all of it: that one is ours from now on. */
+  private adopt(res: Read): void {
+    for (const p of this.pending) p.madeFor ??= this.logId;
+    this.logId = res.logId;
+    this.seq = 0;
+    this.snapshotSeq = 0;
+    this.ahead.clear();
+    for (const u of res.updates) if (u.op) this.settle(u.op, u.seq);
+    for (const p of this.pending) {
+      p.rebuild = p.replaced = !!p.orState;
+      p.abort?.abort(logReplaced());
+    }
+    this.handBack();
+    this.wake?.();
+    this.emitUpdate(new Uint8Array(), { seq: 0, snapshot: true, replay: true });
+  }
+
+  /** Once closed, nobody waits for the old log to come back. */
+  private handBack(): void {
+    if (!this.closed || !this.held) return;
+    for (const p of this.pending.splice(0)) {
+      if (this.isHeld(p)) p.reject(logReplaced());
+      else this.pending.push(p);
     }
   }
 
@@ -417,14 +483,17 @@ export class SyncDoc {
     this.drain();
   }
 
-  /** Poll while there is no socket, renew while there is one; neither while the page is hidden. */
+  /**
+   * Poll while there is no socket, renew while there is one. Neither while the page is
+   * hidden, unless edits are held: only a read shows that their log is back.
+   */
   private scheduleReads(): void {
     if (this.readTimer) clearInterval(this.readTimer);
     this.readTimer = null;
     if (!this.loaded || this.closed) return;
     this.readTimer = setInterval(
       () => {
-        if (!pageHidden()) this.refresh();
+        if (!pageHidden() || this.held) this.refresh();
       },
       this.live ? RENEW_MS : POLL_MS,
     );
@@ -442,10 +511,6 @@ export class SyncDoc {
     const i = this.pending.findIndex((p) => p.body.op === op);
     if (i < 0) return;
     const p = this.pending[i] as Pending;
-    if (seq <= p.after) {
-      this.behind = true; // stored, but in another log than ours
-      return;
-    }
     this.pending.splice(i, 1);
     if (seq > this.seq) this.ahead.set(seq, null);
     if (p.body.snapshot) this.snapshotSeq = Math.max(this.snapshotSeq, seq);
@@ -454,13 +519,15 @@ export class SyncDoc {
     this.wake?.();
   }
 
-  /** Send the queue, one edit at a time, until it is empty. */
+  /** Send the queue, one edit at a time, until nothing is left but held edits. */
   private async pump(): Promise<void> {
     if (this.pumping) return;
     this.pumping = true;
     let tries = 0;
+    /** The last edit that was sent back to be built again. */
+    let redone: Pending | null = null;
     for (;;) {
-      const p = this.pending[0];
+      const p = this.pending.find((p) => !this.isHeld(p));
       if (!p) break;
       try {
         await this.trySend(p, tries > 0);
@@ -468,20 +535,22 @@ export class SyncDoc {
       } catch (err) {
         const e = err as HttpError;
         const code = codeOf(e);
-        const conflict = code === "doc_seq_conflict";
-        // Without an `expectSeq` of its own, the condition was ours, for a server that was behind.
-        const waits = conflict && (this.behind || p.body.expectSeq === undefined);
-        // A state that no longer covers the log, or a log with no room for the update.
-        const redo = p.orState && (code === "doc_log_full" || (conflict && p.body.snapshot));
+        // The log has no room for the update, or is not at the seq it was made for.
+        const redo = p.orState && (code === "doc_log_full" || code === "doc_seq_conflict");
         if (redo) p.rebuild = true;
-        if (this.pending[0] !== p) {
-          tries = 0; // a broadcast or a read showed it stored
-        } else if (isRefusal(e) && !waits && !redo) {
-          this.pending.shift();
+        if (!this.pending.includes(p) || this.isHeld(p)) {
+          // A broadcast or a read showed it stored, the caller has it back, or it must wait.
+          tries = 0;
+        } else if (redo && redone !== p) {
+          redone = p;
+          tries = 1; // the server is there again: no need to wait
+          continue;
+        } else if (isRefusal(e) && !redo && code !== LOG_REPLACED) {
+          this.drop(p);
           p.reject(Object.assign(new Error(e.message), { code, status: e.status, cause: err }));
           continue;
         } else {
-          this.reason = waits ? "doc_behind" : e.status === 401 ? "sign_in_again" : code;
+          this.reason = e.status === 401 ? "sign_in_again" : code;
           await this.wait(retryDelay(++tries, RETRY_MAX_MS));
           continue;
         }
@@ -492,38 +561,47 @@ export class SyncDoc {
     this.pumping = false;
   }
 
+  private drop(p: Pending): void {
+    this.pending.splice(this.pending.indexOf(p), 1);
+  }
+
   private async trySend(p: Pending, again: boolean): Promise<void> {
-    if (again || this.doubt) {
-      // Read first: a lost try may have been stored, and a server back from an
-      // outage may be behind.
-      await (this.loaded ? this.catchUp() : this.read(0));
-      if (this.doubt) throw this.doubt.error;
-      if (this.pending[0] !== p) return; // the read showed it stored
+    if (again) {
+      // The try before may have been stored, or the log replaced.
+      await this.catchUp();
+      if (!this.pending.includes(p)) return;
     }
+    if (this.stale || this.isHeld(p)) throw logReplaced();
     if (p.rebuild && p.orState) {
-      const known = this.seen;
-      const log = await this.readFrom(0);
-      if (log.seq < known) throw serverBehind();
+      const log = await this.read(0);
+      if (!this.pending.includes(p)) return;
+      if (!this.isOurs(log.logId)) throw logReplaced();
+      let state: Uint8Array;
+      try {
+        state = p.orState.state(decodeRead(log), p.replaced);
+      } catch (err) {
+        this.drop(p);
+        return p.reject(err);
+      }
       p.body = {
         op: crypto.randomUUID(),
         data: bytesToBase64(p.orState.marker),
         expectSeq: log.seq,
-        snapshot: bytesToBase64(p.orState.state(log)),
+        snapshot: bytesToBase64(state),
       };
       p.rebuild = false;
     }
     p.abort = new AbortController();
-    let body = p.body;
-    if (this.behind) {
-      // Only into a log that is where we left it.
-      const { seen } = this;
-      if ((body.expectSeq ?? seen) !== seen) throw serverBehind();
-      body = { ...body, expectSeq: seen };
-    }
-    const res = await this.post<{ seq: number }>("/updates", body, p.abort);
+    const res = await this.post<{ logId: string; seq: number }>("/updates", p.body, p.abort);
     if (typeof res?.seq !== "number") throw new Error("the server's answer has no seq");
+    if (!this.loaded && res.logId !== this.logId) {
+      // Where our edits are, for load(): it may meet another log, with other rows there.
+      this.ahead.clear();
+      this.logId = res.logId;
+    }
+    // Sent before we knew of any log, and stored in one that has been replaced since.
+    if (!this.isOurs(res.logId)) throw logReplaced();
     this.settle(p.body.op, res.seq);
-    if (this.pending.includes(p)) throw serverBehind();
     this.arrived();
   }
 
@@ -545,14 +623,13 @@ export class SyncDoc {
   // ─── Requests ────────────────────────────────────────────────────────────────
 
   /**
-   * Read to the head, page by page, settling every edit of ours it shows, and
-   * noting whether the server is behind.
+   * Read to the head, page by page, settling every edit of ours it shows. When the
+   * server has another log than the one we know, that one is read, from its start.
    */
   private async read(after: number, clientId: string | null = null): Promise<Read> {
-    const out: Read = { seq: 0, snapshotSeq: 0, snapshot: null, updates: [] };
-    const { seen, doubt } = this;
+    const out: Read = { logId: this.logId, seq: 0, snapshotSeq: 0, snapshot: null, updates: [] };
     const long = this.slow || after === 0 || after < this.snapshotSeq;
-    const ms = long ? LONG_READ_TIMEOUT_MS : TIMEOUT_MS;
+    let ms = long ? LONG_READ_TIMEOUT_MS : TIMEOUT_MS;
     let compacted = 0;
     let from = after;
     for (let renew = clientId; ; renew = null) {
@@ -565,7 +642,18 @@ export class SyncDoc {
         : await this.request("", { method: "GET", query: { after: from } }, ms);
       if (renew && page.live === false) this.socket.drop(renew);
       else if (renew) this.socket.lasted();
-      for (const u of page.updates) if (u.op) this.settle(u.op, u.seq);
+      if (page.logId !== out.logId) {
+        const restart = out.logId !== null && from > 0;
+        Object.assign(out, { logId: page.logId, snapshotSeq: 0, snapshot: null, updates: [] });
+        if (restart) {
+          from = compacted = 0;
+          ms = LONG_READ_TIMEOUT_MS;
+          continue;
+        }
+      }
+      const ours = this.isOurs(page.logId);
+      if (!ours) this.stale = true;
+      else for (const u of page.updates) if (u.op) this.settle(u.op, u.seq);
       compacted = page.snapshotSeq ?? compacted;
       if (page.snapshot) {
         // On a later page: someone compacted meanwhile, and it covers the pages before.
@@ -580,18 +668,31 @@ export class SyncDoc {
       if (last <= from) throw new Error("the document read made no progress");
       from = last;
     }
-    this.snapshotSeq = Math.max(this.snapshotSeq, compacted);
-    if (out.seq < seen) this.behind = true;
-    if (this.doubt === doubt) this.doubt = null;
+    if (this.isOurs(out.logId)) this.snapshotSeq = Math.max(this.snapshotSeq, compacted);
     this.socket.allow();
     return out;
   }
 
-  private post<T>(suffix: string, body: object, abort?: AbortController): Promise<T> {
+  /** Store something in the log we know, and in no other. */
+  private async post<T>(suffix: string, body: object, abort?: AbortController): Promise<T> {
     // A whole state can take longer than 15 s to upload: allow for 50 KB/s.
     const { snapshot, data } = body as { snapshot?: string; data: string };
     const ms = TIMEOUT_MS + Math.max(0, (snapshot ?? data).length - 400_000) / 50;
-    return this.request<T>(suffix, { method: "POST", body }, ms, abort);
+    const log = this.loaded && this.logId ? { logId: this.logId } : {};
+    try {
+      return await this.request<T>(
+        suffix,
+        { method: "POST", body: { ...body, ...log } },
+        ms,
+        abort,
+      );
+    } catch (err) {
+      if ((err as HttpError).status === 409 && codeOf(err as HttpError) === LOG_REPLACED) {
+        this.stale = true;
+        void this.catchUp();
+      }
+      throw err;
+    }
   }
 
   /** One request, given up after `ms` even if the transport ignores the signal. */
@@ -602,23 +703,17 @@ export class SyncDoc {
     abort = new AbortController(),
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
-      const fail = (err: unknown) => {
-        if (err !== STORED) this.doubt = { error: err };
-        reject(err);
-      };
       const timer = setTimeout(() => {
         abort.abort(Object.assign(new Error("the request timed out"), { code: "timeout" }));
       }, ms);
-      abort.signal.addEventListener("abort", () => fail(abort.signal.reason), { once: true });
+      abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true });
       this.client
         .request<T>(`/api/v1${this.route}${suffix}`, {
           ...options,
           retry: false,
           signal: abort.signal,
         })
-        .then(resolve, (err) => {
-          if (!abort.signal.aborted) fail(err);
-        })
+        .then(resolve, reject)
         .finally(() => clearTimeout(timer));
     });
   }

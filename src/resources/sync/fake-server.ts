@@ -34,6 +34,8 @@ interface WorkspaceState {
 }
 
 interface DocLog {
+  /** New for every log: a record deleted and made again under its old id gets another one. */
+  logId: string;
   seq: number;
   snapshot: string | null;
   snapshotSeq: number;
@@ -278,7 +280,10 @@ export class FakeSyncServer {
   }
 
   /** To every socket on the document, the author's included. */
-  private publishDoc(room: string, update: { seq: number; op: string; data: string }): void {
+  private publishDoc(
+    room: string,
+    update: { logId: string; seq: number; op: string; data: string },
+  ): void {
     if (this.loseBroadcast) {
       this.loseBroadcast = false;
       return;
@@ -292,12 +297,15 @@ export class FakeSyncServer {
     workspaceId: string,
     ref: { ns: string; collection: string; id: string },
     body: Record<string, unknown>,
-  ): { seq: number } | { status: number; code: string } {
+  ):
+    | { logId: string; seq: number }
+    | { status: number; code: string; current?: { logId: string | null; seq: number } } {
     const { op, data, expectSeq } = body;
     const snapshot = body.snapshot === undefined ? undefined : String(body.snapshot);
     if (typeof op !== "string" || !UUID.test(op)) return { status: 400, code: "bad_request" };
     if (typeof data !== "string" || !data) return { status: 400, code: "doc_update_empty" };
-    if (snapshot !== undefined && typeof expectSeq !== "number")
+    // A snapshot replaces history, so it says whose; an empty log has none.
+    if (snapshot !== undefined && !(expectSeq === 0 || (Number(expectSeq) > 0 && body.logId)))
       return { status: 400, code: "bad_request" };
     if (b64Bytes(data) > MAX_DOC_UPDATE_BYTES) return { status: 413, code: "doc_update_too_large" };
     if (snapshot !== undefined && b64Bytes(snapshot) > MAX_DOC_SNAPSHOT_BYTES)
@@ -305,7 +313,10 @@ export class FakeSyncServer {
     const ws = this.ws(workspaceId);
     const key = pkOf(ref.ns, ref.collection, ref.id);
     if (ws.records.get(key)?.deleted) return { status: 410, code: "doc_deleted" };
+    const current = this.otherLog(ws.docs.get(key), body.logId);
+    if (current) return { status: 409, code: "doc_log_replaced", current };
     const log: DocLog = ws.docs.get(key) ?? {
+      logId: crypto.randomUUID(),
       seq: 0,
       snapshot: null,
       snapshotSeq: 0,
@@ -316,7 +327,7 @@ export class FakeSyncServer {
     const stored = log.ops.get(op);
     if (stored) {
       return stored.data === data && stored.snapshot === snapshot
-        ? { seq: stored.seq }
+        ? { logId: log.logId, seq: stored.seq }
         : { status: 409, code: "doc_op_reused" };
     }
     if (typeof expectSeq === "number" && expectSeq !== log.seq)
@@ -331,7 +342,16 @@ export class FakeSyncServer {
     log.updates.set(log.seq, { op, data });
     log.ops.set(op, { seq: log.seq, data, snapshot });
     if (snapshot !== undefined) this.docCompact(log, snapshot, log.seq);
-    return { seq: log.seq };
+    return { logId: log.logId, seq: log.seq };
+  }
+
+  /** Where the log is, when it is not the one the client names. Never written: no log, id null. */
+  private otherLog(
+    log: DocLog | undefined,
+    logId: unknown,
+  ): { logId: string | null; seq: number } | undefined {
+    const current = { logId: log?.logId ?? null, seq: log?.seq ?? 0 };
+    return logId == null || logId === current.logId ? undefined : current;
   }
 
   private docCompact(log: DocLog, snapshot: string, seq: number): void {
@@ -342,7 +362,7 @@ export class FakeSyncServer {
 
   /** One page of the log after `after`; `more` when it stops before the head. */
   private docRead(log: DocLog | undefined, after: number) {
-    if (!log) return { seq: 0, snapshotSeq: 0, updates: [], more: false };
+    if (!log) return { logId: null, seq: 0, snapshotSeq: 0, updates: [], more: false };
     const snapshot = after < log.snapshotSeq ? log.snapshot : null;
     let bytes = snapshot ? b64Bytes(snapshot) : 0;
     const updates: { seq: number; op: string; data: string }[] = [];
@@ -355,6 +375,7 @@ export class FakeSyncServer {
     }
     const more = seq < log.seq;
     return {
+      logId: log.logId,
       seq: more ? seq : log.seq,
       snapshotSeq: log.snapshotSeq,
       ...(snapshot ? { snapshot } : {}),
@@ -374,7 +395,7 @@ export class FakeSyncServer {
     const update = { op: crypto.randomUUID(), data: bytesToBase64(data) };
     const out = this.docAppend(workspaceId, { ns, collection, id }, update);
     if ("code" in out) throw new Error(out.code);
-    this.publishDoc(roomOf(workspaceId, ns, collection, id), { seq: out.seq, ...update });
+    this.publishDoc(roomOf(workspaceId, ns, collection, id), { ...out, ...update });
     return out.seq;
   }
 
@@ -418,8 +439,9 @@ export class FakeSyncServer {
         });
       }
       const out = this.docAppend(workspaceId, ref, body);
-      if ("code" in out) return errorResponse(out.status, out.code);
-      this.publishDoc(room, { seq: out.seq, op: String(body.op), data: String(body.data) });
+      if ("code" in out)
+        return jsonResponse(out.status, { code: out.code, message: out.code, ...out.current });
+      this.publishDoc(room, { ...out, op: String(body.op), data: String(body.data) });
       if (this.loseAnswer) {
         this.loseAnswer = false;
         throw new TypeError("connection lost before the answer");
@@ -431,7 +453,15 @@ export class FakeSyncServer {
       const seq = Number(body.seq);
       if (b64Bytes(data) > MAX_DOC_SNAPSHOT_BYTES)
         return errorResponse(413, "doc_snapshot_too_large");
+      if (!body.logId) return errorResponse(400, "bad_request");
       const log = ws.docs.get(key);
+      const current = this.otherLog(log, body.logId);
+      if (current)
+        return jsonResponse(409, {
+          code: "doc_log_replaced",
+          message: "doc_log_replaced",
+          ...current,
+        });
       if (!log || !(seq >= 1) || seq > log.seq) return errorResponse(400, "doc_seq_ahead");
       const stored = seq > log.snapshotSeq;
       if (stored) this.docCompact(log, data, seq);

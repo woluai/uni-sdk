@@ -894,13 +894,18 @@ picks its merge (a CRDT such as Yjs, or a strict op log with `expectSeq`).
 Bytes are base64 on the wire. `seq` is per document, starts at 1, has no gaps,
 and is assigned in commit order. Tombstoning the record drops its log.
 
+Every log has a random `logId`. A record deleted and made again has a new log with a
+new id, and after a database restore every log gets a new id before the API opens.
+A document never written has no log: `logId` is null and `seq` 0, until the first append.
+
 ```
 GET  /sync/:workspaceId/docs/:ns/:collection/:id?after=N
-     → { seq, snapshotSeq?, snapshot?: base64, updates: [{ seq, op, data }], more }
+     → { logId, seq, snapshotSeq?, snapshot?: base64, updates: [{ seq, op, data }], more }
 POST /sync/:workspaceId/docs/:ns/:collection/:id/updates
-     Body: { op: uuid, data: base64, expectSeq?: number, snapshot?: base64 }   → { seq }
+     Body: { op: uuid, data: base64, logId?: string, expectSeq?: number, snapshot?: base64 }
+     → { logId, seq }
 POST /sync/:workspaceId/docs/:ns/:collection/:id/snapshot
-     Body: { data: base64, seq: number }                             → { snapshotSeq, stored }
+     Body: { data: base64, seq: number, logId: string }              → { snapshotSeq, stored }
 GET  /sync/:workspaceId/docs/:ns/:collection/:id/live                → WebSocket upgrade
 POST /sync/:workspaceId/docs/:ns/:collection/:id/live
      Body: { clientId, after: number }                               → { live, …the read's body }
@@ -918,11 +923,16 @@ POST /sync/:workspaceId/docs/:ns/:collection/:id/live
   someone else, it is 409 `doc_op_reused`. `expectSeq` makes the append
   conditional on the log still being at that seq; `0` = only into an empty log.
   A mismatch is 409 `doc_seq_conflict`. A tombstoned record is 410 `doc_deleted`.
+- **`logId` in a write** says which log it is for. If the document has another log now,
+  or none, nothing is stored: 409 `doc_log_replaced` with the current `logId` and `seq`.
+  It is checked after `doc_deleted` and before `op` and `expectSeq`, and is not part of
+  what makes two uses of an `op` the same. It is optional in an append, but whatever
+  replaces history must have it: **snapshot**, and an append with `snapshot` and an
+  `expectSeq` above 0. Those are 400 without it.
 - **updates with `snapshot`** (at most 8 MiB, needs `expectSeq`) stores the update
   and the whole state including it in one step, for a change too large for one
   update. The update is then only a marker: a reader that gets it over the socket
-  reads from just before its `seq` and gets the snapshot. An answer without a
-  snapshot comes from a server that is behind: read again.
+  reads from just before its `seq` and gets the snapshot.
   The writer reads the log to its head, builds the state from it plus its own
   change, and sends the head as `expectSeq`. On `doc_seq_conflict` someone else
   wrote first: it reads and builds again, with a new `op`. Never post a state built
@@ -938,29 +948,50 @@ POST /sync/:workspaceId/docs/:ns/:collection/:id/live
 given up after 15 s (longer for a large `snapshot`) and retried with the **same
 `op` and bytes** after 1–15 s with jitter, or at once when the socket or the
 browser comes back online. An edit leaves the queue when its `op` is seen in the
-answer, a broadcast or a read, whichever is first. Network errors, 401, 408, 429
-and 5xx keep it; any other 4xx is final and hands the bytes back to the caller.
-Leaving a document doesn't stop its queue. After any failed request or dropped
-socket the client reads before it sends, new edits as well as retries, and sends
-nothing until such a read works (a read refused with a final 4xx refuses the edit).
-So a save whose answer was lost is usually found rather than sent again, and a
-server that came back behind is noticed first.
+answer, a broadcast or a read of the same log, whichever is first. Network errors,
+401, 408, 429 and 5xx keep it, and so does `doc_log_replaced` (below); any other 4xx is
+final and hands the bytes back to the caller. Leaving a document doesn't stop its queue.
+Before a retry the client reads, so a save whose answer was lost is usually found rather than
+sent again. If that read fails, the retry is sent all the same: `op` and `logId` keep
+it from being stored twice or in another log.
 
-**A server that is behind.** An empty document, a head lower than a `seq` the
-client has seen, or a refused sign-in never clears the client's queue or state.
-While the head is lower, edits are sent only with `expectSeq` = the client's own
-`seq`, so they can't enter the wrong log, and a 409 there means "wait". An `op`
-reported stored at a `seq` the client had already seen before it made the edit is in
-another log: that is no proof of a save. The client doesn't compact, and shows
-nothing as saved, not even with an empty queue: edits stored earlier may be gone.
-It keeps reading from its own `seq`; when the head is back at or past it, it reads
-the whole log again (`after=0`) and then sends what it held, once. A strict op log
-must skip updates whose `seq` it already has. A CRDT also appends what it has and
-the log lacks.
+**A replaced log.** `seq` counts within one log, and a log can be replaced: a
+database is restored, a record is deleted and made again, or a wrong server answers
+for a while. The numbers can't show that; `logId` does. The rules for a client:
 
-A log replaced by one that already grew past the client's `seq` can't be told apart
-by its numbers. A CRDT that gets updates building on ones it never got reads the
-whole log, and doesn't compact while some are still missing.
+- It remembers the `logId` of the log it has read and names it in every append and
+  snapshot. An answer or broadcast with another `logId` is never applied, and no
+  proof that an edit was stored: it makes the client read.
+- When a read answers with another `logId`, that log is read from its start
+  (`after=0`) and takes the place of the old one, also when it is empty. What the
+  client had, and its unsent edits, are kept.
+- After reading null, the first `logId` it meets is the log it knows; nothing was replaced.
+
+What becomes of the edits depends on who can merge them:
+
+- **A CRDT** compares the new log with its own state. If they share edits, it is the
+  same document at another point: merge, and append what the log lacks, both unsent
+  edits and ones the old log had acknowledged. If the log is empty, this may be the
+  only copy: append the whole state with `expectSeq: 0`, and compare again on
+  `doc_seq_conflict`. If the log has content and shares nothing, it is another
+  document, or a new seed of this one, which merged would double the text: don't
+  merge, don't write, keep the edits and tell the user, until the server's log does
+  share something.
+- **A strict op log** can't be merged by the SDK. `onUpdate` gives the new log from its
+  start with `replay: true`; the first call has zero bytes at `seq` 0 and means "drop
+  what you had". Each edit belongs to the log that was shown when it was made. Those made
+  for the old log are held: they are sent if their own log comes back, and reject with
+  `doc_log_replaced` on `close()`. Those made after the replay are sent to the new log.
+  One made while there was no log goes into the first there is, as if someone else had
+  written first; `expectSeq: 0` prevents that.
+- **A snapshot** replaces history, so the state, its `seq` and the `logId` must be of the
+  same log. `SyncDoc` names the log it has when `snapshot()`, or `append()` with
+  `snapshot`, is called: build the state and call it in one step, and throw away a state
+  made before a replay. Otherwise the old document's state replaces the new one's updates.
+
+While edits are held, or the new log is not read yet, `unsaved.reason` is
+`doc_log_replaced`. When the Yjs binding finds a different document, it also calls
+`onError` with that code. Show "saved" only when `count` is 0 and `reason` null.
 
 ### Sync live socket
 
@@ -975,20 +1006,21 @@ client → server
   { type: "presence", state }                 // any JSON, ≤ 4,096 characters; null clears
 server → client
   { type: "hello",    clientId }
-  { type: "update",   seq, op, data }         // to everyone, the author included
+  { type: "update",   logId, seq, op, data }  // to everyone, the author included
   { type: "presence", clientId, userId, state }   // userId is server-stamped; null = left
 ```
 
 - An update is **stored before** it is broadcast, and a broadcast can be lost or
   arrive out of `seq` order. Clients drop a `seq` they have, hold back gaps and
-  fill them with a read.
+  fill them with a read. One with another `logId` is not applied; it makes them read.
 - **Renewal.** A socket receives for 45 s after its access was last checked. While
   the page is visible the client sends `POST …/live` every 20 s with its
   `clientId` and `seq`: that renews access and returns whatever it missed.
   `live: false` means the live layer doesn't know the socket: open a new one.
 - After `hello` the client reads once, for updates stored while it was
   connecting. While the socket is down it reads every 3 s instead. A hidden page
-  does neither, and reads as soon as it is visible.
+  does neither, unless it holds edits for a replaced log, and reads as soon as it is
+  visible.
 - Presence is per socket and disappears when it closes. A new socket is sent the
   presence already there.
 - Close codes: 4403 access ended, 1008 a frame other than `presence` or too many
