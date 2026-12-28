@@ -259,7 +259,9 @@ async function fetchRelayTicket(hostDeviceId: string): Promise<RelayTicket> {
   );
   if (!res) throw new RelayTicketError("Not signed in.", true);
   if (res.status === 503) {
-    throw new RelayTicketError("The relay hub isn't available right now.", true);
+    // Final only when there is no hub. Any other 503 passes, such as a sign-in that couldn't be checked.
+    const { code } = (await res.json().catch(() => ({}))) as { code?: string };
+    throw new RelayTicketError("The relay hub isn't available right now.", code === "no_hub");
   }
   if (res.status === 401) throw new RelayTicketError("Relay sign-in was refused.", true);
   if (!res.ok) throw new RelayTicketError(`Relay ticket failed (HTTP ${res.status}).`, false);

@@ -582,11 +582,24 @@ describe("hub ticket", () => {
   });
 
   test("503 says the hub is unavailable and opens no socket", async () => {
-    ticketAnswer = () => Response.json({ message: "no hub" }, { status: 503 });
+    ticketAnswer = () => Response.json({ message: "no hub", code: "no_hub" }, { status: 503 });
     const conn = connectRelayHost("dev-1");
     await expect(conn.ready(500)).rejects.toThrow(/hub isn't available/i);
     expect(FakeSocket.last).toBeNull();
     expect(conn.lastError.get()).toMatch(/hub isn't available/i);
+  });
+
+  test("503 because the sign-in could not be checked is tried again", async () => {
+    ticketAnswer = () =>
+      tickets.length > 1
+        ? Response.json({ url: "wss://hub.test/connect/dev", ticket: mintTicket() })
+        : Response.json({ message: "try again", code: "auth_unavailable" }, { status: 503 });
+    const conn = connectRelayHost("dev-1");
+    conn.ready(5_000).catch(() => {});
+    for (let i = 0; i < 40 && !FakeSocket.last; i++) await new Promise((r) => setTimeout(r, 50));
+    expect(tickets.length).toBe(2);
+    expect(FakeSocket.last).not.toBeNull();
+    conn.close();
   });
 
   test("401 fails with a sign-in message and opens no socket", async () => {
