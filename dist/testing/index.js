@@ -1111,6 +1111,21 @@ class Actions {
   constructor(client) {
     this.client = client;
   }
+  async accountApps() {
+    const res = await this.client.request("/api/v1/apps/actions", {
+      method: "GET",
+      retry: false
+    });
+    return res.apps;
+  }
+  runAccount(appId, actionId, args = {}, options = {}) {
+    const { approvalId, signal } = options;
+    return this.client.request(`/api/v1/apps/${encodeURIComponent(appId)}/actions/${encodeURIComponent(actionId)}`, {
+      method: "POST",
+      body: approvalId ? { approvalId } : { args },
+      ...signal ? { signal } : {}
+    });
+  }
   registerApp(input) {
     return this.client.request("/api/v1/registry/apps", {
       method: "POST",
@@ -6418,5 +6433,5 @@ export {
   createLocalSharingRuntime
 };
 
-//# debugId=69148AF18F11AD0D64756E2164756E21
+//# debugId=0FC4C9817803BAE164756E2164756E21
 //# sourceMappingURL=index.js.map

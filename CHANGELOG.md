@@ -25,6 +25,10 @@
 
 ### Added
 
+- **`sdk.actions.accountApps()` and `runAccount()`**: read and change an app's
+  data in the account through the server, with the app not installed. A big
+  change comes back as `needs_approval` and is only made once the person allows
+  it. Needs a server with `/api/v1/apps/actions`.
 - **Sign in with a QR code.** `sdk.bootstrap({ qr: { onCode } })` on the node
   client, or `signInWithQr` from either entry. The person scans it with a phone
   that is signed in to Wolu; the app gets the same token set as from the browser.
