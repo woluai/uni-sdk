@@ -13,6 +13,7 @@ import { base64ToBytes, bytesToBase64 } from "../../core/_internal/base64";
 import type { Core, RequestOptions } from "../../core/core";
 import { UnifiedError } from "../../core/errors";
 import { storageError, throwIfAborted } from "./errors";
+import { type HeldAnswer, HeldPages } from "./heldPages";
 import type {
   BackendPage,
   BackendQuery,
@@ -82,6 +83,7 @@ export class CloudStorageBackend implements StorageBackend {
   // on every change sent each one (a task board was saved 2,200 times in 26
   // minutes on 2026-12-02), and two saves in flight could land out of order.
   private readonly lanes = new Map<string, WriteLane>();
+  private readonly held = new HeldPages();
 
   constructor(private readonly client: Core) {}
 
@@ -275,13 +277,19 @@ export class CloudStorageBackend implements StorageBackend {
   // and paging is a keyset cursor. The legacy `/query` selected the whole
   // (user, ns, collection) slice and filtered it in JS — it is deliberately no
   // longer called from anywhere in this SDK.
-  query(
+  async query(
     ns: string,
     collection: string,
     query: BackendQuery,
     opts?: StorageCallOptions,
   ): Promise<BackendPage> {
-    return this.post<BackendPage>("/query-v2", { ns, collection, query }, opts, true);
+    const body = { ns, collection, query };
+    const key = JSON.stringify(body);
+    const held = this.held.ask(key);
+    const answer = await this.post<HeldAnswer>("/query-v2", { ...body, held }, opts, true);
+    return (
+      this.held.take(key, held, answer) ?? this.post<BackendPage>("/query-v2", body, opts, true)
+    );
   }
 
   /**

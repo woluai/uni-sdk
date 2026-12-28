@@ -25,6 +25,10 @@
 
 ### Added
 
+- **A big query that is repeated brings only the rows that changed.** The client
+  keeps the pages of 64 KB and more that it read (at most about 8 MB of text) and
+  tells the server which rows it has. Needs unified-api on Workers; an older one
+  answers as before.
 - **Sign in with a QR code.** `sdk.bootstrap({ qr: { onCode } })` on the node
   client, or `signInWithQr` from either entry. The person scans it with a phone
   that is signed in to Wolu; the app gets the same token set as from the browser.
