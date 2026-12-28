@@ -896,58 +896,105 @@ and is assigned in commit order. Tombstoning the record drops its log.
 
 ```
 GET  /sync/:workspaceId/docs/:ns/:collection/:id?after=N
-     → { seq, snapshotSeq, snapshot: base64 | null, updates: [{ seq, data }] }
+     → { seq, snapshotSeq?, snapshot?: base64, updates: [{ seq, op, data }], more }
 POST /sync/:workspaceId/docs/:ns/:collection/:id/updates
-     Body: { data: base64, expectSeq?: number, origin?: clientId }   → { seq }
+     Body: { op: uuid, data: base64, expectSeq?: number, snapshot?: base64 }   → { seq }
 POST /sync/:workspaceId/docs/:ns/:collection/:id/snapshot
-     Body: { data: base64, seq: number }                             → { snapshotSeq }
+     Body: { data: base64, seq: number }                             → { snapshotSeq, stored }
+GET  /sync/:workspaceId/docs/:ns/:collection/:id/live                → WebSocket upgrade
+POST /sync/:workspaceId/docs/:ns/:collection/:id/live
+     Body: { clientId, after: number }                               → { live, …the read's body }
 ```
 
 - **read** returns updates after `max(after, snapshotSeq)`. A reader behind the
   snapshot (`after < snapshotSeq`) also gets `snapshot`, the state through
-  `snapshotSeq`. Both come from one statement, so a compaction can't split them.
-- **updates** appends one update (at most 256 KiB). `expectSeq` makes it
+  `snapshotSeq`. Pages are about 4 MiB. With `more: true`, read again with
+  `after` = the last `seq` on the page (or `snapshotSeq` if it has no updates);
+  a later page may carry a newer snapshot, which replaces the pages before it.
+  Without `more`, `seq` is the head. `op` is null on rows older than op ids.
+- **updates** appends one update (at most 256 KiB). `op` names the edit and is
+  stored once: the same `op` with the same `data` and `snapshot` answers with the
+  first `seq`, even if `expectSeq` no longer matches; with other bytes, or from
+  someone else, it is 409 `doc_op_reused`. `expectSeq` makes the append
   conditional on the log still being at that seq; `0` = only into an empty log.
-  A mismatch is 409 `doc_seq_conflict`. A tombstoned record is 410
-  `doc_deleted`. `origin` (the live socket's `clientId`) keeps the sender from
-  getting its own update back on the socket.
+  A mismatch is 409 `doc_seq_conflict`. A tombstoned record is 410 `doc_deleted`.
+- **updates with `snapshot`** (at most 8 MiB, needs `expectSeq`) stores the update
+  and the whole state including it in one step, for a change too large for one
+  update. The update is then only a marker: a reader that gets it over the socket
+  reads from just before its `seq` and gets the snapshot. An answer without a
+  snapshot comes from a server that is behind: read again.
+  The writer reads the log to its head, builds the state from it plus its own
+  change, and sends the head as `expectSeq`. On `doc_seq_conflict` someone else
+  wrote first: it reads and builds again, with a new `op`. Never post a state built
+  from a log that lacks an update it is said to cover: the server drops that update.
 - **snapshot** stores a state covering every update through `seq` (at most
-  8 MiB) and drops those updates. An older snapshot is a no-op; a `seq` past
-  the head is 400 `doc_seq_ahead`.
+  8 MiB) and drops those updates. An older snapshot answers `stored: false`; a
+  `seq` past the head is 400 `doc_seq_ahead`.
+- A log whose updates since the last snapshot reach about 16 MiB is 413
+  `doc_log_full`; an append with `snapshot` is still taken.
 - Writes need Pro (403 `plan_required`); reads stay open to members.
+
+**How a client saves.** One append in flight per document, in order, each try
+given up after 15 s (longer for a large `snapshot`) and retried with the **same
+`op` and bytes** after 1–15 s with jitter, or at once when the socket or the
+browser comes back online. An edit leaves the queue when its `op` is seen in the
+answer, a broadcast or a read, whichever is first. Network errors, 401, 408, 429
+and 5xx keep it; any other 4xx is final and hands the bytes back to the caller.
+Leaving a document doesn't stop its queue. After any failed request or dropped
+socket the client reads before it sends, new edits as well as retries, and sends
+nothing until such a read works (a read refused with a final 4xx refuses the edit).
+So a save whose answer was lost is usually found rather than sent again, and a
+server that came back behind is noticed first.
+
+**A server that is behind.** An empty document, a head lower than a `seq` the
+client has seen, or a refused sign-in never clears the client's queue or state.
+While the head is lower, edits are sent only with `expectSeq` = the client's own
+`seq`, so they can't enter the wrong log, and a 409 there means "wait". An `op`
+reported stored at a `seq` the client had already seen before it made the edit is in
+another log: that is no proof of a save. The client doesn't compact, and shows
+nothing as saved, not even with an empty queue: edits stored earlier may be gone.
+It keeps reading from its own `seq`; when the head is back at or past it, it reads
+the whole log again (`after=0`) and then sends what it held, once. A strict op log
+must skip updates whose `seq` it already has. A CRDT also appends what it has and
+the log lacks.
+
+A log replaced by one that already grew past the client's `seq` can't be told apart
+by its numbers. A CRDT that gets updates building on ones it never got reads the
+whole log, and doesn't compact while some are still missing.
 
 ### Sync live socket
 
-`WS /v1/sync/:workspaceId/live` (also `/api/v1/sync/...`), authenticated like
-the relay: `Sec-WebSocket-Protocol: unified-bearer.<token>` (echoed) or
-`Authorization: Bearer`. Connect to unified-api directly — dev proxies drop the
-upgrade. Frames are JSON; `doc` is `{ ns, collection, id }`.
+`WS /v1/sync/:workspaceId/docs/:ns/:collection/:id/live` (also `/api/v1/sync/...`),
+one per open document, authenticated like the relay: `Sec-WebSocket-Protocol:
+unified-bearer.<token>` (echoed) or `Authorization: Bearer`. Connect to
+unified-api directly — dev proxies drop the upgrade. Frames are JSON. The socket
+only delivers; edits are saved over HTTP, so nothing depends on it.
 
 ```
 client → server
-  { type: "join",     doc }
-  { type: "leave",    doc }
-  { type: "update",   doc, ref, data, expectSeq? }
-  { type: "presence", doc, state }            // state: any JSON ≤ 4 KiB, null clears
+  { type: "presence", state }                 // any JSON, ≤ 4,096 characters; null clears
 server → client
   { type: "hello",    clientId }
-  { type: "ack",      doc, ref, seq }          // the sender's update is stored
-  { type: "nack",     doc, ref, code, message }
-  { type: "update",   doc, seq, data, origin } // to everyone else in the room
-  { type: "presence", doc, clientId, userId, state }   // userId is server-stamped
-  { type: "poke",     syncId, ns: string[] }   // records changed: fetch a delta
-  { type: "error",    message }
+  { type: "update",   seq, op, data }         // to everyone, the author included
+  { type: "presence", clientId, userId, state }   // userId is server-stamped; null = left
 ```
 
-- An update is **stored before** it is acked or broadcast. One socket's updates
-  get seqs in the order sent; broadcasts from different senders may arrive out
-  of seq order, so clients hold back gaps and fill them from `GET …/docs`.
-- `poke` goes to every socket on the workspace after any `apply`.
-- Presence is per socket and disappears when it leaves or disconnects. On
-  `join`, the server sends the presence already in the room.
-- Sockets drop on deploys and at the 3600 s request timeout. Clients reconnect,
-  re-`join`, resend unacked updates (at-least-once) and catch up over HTTP.
-  The hub is in memory on one instance.
+- An update is **stored before** it is broadcast, and a broadcast can be lost or
+  arrive out of `seq` order. Clients drop a `seq` they have, hold back gaps and
+  fill them with a read.
+- **Renewal.** A socket receives for 45 s after its access was last checked. While
+  the page is visible the client sends `POST …/live` every 20 s with its
+  `clientId` and `seq`: that renews access and returns whatever it missed.
+  `live: false` means the live layer doesn't know the socket: open a new one.
+- After `hello` the client reads once, for updates stored while it was
+  connecting. While the socket is down it reads every 3 s instead. A hidden page
+  does neither, and reads as soon as it is visible.
+- Presence is per socket and disappears when it closes. A new socket is sent the
+  presence already there.
+- Close codes: 4403 access ended, 1008 a frame other than `presence` or too many
+  of them, 1009 too large, 1000 normal. Clients reconnect after 1–30 s with
+  jitter, starting over at 1 s only once a renewal has worked on the connection;
+  after 4403 not until a read succeeds. Unknown frame types are ignored.
 
 ## Namespace sharing
 

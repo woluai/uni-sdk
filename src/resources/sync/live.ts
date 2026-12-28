@@ -1,23 +1,23 @@
 import type { Core } from "../../core/core";
-// The live socket for one workspace: `WS /api/v1/sync/:workspaceId/live` on
-// unified-api (PROTOCOL.md "Sync live socket"). It carries document updates,
-// presence and pokes; it never carries record data.
+// The live socket for one open document: `WS …/docs/:ns/:collection/:id/live` on
+// unified-api (PROTOCOL.md "Sync live socket"). It only RECEIVES: stored updates
+// and other people's presence. The one thing sent on it is our own presence;
+// edits are saved over HTTP (doc.ts), so nothing is lost when it is down.
 //
 // It connects to unified-api DIRECTLY, like the relay socket: dev proxies and
 // the desktop's loopback proxy drop the upgrade. The base resolves as
 // `wsBaseUrl` option → the host's `configureLocalAgents({ wsBaseUrl })` → the
 // client's absolute `apiUrl` → the page origin.
 //
-// Lifecycle: open while something holds it (`retain()`), close 60 s after the
-// page is hidden or when the last holder releases — an idle socket keeps a
-// Cloud Run instance billing. Reconnects with backoff. With no WebSocket at
-// all, `connected` stays false and callers fall back to HTTP polling.
+// Lifecycle: open from `open()` to `close()`. Reconnects with a jittered backoff,
+// not while the page is hidden, and after 4403 (access ended) not until a read
+// succeeds. With no WebSocket at all, `connected` stays false and the document
+// polls over HTTP.
 import { localAgentsConfig } from "../../localAgents/config";
 import { emit } from "./emit";
 
-export const HIDDEN_CLOSE_MS = 60_000;
-const BACKOFF_MIN_MS = 1000;
-const BACKOFF_MAX_MS = 30_000;
+const RETRY_MAX_MS = 30_000;
+const ACCESS_ENDED = 4403;
 
 export type LiveFrame = { type: string; [k: string]: unknown };
 
@@ -27,14 +27,22 @@ export interface LiveSocketOptions {
   webSocket?: typeof WebSocket;
 }
 
-export type Listener = (frame: LiveFrame) => void;
+/** Wait before try `tries` (from 1): 1 s up to a doubling cap, spread so clients don't return at once. */
+export function retryDelay(tries: number, maxMs: number): number {
+  return 1000 + Math.random() * (Math.min(maxMs, 1000 * 2 ** tries) - 1000);
+}
+
+export function pageHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
 
 function withApiPrefix(base: string): string {
   const trimmed = base.replace(/\/+$/, "");
   return /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
 }
 
-export function liveSocketUrl(client: Core, workspaceId: string, explicit?: string): string {
+/** `path` is the route below the API prefix, e.g. `/sync/:ws/docs/…/live`. */
+export function liveSocketUrl(client: Core, path: string, explicit?: string): string {
   const api = client.apiUrl.trim();
   const configured = localAgentsConfig().wsBaseUrl?.trim();
   const base =
@@ -42,30 +50,29 @@ export function liveSocketUrl(client: Core, workspaceId: string, explicit?: stri
     (configured && withApiPrefix(configured)) ||
     (/^https?:\/\//i.test(api) && withApiPrefix(api)) ||
     `${typeof location !== "undefined" ? location.origin : "http://localhost"}/api/v1`;
-  const url = new URL(`${base}/sync/${encodeURIComponent(workspaceId)}/live`);
+  const url = new URL(`${base}${path}`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.toString();
 }
 
 export class LiveSocket {
-  /** Server-assigned id for this connection (from `hello`); null while closed. */
+  /** Server-assigned id for this connection (from `hello`); null while down. */
   clientId: string | null = null;
   private ws: WebSocket | null = null;
-  private holders = 0;
-  private readonly listeners = new Set<Listener>();
-  private readonly connectListeners = new Set<(connected: boolean) => void>();
-  private backoff = BACKOFF_MIN_MS;
+  private opened = false;
+  /** The server ended our access: stay away until `allow()`. */
+  private barred = false;
+  private tries = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  private hiddenTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly WS: typeof WebSocket | undefined;
-  private readonly onVisibility = () => this.visibilityChanged();
-  /** Joined doc rooms with how many local handles hold each (one server join per room). */
-  private readonly joins = new Map<string, { doc: unknown; count: number }>();
 
   constructor(
     private readonly client: Core,
-    private readonly workspaceId: string,
-    private readonly opts: LiveSocketOptions = {},
+    private readonly path: string,
+    private readonly opts: LiveSocketOptions,
+    private readonly onFrame: (frame: LiveFrame) => void,
+    /** `true` after each `hello`, `false` on each drop. */
+    private readonly onConnection: (connected: boolean) => void,
   ) {
     this.WS = opts.webSocket ?? (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
   }
@@ -75,104 +82,59 @@ export class LiveSocket {
     return this.clientId !== null;
   }
 
-  /** Keep the socket open. Returns the release function. */
-  retain(): () => void {
-    this.holders += 1;
-    if (this.holders === 1) {
-      if (typeof document !== "undefined")
-        document.addEventListener("visibilitychange", this.onVisibility);
-      this.connect();
-    }
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.holders -= 1;
-      if (this.holders === 0) {
-        if (typeof document !== "undefined")
-          document.removeEventListener("visibilitychange", this.onVisibility);
-        this.disconnect();
-      }
-    };
+  open(): void {
+    this.opened = true;
+    void this.connect();
   }
 
-  onFrame(listener: Listener): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+  close(): void {
+    this.opened = false;
+    this.disconnect();
   }
 
-  /** Fires `true` after each `hello` (so holders re-join and resend) and `false` on each drop. */
-  onConnection(listener: (connected: boolean) => void): () => void {
-    this.connectListeners.add(listener);
-    return () => this.connectListeners.delete(listener);
+  /** Connect now instead of waiting out the backoff (the page is visible again). */
+  wake(): void {
+    if (!this.barred) void this.connect();
   }
 
-  /** Join a doc room (refcounted across local handles; re-joined after each reconnect). */
-  join(key: string, doc: unknown): void {
-    const j = this.joins.get(key);
-    if (j) j.count += 1;
-    else {
-      this.joins.set(key, { doc, count: 1 });
-      this.send({ type: "join", doc });
-    }
+  /** A read succeeded, so a socket the server closed for lost access may come back. */
+  allow(): void {
+    if (!this.barred) return;
+    this.barred = false;
+    this.scheduleRetry();
   }
 
-  leave(key: string): void {
-    const j = this.joins.get(key);
-    if (!j) return;
-    j.count -= 1;
-    if (j.count > 0) return;
-    this.joins.delete(key);
-    this.send({ type: "leave", doc: j.doc });
+  /** A renewal found the connection in order, so the next drop starts the backoff anew. */
+  lasted(): void {
+    this.tries = 0;
   }
 
-  /**
-   * Hand a frame to every local listener except `from` — so another handle on
-   * the same document (the server skips this whole socket) still sees an
-   * update this one stored.
-   */
-  echo(frame: LiveFrame, from: Listener): void {
-    for (const l of this.listeners) if (l !== from) emit([l], frame);
+  /** The server no longer knows connection `clientId`: replace it. */
+  drop(clientId: string): void {
+    if (this.clientId !== clientId) return;
+    this.disconnect();
+    this.scheduleRetry();
   }
 
-  /** Send when connected; false means the caller should use HTTP instead. */
-  send(frame: LiveFrame): boolean {
-    if (!this.connected || !this.ws) return false;
+  /** Send if connected; otherwise the frame is dropped. */
+  send(frame: LiveFrame): void {
+    if (!this.connected) return;
     try {
-      this.ws.send(JSON.stringify(frame));
-      return true;
+      this.ws?.send(JSON.stringify(frame));
     } catch {
-      return false;
+      // closing: `onclose` follows
     }
-  }
-
-  private hidden(): boolean {
-    return typeof document !== "undefined" && document.visibilityState === "hidden";
-  }
-
-  private visibilityChanged(): void {
-    if (!this.hidden()) {
-      if (this.hiddenTimer) clearTimeout(this.hiddenTimer);
-      this.hiddenTimer = null;
-      if (this.holders > 0 && !this.ws) this.connect();
-      return;
-    }
-    if (this.hiddenTimer || !this.ws) return;
-    this.hiddenTimer = setTimeout(() => {
-      this.hiddenTimer = null;
-      if (this.hidden()) this.disconnect();
-    }, HIDDEN_CLOSE_MS);
   }
 
   private async connect(): Promise<void> {
-    if (!this.WS || this.ws || this.holders === 0 || this.hidden()) return;
+    if (!this.WS || this.ws || !this.opened || pageHidden()) return;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     const token = await (this.client as Core & { accessToken?: () => Promise<string> })
       .accessToken?.()
       .catch(() => "");
-    if (this.ws || this.holders === 0) return;
-    const url = liveSocketUrl(this.client, this.workspaceId, this.opts.wsBaseUrl);
+    if (this.ws || !this.opened) return;
+    const url = liveSocketUrl(this.client, this.path, this.opts.wsBaseUrl);
     let ws: WebSocket;
     try {
       ws = token ? new this.WS(url, [`unified-bearer.${token}`]) : new this.WS(url);
@@ -181,6 +143,7 @@ export class LiveSocket {
     }
     this.ws = ws;
     ws.onmessage = (e) => {
+      if (this.ws !== ws) return;
       let frame: LiveFrame;
       try {
         frame = JSON.parse(String(e.data)) as LiveFrame;
@@ -189,37 +152,33 @@ export class LiveSocket {
       }
       if (frame.type === "hello") {
         this.clientId = String(frame.clientId);
-        this.backoff = BACKOFF_MIN_MS;
-        for (const j of this.joins.values()) this.send({ type: "join", doc: j.doc });
-        emit(this.connectListeners, true);
+        emit([this.onConnection], true);
         return;
       }
-      emit(this.listeners, frame);
+      emit([this.onFrame], frame);
     };
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       if (this.ws !== ws) return;
-      this.ws = null;
-      const was = this.connected;
-      this.clientId = null;
-      if (was) emit(this.connectListeners, false);
+      this.barred = e.code === ACCESS_ENDED;
+      this.disconnect();
       this.scheduleRetry();
     };
   }
 
   private scheduleRetry(): void {
-    if (this.holders === 0 || this.hidden() || this.retryTimer) return;
-    const delay = this.backoff;
-    this.backoff = Math.min(this.backoff * 2, BACKOFF_MAX_MS);
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = null;
-      void this.connect();
-    }, delay);
+    if (!this.opened || this.barred || pageHidden() || this.retryTimer) return;
+    this.retryTimer = setTimeout(
+      () => {
+        this.retryTimer = null;
+        void this.connect();
+      },
+      retryDelay(++this.tries, RETRY_MAX_MS),
+    );
   }
 
   private disconnect(): void {
     if (this.retryTimer) clearTimeout(this.retryTimer);
-    if (this.hiddenTimer) clearTimeout(this.hiddenTimer);
-    this.retryTimer = this.hiddenTimer = null;
+    this.retryTimer = null;
     const ws = this.ws;
     this.ws = null;
     const was = this.connected;
@@ -229,6 +188,6 @@ export class LiveSocket {
     } catch {
       // already closed
     }
-    if (was) emit(this.connectListeners, false);
+    if (was) emit([this.onConnection], false);
   }
 }

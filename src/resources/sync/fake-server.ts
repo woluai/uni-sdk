@@ -37,25 +37,31 @@ interface DocLog {
   seq: number;
   snapshot: string | null;
   snapshotSeq: number;
-  /** seq → base64 bytes, only after snapshotSeq. */
-  updates: Map<number, string>;
+  /** Only after snapshotSeq. */
+  updates: Map<number, { op: string; data: string }>;
+  /** Every op ever stored, with what it carried: compaction drops only `updates`. */
+  ops: Map<string, { seq: number; data: string; snapshot: string | undefined }>;
 }
 
+/** One live socket, on one document (`room` names it). */
 interface FakePeer {
   sock: FakeSocketLike;
   clientId: string;
-  workspaceId: string;
-  rooms: Set<string>;
-  presence: Map<string, unknown>;
+  room: string;
+  presence: unknown;
 }
 
 interface FakeSocketLike {
   deliver(frame: unknown): void;
-  drop(): void;
+  drop(code: number): void;
 }
 
 const MAX_DOC_UPDATE_BYTES = 262_144;
 const MAX_DOC_SNAPSHOT_BYTES = 8_388_608;
+const MAX_DOC_LOG_BYTES = 16_777_216;
+const DOC_PAGE_BYTES = 4_194_304;
+const MAX_PRESENCE_CHARS = 4096;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 function b64Bytes(b64: string): number {
   const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
@@ -87,13 +93,9 @@ function readBody<T = Record<string, unknown>>(init: RequestInit | undefined): T
   }
 }
 
-function presenceFrame(doc: unknown, clientId: string, state: unknown) {
-  return { type: "presence", doc, clientId, userId: "fake-user", state };
-}
-
-/** Peers that joined a document's room. */
-function peersIn(peers: Set<FakePeer>, workspaceId: string, key: string): FakePeer[] {
-  return [...peers].filter((p) => p.workspaceId === workspaceId && p.rooms.has(key));
+/** The key of a document, and of the live sockets on it. */
+function roomOf(workspaceId: string, ns: string, collection: string, id: string): string {
+  return JSON.stringify([workspaceId, ns, collection, id]);
 }
 
 function encodeCursor(c: Cursor): string {
@@ -154,13 +156,15 @@ export class FakeSyncServer {
   private readonly peers = new Set<FakePeer>();
   private peerCounter = 0;
   private socketsRefused = false;
-  private dropNextAck = false;
+  private loseAnswer = false;
+  private loseBroadcast = false;
+  private stallAppend = false;
   /** Frames the fake socket received, for assertions. */
   readonly socketLog: Array<{ clientId: string; frame: Record<string, unknown> }> = [];
   /**
    * A WebSocket class bound to this server, for
    * `sdk.sync.workspace(id, { webSocket: server.WebSocket })`. Speaks the same
-   * frames as unified-api's live hub, asynchronously (one macrotask per hop).
+   * frames as the live hub, asynchronously (one macrotask per hop).
    */
   readonly WebSocket: typeof WebSocket;
 
@@ -174,19 +178,32 @@ export class FakeSyncServer {
 
   // ─── Live socket test controls ───────────────────────────────────────────────
 
-  /** Close every open fake socket (as a deploy or network drop would). */
-  dropSockets(): void {
-    for (const p of [...this.peers]) p.sock.drop();
+  /**
+   * Close every open fake socket, by default as a deploy or network drop would.
+   * Code 4403 is how the hub ends access.
+   */
+  dropSockets(code = 1006): void {
+    for (const p of [...this.peers]) p.sock.drop(code);
   }
 
-  /** While on, new fake sockets close immediately (clients fall back to HTTP). */
+  /** While on, new fake sockets fail (with `dropSockets()`: the live layer is down). */
   refuseSockets(on: boolean): void {
     this.socketsRefused = on;
   }
 
-  /** Store the next socket update, then drop the socket before acking it. */
-  dropAfterNextStore(): void {
-    this.dropNextAck = true;
+  /** Store the next append, then fail its request instead of answering. */
+  loseNextAnswer(): void {
+    this.loseAnswer = true;
+  }
+
+  /** Store the next append without telling any socket. */
+  loseNextBroadcast(): void {
+    this.loseBroadcast = true;
+  }
+
+  /** Never answer the next append, and don't store it; only an abort ends the request. */
+  stallNextAppend(): void {
+    this.stallAppend = true;
   }
 
   /** Number of open fake sockets. */
@@ -212,113 +229,61 @@ export class FakeSyncServer {
   /** @internal — the fake socket's server half. */
   _socketOpen(url: string, sock: FakeSocketLike): FakePeer | null {
     if (this.socketsRefused) return null;
-    const parts = new URL(url).pathname.split("/").filter(Boolean);
-    const si = parts.indexOf("sync");
-    if (si < 0 || parts[si + 2] !== "live") return null;
-    const peer: FakePeer = {
-      sock,
-      clientId: `fake-${++this.peerCounter}`,
-      workspaceId: decodeURIComponent(parts[si + 1] ?? ""),
-      rooms: new Set(),
-      presence: new Map(),
-    };
-    this.peers.add(peer);
+    const parts = new URL(url).pathname.split("/").filter(Boolean).map(decodeURIComponent);
+    const [ws, docs, ns, collection, id, live] = parts.slice(parts.indexOf("sync") + 1);
+    if (!ws || docs !== "docs" || !ns || !collection || !id || live !== "live") return null;
+    const room = roomOf(ws, ns, collection, id);
+    const peer: FakePeer = { sock, clientId: `fake-${++this.peerCounter}`, room, presence: null };
     sock.deliver({ type: "hello", clientId: peer.clientId });
+    for (const other of this.peers)
+      if (other.room === room && other.presence !== null) sock.deliver(this.presenceFrame(other));
+    this.peers.add(peer);
     return peer;
   }
 
   /** @internal */
   _socketClose(peer: FakePeer): void {
-    if (!this.peers.delete(peer)) return;
-    for (const key of [...peer.rooms]) this.leaveRoom(peer, key);
+    if (this.peers.delete(peer) && peer.presence !== null) this.setPresence(peer, null);
   }
 
   /** @internal */
   _socketMessage(peer: FakePeer, text: string) {
-    let frame: Record<string, unknown>;
+    let frame: Record<string, unknown> | null = null;
     try {
       frame = JSON.parse(text) as Record<string, unknown>;
     } catch {
-      return peer.sock.deliver({ type: "error", message: "invalid frame" });
+      // refused below
     }
+    // The socket only receives: the sole frame it takes is our presence.
+    if (frame?.type !== "presence") return peer.sock.drop(1008);
     this.socketLog.push({ clientId: peer.clientId, frame });
-    const doc = frame.doc as { ns?: string; collection?: string; id?: string } | undefined;
-    if (!doc?.ns || !doc.collection || !doc.id)
-      return peer.sock.deliver({ type: "error", message: "doc required" });
-    const ref = { ns: doc.ns, collection: doc.collection, id: doc.id };
-    const key = pkOf(ref.ns, ref.collection, ref.id);
-    switch (frame.type) {
-      case "join": {
-        if (peer.rooms.has(key)) return;
-        peer.rooms.add(key);
-        for (const other of peersIn(this.peers, peer.workspaceId, key)) {
-          if (other !== peer && other.presence.has(key)) {
-            peer.sock.deliver(presenceFrame(ref, other.clientId, other.presence.get(key)));
-          }
-        }
-        return;
-      }
-      case "leave":
-        return this.leaveRoom(peer, key);
-      case "presence": {
-        if (!peer.rooms.has(key)) return;
-        const state = frame.state ?? null;
-        if (state === null) peer.presence.delete(key);
-        else peer.presence.set(key, state);
-        for (const other of peersIn(this.peers, peer.workspaceId, key)) {
-          if (other !== peer) other.sock.deliver(presenceFrame(ref, peer.clientId, state));
-        }
-        return;
-      }
-      case "update": {
-        const out = this.docAppend(peer.workspaceId, ref, frame.data, frame.expectSeq);
-        if ("code" in out) {
-          return peer.sock.deliver({
-            type: "nack",
-            doc: ref,
-            ref: frame.ref,
-            code: out.code,
-            message: out.code,
-          });
-        }
-        this.publishDoc(peer.workspaceId, ref, out.seq, String(frame.data), peer.clientId);
-        if (this.dropNextAck) {
-          this.dropNextAck = false;
-          return peer.sock.drop();
-        }
-        return peer.sock.deliver({ type: "ack", doc: ref, ref: frame.ref, seq: out.seq });
-      }
-      default:
-        return peer.sock.deliver({ type: "error", message: "unsupported frame" });
-    }
+    if (JSON.stringify(frame.state ?? null).length > MAX_PRESENCE_CHARS)
+      return peer.sock.drop(1009);
+    this.setPresence(peer, frame.state ?? null);
   }
 
-  private leaveRoom(peer: FakePeer, key: string): void {
-    if (!peer.rooms.delete(key)) return;
-    if (!peer.presence.delete(key)) return;
-    const [ns, collection, id] = JSON.parse(key) as [string, string, string];
-    for (const other of peersIn(this.peers, peer.workspaceId, key)) {
-      other.sock.deliver(presenceFrame({ ns, collection, id }, peer.clientId, null));
-    }
+  private presenceFrame(peer: FakePeer) {
+    return {
+      type: "presence",
+      clientId: peer.clientId,
+      userId: "fake-user",
+      state: peer.presence,
+    };
   }
 
-  private publishDoc(
-    workspaceId: string,
-    ref: { ns: string; collection: string; id: string },
-    seq: number,
-    data: string,
-    origin?: string,
-  ): void {
-    for (const p of peersIn(this.peers, workspaceId, pkOf(ref.ns, ref.collection, ref.id))) {
-      if (p.clientId !== origin) {
-        p.sock.deliver({ type: "update", doc: ref, seq, data, origin: origin ?? null });
-      }
-    }
+  private setPresence(peer: FakePeer, state: unknown): void {
+    peer.presence = state;
+    for (const other of this.peers)
+      if (other !== peer && other.room === peer.room) other.sock.deliver(this.presenceFrame(peer));
   }
 
-  private poke(workspaceId: string, syncId: number, ns: string[]): void {
-    for (const p of this.peers)
-      if (p.workspaceId === workspaceId) p.sock.deliver({ type: "poke", syncId, ns });
+  /** To every socket on the document, the author's included. */
+  private publishDoc(room: string, update: { seq: number; op: string; data: string }): void {
+    if (this.loseBroadcast) {
+      this.loseBroadcast = false;
+      return;
+    }
+    for (const p of this.peers) if (p.room === room) p.sock.deliver({ type: "update", ...update });
   }
 
   // ─── Document log (mirrors app_doc_append / read / snapshot) ─────────────────
@@ -326,25 +291,79 @@ export class FakeSyncServer {
   private docAppend(
     workspaceId: string,
     ref: { ns: string; collection: string; id: string },
-    data: unknown,
-    expectSeq: unknown,
+    body: Record<string, unknown>,
   ): { seq: number } | { status: number; code: string } {
+    const { op, data, expectSeq } = body;
+    const snapshot = body.snapshot === undefined ? undefined : String(body.snapshot);
+    if (typeof op !== "string" || !UUID.test(op)) return { status: 400, code: "bad_request" };
     if (typeof data !== "string" || !data) return { status: 400, code: "doc_update_empty" };
+    if (snapshot !== undefined && typeof expectSeq !== "number")
+      return { status: 400, code: "bad_request" };
     if (b64Bytes(data) > MAX_DOC_UPDATE_BYTES) return { status: 413, code: "doc_update_too_large" };
+    if (snapshot !== undefined && b64Bytes(snapshot) > MAX_DOC_SNAPSHOT_BYTES)
+      return { status: 413, code: "doc_snapshot_too_large" };
     const ws = this.ws(workspaceId);
     const key = pkOf(ref.ns, ref.collection, ref.id);
     if (ws.records.get(key)?.deleted) return { status: 410, code: "doc_deleted" };
-    let log = ws.docs.get(key);
-    if (!log)
-      ws.docs.set(key, (log = { seq: 0, snapshot: null, snapshotSeq: 0, updates: new Map() }));
+    const log: DocLog = ws.docs.get(key) ?? {
+      seq: 0,
+      snapshot: null,
+      snapshotSeq: 0,
+      updates: new Map(),
+      ops: new Map(),
+    };
+    // Before `expectSeq`: a repeat gets its first answer, not a conflict.
+    const stored = log.ops.get(op);
+    if (stored) {
+      return stored.data === data && stored.snapshot === snapshot
+        ? { seq: stored.seq }
+        : { status: 409, code: "doc_op_reused" };
+    }
     if (typeof expectSeq === "number" && expectSeq !== log.seq)
       return { status: 409, code: "doc_seq_conflict" };
+    if (snapshot === undefined) {
+      let bytes = b64Bytes(data);
+      for (const u of log.updates.values()) bytes += b64Bytes(u.data);
+      if (bytes > MAX_DOC_LOG_BYTES) return { status: 413, code: "doc_log_full" };
+    }
+    ws.docs.set(key, log);
     log.seq += 1;
-    log.updates.set(log.seq, data);
+    log.updates.set(log.seq, { op, data });
+    log.ops.set(op, { seq: log.seq, data, snapshot });
+    if (snapshot !== undefined) this.docCompact(log, snapshot, log.seq);
     return { seq: log.seq };
   }
 
-  /** Server-side append (bypassing HTTP), broadcast to live rooms like a real write. */
+  private docCompact(log: DocLog, snapshot: string, seq: number): void {
+    log.snapshot = snapshot;
+    log.snapshotSeq = seq;
+    for (const s of [...log.updates.keys()]) if (s <= seq) log.updates.delete(s);
+  }
+
+  /** One page of the log after `after`; `more` when it stops before the head. */
+  private docRead(log: DocLog | undefined, after: number) {
+    if (!log) return { seq: 0, snapshotSeq: 0, updates: [], more: false };
+    const snapshot = after < log.snapshotSeq ? log.snapshot : null;
+    let bytes = snapshot ? b64Bytes(snapshot) : 0;
+    const updates: { seq: number; op: string; data: string }[] = [];
+    let seq = Math.max(after, log.snapshotSeq);
+    for (; seq < log.seq; seq++) {
+      const u = log.updates.get(seq + 1) as { op: string; data: string };
+      bytes += b64Bytes(u.data);
+      if (bytes > DOC_PAGE_BYTES && (updates.length || snapshot)) break;
+      updates.push({ seq: seq + 1, ...u });
+    }
+    const more = seq < log.seq;
+    return {
+      seq: more ? seq : log.seq,
+      snapshotSeq: log.snapshotSeq,
+      ...(snapshot ? { snapshot } : {}),
+      updates,
+      more,
+    };
+  }
+
+  /** Server-side append (bypassing HTTP), broadcast to the document's sockets like a real write. */
   appendDoc(
     workspaceId: string,
     ns: string,
@@ -352,10 +371,10 @@ export class FakeSyncServer {
     id: string,
     data: Uint8Array,
   ): number {
-    const b64 = bytesToBase64(data);
-    const out = this.docAppend(workspaceId, { ns, collection, id }, b64, undefined);
+    const update = { op: crypto.randomUUID(), data: bytesToBase64(data) };
+    const out = this.docAppend(workspaceId, { ns, collection, id }, update);
     if ("code" in out) throw new Error(out.code);
-    this.publishDoc(workspaceId, { ns, collection, id }, out.seq, b64);
+    this.publishDoc(roomOf(workspaceId, ns, collection, id), { seq: out.seq, ...update });
     return out.seq;
   }
 
@@ -365,7 +384,7 @@ export class FakeSyncServer {
     method: string,
     url: URL,
     init: RequestInit | undefined,
-  ): Response {
+  ): Response | Promise<Response> {
     if (rest.length < 3) return errorResponse(404, "route_not_found");
     const [ns, collection, id] = rest.slice(0, 3).map((p) => decodeURIComponent(p)) as [
       string,
@@ -374,37 +393,37 @@ export class FakeSyncServer {
     ];
     const tail = rest[3];
     const ref = { ns, collection, id };
+    const room = roomOf(workspaceId, ns, collection, id);
     const ws = this.ws(workspaceId);
     const key = pkOf(ns, collection, id);
+    if (this.offline) return errorResponse(503, "unavailable");
     if (tail === undefined && method === "GET") {
-      if (this.offline) return errorResponse(503, "unavailable");
       const after = Math.max(0, Number(url.searchParams.get("after") ?? 0) || 0);
-      const log = ws.docs.get(key);
-      if (!log) return jsonResponse(200, { seq: 0, snapshotSeq: 0, snapshot: null, updates: [] });
-      const from = Math.max(after, log.snapshotSeq);
-      return jsonResponse(200, {
-        seq: log.seq,
-        snapshotSeq: log.snapshotSeq,
-        snapshot: after < log.snapshotSeq ? log.snapshot : null,
-        updates: [...log.updates.entries()]
-          .filter(([seq]) => seq > from)
-          .sort((a, b) => a[0] - b[0])
-          .map(([seq, data]) => ({ seq, data })),
-      });
+      return jsonResponse(200, this.docRead(ws.docs.get(key), after));
     }
     const body = readBody(init);
     if (body instanceof Response) return body;
+    if (tail === "live" && method === "POST") {
+      const live = [...this.peers].some((p) => p.room === room && p.clientId === body.clientId);
+      return jsonResponse(200, {
+        live,
+        ...this.docRead(ws.docs.get(key), Number(body.after) || 0),
+      });
+    }
     if (tail === "updates" && method === "POST") {
-      if (this.offline) return errorResponse(503, "unavailable");
-      const out = this.docAppend(workspaceId, ref, body.data, body.expectSeq);
+      if (this.stallAppend) {
+        this.stallAppend = false;
+        return new Promise((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      }
+      const out = this.docAppend(workspaceId, ref, body);
       if ("code" in out) return errorResponse(out.status, out.code);
-      this.publishDoc(
-        workspaceId,
-        ref,
-        out.seq,
-        String(body.data),
-        typeof body.origin === "string" ? body.origin : undefined,
-      );
+      this.publishDoc(room, { seq: out.seq, op: String(body.op), data: String(body.data) });
+      if (this.loseAnswer) {
+        this.loseAnswer = false;
+        throw new TypeError("connection lost before the answer");
+      }
       return jsonResponse(200, out);
     }
     if (tail === "snapshot" && method === "POST") {
@@ -414,12 +433,9 @@ export class FakeSyncServer {
         return errorResponse(413, "doc_snapshot_too_large");
       const log = ws.docs.get(key);
       if (!log || !(seq >= 1) || seq > log.seq) return errorResponse(400, "doc_seq_ahead");
-      if (seq > log.snapshotSeq) {
-        log.snapshot = data;
-        log.snapshotSeq = seq;
-        for (const s of [...log.updates.keys()]) if (s <= seq) log.updates.delete(s);
-      }
-      return jsonResponse(200, { snapshotSeq: log.snapshotSeq });
+      const stored = seq > log.snapshotSeq;
+      if (stored) this.docCompact(log, data, seq);
+      return jsonResponse(200, { snapshotSeq: log.snapshotSeq, stored });
     }
     return errorResponse(404, "route_not_found");
   }
@@ -483,7 +499,7 @@ export class FakeSyncServer {
     this.failApply = on;
   }
 
-  /** When on, `/bootstrap` and `/delta` return 503 (simulating a network outage). */
+  /** When on, `/bootstrap`, `/delta` and every document route return 503 (simulating an outage). */
   setOffline(on: boolean): void {
     this.offline = on;
   }
@@ -641,11 +657,6 @@ export class FakeSyncServer {
             : { ...op, replace: undefined }
           : op;
       results.push(this.applyOne(ws, normalized));
-    }
-    if (results.length) {
-      this.poke(workspaceId, Math.max(...results.map((r) => r.syncId)), [
-        ...new Set(results.map((r) => r.ns)),
-      ]);
     }
     return jsonResponse(200, { results });
   }
@@ -806,11 +817,11 @@ function makeFakeWebSocket(server: FakeSyncServer): typeof WebSocket {
             setTimeout(() => {
               if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(frame) });
             }, 0),
-          drop: () => this.finish(1006, "dropped"),
+          drop: (code) => this.finish(code, "dropped"),
         };
         this.readyState = 1;
         this.peer = server._socketOpen(url, sock);
-        if (!this.peer) return this.finish(4403, "refused");
+        if (!this.peer) return this.finish(1006, "refused"); // a browser hides why an upgrade failed
         this.onopen?.({});
       }, 0);
     }

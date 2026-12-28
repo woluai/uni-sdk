@@ -144,13 +144,7 @@ export interface WorkspaceSyncOptions {
    * this base and returns to it on recovery.
    */
   pollIntervalMs?: number;
-  /**
-   * Open the workspace's live socket on `start()`: a change made anywhere
-   * (a "poke") triggers a delta fetch at once instead of on the next poll.
-   * Documents (`doc()`) always use the socket while open, whatever this says.
-   */
-  live?: boolean;
-  /** Absolute unified-api base for the live socket (see live.ts for the fallbacks). */
+  /** Absolute unified-api base for a document's live socket (see live.ts for the fallbacks). */
   wsBaseUrl?: string;
   /** WebSocket implementation (tests, node). Defaults to `globalThis.WebSocket`. */
   webSocket?: typeof WebSocket;
@@ -206,6 +200,11 @@ export interface SyncDocLoad {
 export interface DocUpdateInfo {
   seq: number;
   snapshot: boolean;
+  /**
+   * The server's head had been below a `seq` we saw, so its whole log is delivered
+   * again: it may be another one, or lack edits it once stored.
+   */
+  replay: boolean;
 }
 
 /** Someone else in a document. `userId` is stamped by the server; `state` is whatever they set. */

@@ -18,7 +18,7 @@ import type { SyncedRecordFields } from "../_kv/records";
 import { SyncDoc } from "./doc";
 import { emit } from "./emit";
 import { isEpochMismatch, syncError } from "./errors";
-import { LiveSocket } from "./live";
+import type { LiveSocketOptions } from "./live";
 import { nextMetadata } from "./merge";
 import { type SyncSnapshot, decodeSnapshot, encodeSnapshot } from "./snapshot";
 import type {
@@ -153,10 +153,7 @@ export class WorkspaceSync {
   private loopPromise: Promise<void> | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private abort = new AbortController();
-  private readonly live: boolean;
-  private socketOpts: { wsBaseUrl?: string; webSocket?: typeof WebSocket };
-  private liveSocket: LiveSocket | null = null;
-  private releaseLive: (() => void) | null = null;
+  private readonly socketOpts: LiveSocketOptions;
   private readonly docs = new Set<SyncDoc>();
 
   constructor(
@@ -167,7 +164,6 @@ export class WorkspaceSync {
     private readonly timing: SyncTiming = defaultTiming,
   ) {
     this.pollIntervalMs = Math.max(MIN_POLL_MS, opts.pollIntervalMs ?? DEFAULT_POLL_MS);
-    this.live = opts.live === true;
     this.socketOpts = {
       ...(opts.wsBaseUrl !== undefined ? { wsBaseUrl: opts.wsBaseUrl } : {}),
       ...(opts.webSocket !== undefined ? { webSocket: opts.webSocket } : {}),
@@ -195,8 +191,6 @@ export class WorkspaceSync {
   async stop(): Promise<void> {
     this.running = false;
     this.abort.abort();
-    this.releaseLive?.();
-    this.releaseLive = null;
     for (const d of [...this.docs]) d.close();
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
@@ -226,30 +220,15 @@ export class WorkspaceSync {
 
   /**
    * A handle on the document log for one record (PROTOCOL.md "Sync
-   * documents"). Each call returns a new handle; handles on the same record
-   * share the workspace socket and see each other's updates. Call `load()`
-   * first and `close()` when done. Opening one opens the live socket.
+   * documents"). Each call returns a new handle with its own live socket. Call
+   * `load()` first and `close()` when done.
    */
   doc(ref: DocRef): SyncDoc {
-    const d: SyncDoc = new SyncDoc(this.client, this.workspaceId, { ...ref }, this.socket(), () =>
+    const d: SyncDoc = new SyncDoc(this.client, this.workspaceId, { ...ref }, this.socketOpts, () =>
       this.docs.delete(d),
     );
     this.docs.add(d);
     return d;
-  }
-
-  /** The workspace's live socket, created on first use. */
-  private socket(): LiveSocket {
-    if (!this.liveSocket) {
-      this.liveSocket = new LiveSocket(this.client, this.workspaceId, this.socketOpts);
-      const syncIf = (changed: boolean) => {
-        if (changed && this.running) void this.sync().catch(() => {});
-      };
-      // A poke means records changed somewhere; a (re)connect may have missed some.
-      this.liveSocket.onFrame((f) => syncIf(f.type === "poke"));
-      this.liveSocket.onConnection(syncIf);
-    }
-    return this.liveSocket;
   }
 
   /** A read handle to one `(ns, collection)` within the local view. */
@@ -341,7 +320,6 @@ export class WorkspaceSync {
 
   private async doStart(): Promise<void> {
     this.running = true;
-    if (this.live) this.releaseLive = this.socket().retain();
     if (this.backend) {
       this.setStatus({ state: "hydrating" });
       try {
