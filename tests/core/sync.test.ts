@@ -317,6 +317,183 @@ describe("sdk.sync — poll backoff & offline", () => {
   });
 });
 
+describe("sdk.sync — a quiet or hidden feed", () => {
+  /** Time stands still until `pass()` or `on()`: each wait the loop asks for, and how it ends. */
+  function clock() {
+    const waits: number[] = [];
+    let end: (() => void) | null = null;
+    let now = 1_000_000;
+    const timing: SyncTiming = {
+      now: () => now,
+      sleep: (ms, signal) =>
+        new Promise<void>((resolve) => {
+          waits.push(ms);
+          end = resolve;
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        }),
+    };
+    /** The current wait runs out; resolves once the loop waits again. */
+    const pass = async () => {
+      const n = waits.length;
+      now += waits[n - 1] ?? 0;
+      end?.();
+      await until(() => waits.length > n);
+    };
+    /** Time goes on in the middle of a wait. */
+    const on = (ms: number) => void (now += ms);
+    return { waits, timing, pass, on };
+  }
+  const note = { ns: NS, collection: COL, id: "a" };
+
+  test("polls back off to 60 s while nothing changes, and start over at a change or a local write", async () => {
+    const server = new FakeSyncServer();
+    server.seed("ws", [{ ...note, metadata: { v: 1 } }]);
+    const { waits, timing, pass } = clock();
+    const ws = new WorkspaceSync(makeSdk(server), "ws", null, {}, timing);
+    await ws.start();
+    await until(() => waits.length === 1);
+    for (let i = 0; i < 5; i++) await pass();
+    expect(waits).toEqual([5000, 10_000, 20_000, 40_000, 60_000, 60_000]);
+
+    // Another device writes: the poll that brings it is followed by quick ones.
+    server.seed("ws", [{ ...note, metadata: { v: 2 } }]);
+    await pass();
+    expect(ws.collection(NS, COL).get("a")?.metadata.v).toBe(2);
+    await pass();
+    await pass();
+    expect(waits.slice(6)).toEqual([5000, 10_000, 20_000]);
+
+    // Our own write cuts the long wait short, and its echo is no news.
+    await ws.apply([{ ...note, patch: { v: 3 } }]);
+    await until(() => waits.length === 10);
+    await pass();
+    expect(waits.slice(9)).toEqual([5000, 10_000]);
+    await ws.stop();
+  });
+
+  test("writes closer together than the interval don't put the next poll off", async () => {
+    const server = new FakeSyncServer();
+    const { waits, timing, pass, on } = clock();
+    const ws = new WorkspaceSync(makeSdk(server), "ws", null, {}, timing);
+    await ws.start();
+    await until(() => waits.length === 1);
+    await pass();
+    await pass(); // into a wait of 20 s
+    const seen = waits.length;
+    server.seed("ws", [{ ...note, id: "theirs", metadata: { v: 9 } }]);
+    for (let i = 1; i <= 4; i++) {
+      on(1200);
+      await ws.apply([{ ...note, patch: { v: i } }]);
+      await until(() => waits.length === seen + i);
+    }
+    // Five seconds after the last poll, however many writes there were.
+    expect(waits.slice(seen)).toEqual([3800, 2600, 1400, 200]);
+    await pass();
+    expect(ws.collection(NS, COL).get("theirs")?.metadata.v).toBe(9);
+
+    // Later than that already: at once. And a clock set back makes no wait longer.
+    await pass();
+    on(6000);
+    await ws.apply([{ ...note, patch: { v: 5 } }]);
+    await until(() => waits.at(-1) === 0);
+    await pass();
+    on(-3_600_000);
+    await ws.apply([{ ...note, patch: { v: 6 } }]);
+    await until(() => waits.length > seen + 8);
+    expect(waits.at(-1)).toBe(5000);
+    await ws.stop();
+  });
+
+  test("a hidden page is not polled for; shown again, it is at once", async () => {
+    const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    const show = (visibilityState: string) => {
+      page.visibilityState = visibilityState;
+      page.dispatchEvent(new Event("visibilitychange"));
+    };
+    const had = Object.getOwnPropertyDescriptor(globalThis, "document");
+    Object.defineProperty(globalThis, "document", { configurable: true, value: page });
+    try {
+      const server = new FakeSyncServer();
+      const sdk = makeSdk(server);
+      const ws = new WorkspaceSync(
+        sdk,
+        "ws",
+        null,
+        { pollIntervalMs: 1000 },
+        {
+          now: () => Date.now(),
+          sleep: () => new Promise((r) => setTimeout(r, 1)),
+        },
+      );
+      await ws.start();
+      await until(() => server.requestCount > 5);
+      show("hidden");
+      await new Promise((r) => setTimeout(r, 20)); // one already out
+      const before = server.requestCount;
+      server.seed("ws", [{ ...note, metadata: { v: 1 } }]);
+      await new Promise((r) => setTimeout(r, 50));
+      expect([server.requestCount, ws.collection(NS, COL).get("a")]).toEqual([before, null]);
+      show("visible");
+      await until(() => ws.collection(NS, COL).get("a") !== null);
+
+      // Stopped while hidden: the loop is over, and showing the page starts nothing.
+      show("hidden");
+      await new Promise((r) => setTimeout(r, 20));
+      await ws.stop();
+      const stopped = server.requestCount;
+      show("visible");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(server.requestCount).toBe(stopped);
+
+      // Shown in the middle of a long wait: no need to sit it out.
+      const { waits, timing } = clock();
+      const other = new WorkspaceSync(sdk, "ws", null, {}, timing);
+      await other.start();
+      await until(() => waits.length === 1);
+      const polled = server.requestCount;
+      show("hidden");
+      show("visible");
+      await until(() => server.requestCount > polled);
+      await other.stop();
+    } finally {
+      if (had) Object.defineProperty(globalThis, "document", had);
+      else Reflect.deleteProperty(globalThis, "document");
+    }
+  });
+
+  test("an edit the server refuses is handed back with its ops; one that never got there only rejects", async () => {
+    const server = new FakeSyncServer();
+    let status = 0;
+    const sdk = new UnifiedAI({
+      apiUrl: server.baseUrl,
+      token: "t",
+      fetch: (async (input: string, init?: RequestInit) =>
+        status && String(input).includes("/apply")
+          ? Response.json({ error: { message: "no", code: "forbidden" } }, { status })
+          : (server.fetch as unknown as typeof fetch)(input, init)) as unknown as typeof fetch,
+    });
+    const ws = new WorkspaceSync(sdk, "ws");
+    await ws.apply([{ ...note, replace: { v: 1 } }]);
+    const back: Array<{ ops: unknown; status: unknown }> = [];
+    const off = ws.onRefused(({ ops, error }) =>
+      back.push({ ops, status: (error as { status?: number }).status }),
+    );
+    const ops = [{ ...note, patch: { v: 2 } }];
+
+    status = 403;
+    await expect(ws.apply(ops)).rejects.toMatchObject({ status: 403 });
+    expect(back).toEqual([{ ops, status: 403 }]);
+    expect(ws.collection(NS, COL).get("a")?.metadata.v).toBe(1);
+
+    status = 503;
+    await expect(ws.apply(ops)).rejects.toMatchObject({ status: 503 });
+    off();
+    status = 409;
+    await expect(ws.apply(ops)).rejects.toMatchObject({ status: 409 });
+    expect(back).toHaveLength(1);
+  });
+});
+
 describe("sdk.sync — listWorkspaces (discovery)", () => {
   test("returns the caller's workspaces with id, name, kind, role", async () => {
     const server = new FakeSyncServer();

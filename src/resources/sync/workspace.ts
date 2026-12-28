@@ -3,7 +3,8 @@
 // unified-api's `/api/v1/sync/*`: hydrate from a local snapshot (if a backend is
 // injected) → catch up (bootstrap or delta) → poll deltas. Writes are
 // OPTIMISTIC (applied locally, then POSTed, rolled back on failure). Offline is
-// read-only by platform decision — a failed apply is never queued for retry.
+// read-only by platform decision — a failed apply is never queued for retry; one
+// the server refused is handed back to the app (`onRefused`).
 //
 // Every request goes through the client's own dispatcher (`client.request`), so
 // auth headers, the typed error hierarchy, and the 401→refresh retry come for
@@ -65,6 +66,9 @@ export const defaultTiming: SyncTiming = {
       );
     }),
 };
+
+const pageHidden = (): boolean =>
+  typeof document !== "undefined" && document.visibilityState === "hidden";
 
 // ─── Wire shapes (internal) ──────────────────────────────────────────────────
 // A record as `/bootstrap` and `/delta` return it — the shared sync record
@@ -152,7 +156,15 @@ export class WorkspaceSync {
   private syncInflight: Promise<void> | null = null;
   private loopPromise: Promise<void> | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
-  private abort = new AbortController();
+  /** Ends the poll loop's current wait. */
+  private nap = new AbortController();
+  /** The next wait after a poll: doubles while polls bring nothing. */
+  private quietMs: number;
+  /** Something changed during the wait, so it is a short one after all. */
+  private stirred = false;
+  private readonly refusedListeners = new Set<
+    (refused: { ops: SyncOp[]; error: unknown }) => void
+  >();
   private readonly live: boolean;
   private socketOpts: { wsBaseUrl?: string; webSocket?: typeof WebSocket };
   private liveSocket: LiveSocket | null = null;
@@ -167,6 +179,7 @@ export class WorkspaceSync {
     private readonly timing: SyncTiming = defaultTiming,
   ) {
     this.pollIntervalMs = Math.max(MIN_POLL_MS, opts.pollIntervalMs ?? DEFAULT_POLL_MS);
+    this.quietMs = this.pollIntervalMs;
     this.live = opts.live === true;
     this.socketOpts = {
       ...(opts.wsBaseUrl !== undefined ? { wsBaseUrl: opts.wsBaseUrl } : {}),
@@ -194,7 +207,10 @@ export class WorkspaceSync {
    */
   async stop(): Promise<void> {
     this.running = false;
-    this.abort.abort();
+    this.nap.abort();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.onVisibility);
+    }
     this.releaseLive?.();
     this.releaseLive = null;
     for (const d of [...this.docs]) d.close();
@@ -286,7 +302,8 @@ export class WorkspaceSync {
    * the local view (and notify subscribers) BEFORE the network round-trip, POST
    * to `/apply`, then stamp the server `syncId`/`version`. On any failure —
    * including offline — every touched record is rolled back to its captured
-   * pre-image and the typed error is rethrown (no retry queue).
+   * pre-image and the typed error is rethrown (no retry queue). A batch the
+   * server refused (4xx) also goes to `onRefused`.
    */
   async apply(ops: SyncOp[]): Promise<SyncApplyResult[]> {
     if (ops.length < 1 || ops.length > 200) {
@@ -329,12 +346,28 @@ export class WorkspaceSync {
         this.seenSyncId.set(pkOf(r.ns, r.collection, r.id), r.syncId);
       }
       this.scheduleSnapshotSave();
+      this.stir();
       return res.results;
     } catch (err) {
       for (const restore of undo.values()) restore();
       this.notifyCollections(touched);
+      const status = (err as { status?: number } | null)?.status ?? 0;
+      if (status >= 400 && status < 500) emit(this.refusedListeners, { ops, error: err });
       throw err;
     }
+  }
+
+  /**
+   * Told of every `apply()` batch the server refused (4xx), with its ops and the
+   * error: the local view no longer has them, so whoever listens is the one to
+   * keep, show or resend the edit. `apply()` rejects as well. Returns an
+   * unsubscribe function.
+   */
+  onRefused(listener: (refused: { ops: SyncOp[]; error: unknown }) => void): () => void {
+    this.refusedListeners.add(listener);
+    return () => {
+      this.refusedListeners.delete(listener);
+    };
   }
 
   // ─── Startup + polling ───────────────────────────────────────────────────────
@@ -355,11 +388,23 @@ export class WorkspaceSync {
         // throw out of start() over local persistence.
       }
     }
+    // Stopped while the snapshot loaded.
+    if (!this.running) return;
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.onVisibility);
+    }
     // Hydration is done and rows are synchronously readable. Kick off the
     // background catch-up + poll loop WITHOUT awaiting it.
     this.loopPromise = this.pollLoop();
   }
 
+  /**
+   * Poll, wait, repeat. The wait after a poll starts at `pollIntervalMs` and
+   * doubles to 60 s while nothing changes; a change or a local write starts it
+   * over, counted from that poll: writes in a row bring the next poll nearer, and
+   * never put it off. No polls while the page is hidden, and one as soon as it is
+   * shown.
+   */
   private async pollLoop(): Promise<void> {
     let backoff = this.pollIntervalMs;
     while (this.running) {
@@ -380,14 +425,58 @@ export class WorkspaceSync {
         this.setStatus({ state: "live", lastSyncAt: this.timing.now() });
         backoff = this.pollIntervalMs;
         // On recovery, poll again immediately instead of waiting out the interval.
-        await this.timing.sleep(wasOffline ? 0 : this.pollIntervalMs, this.abort.signal);
+        await this.rest(wasOffline ? 0 : this.nextQuiet());
       } else {
         const delay = backoff;
-        backoff = Math.min(backoff * 2, BACKOFF_CAP_MS);
-        await this.timing.sleep(delay, this.abort.signal);
+        backoff = this.doubled(backoff);
+        await this.rest(delay);
       }
     }
   }
+
+  private doubled(ms: number): number {
+    return Math.min(ms * 2, Math.max(BACKOFF_CAP_MS, this.pollIntervalMs));
+  }
+
+  private nextQuiet(): number {
+    const ms = this.quietMs;
+    this.quietMs = this.doubled(ms);
+    return ms;
+  }
+
+  /** Wait `ms`, then for as long as the page is hidden. */
+  private async rest(ms: number): Promise<void> {
+    const from = this.timing.now();
+    let wait = ms;
+    this.stirred = false;
+    do {
+      if (this.stirred) wait = Math.min(wait, this.nextQuiet());
+      this.stirred = false;
+      const { signal } = (this.nap = new AbortController());
+      if (pageHidden()) {
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      } else {
+        // What is left of it. Never more than all of it, should the clock have been set back.
+        const left = from + wait - this.timing.now();
+        await this.timing.sleep(Math.min(wait, Math.max(0, left)), signal);
+      }
+    } while (this.running && (this.stirred || pageHidden()));
+  }
+
+  /** Something changed, here or on the server: more may follow, so polls come at the base interval again. */
+  private stir(): void {
+    this.quietMs = this.pollIntervalMs;
+    this.stirred = true;
+    this.nap.abort();
+  }
+
+  private readonly onVisibility = (): void => {
+    if (pageHidden()) return;
+    this.quietMs = this.pollIntervalMs;
+    this.nap.abort();
+  };
 
   private recordFailure(err: unknown): void {
     this.failures += 1;
@@ -493,6 +582,7 @@ export class WorkspaceSync {
   // ─── Ingest + dedupe ─────────────────────────────────────────────────────────
 
   private ingest(records: WireRecord[], touched: Set<string>): void {
+    let changed = false;
     for (const rec of records) {
       const pk = pkOf(rec.ns, rec.collection, rec.id);
       const seen = this.seenSyncId.get(pk);
@@ -509,7 +599,9 @@ export class WorkspaceSync {
         this.setRecord(fromWire(rec));
         touched.add(cpk);
       }
+      changed = true;
     }
+    if (changed) this.stir();
   }
 
   // ─── Optimistic local mutation (mirrors the server merge in JS) ──────────────
