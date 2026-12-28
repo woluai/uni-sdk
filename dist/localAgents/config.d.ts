@@ -7,7 +7,7 @@ export interface LocalAgentsConfig {
      */
     client?: UnifiedAI | undefined;
     /**
-     * Absolute unified-api origin+base for the relay WebSocket, when the client
+     * Absolute unified-api origin+base for WebSockets (`sdk.sync` documents), when the client
      * is configured RELATIVE (`apiUrl: ""`, i.e. a dev proxy serves `/api/v1/*`).
      *
      * HTTP through a dev proxy is fine, but an upgrade through one is not
@@ -35,16 +35,4 @@ export declare function localAgentsConfig(): Readonly<LocalAgentsConfig>;
 export declare function unifiedToken(): Promise<string | null>;
 /** The base every unified-api HTTP path hangs off (`""` = relative). */
 export declare function unifiedApiUrl(): string;
-/**
- * The absolute base the relay's `/relay/*` WebSocket paths hang off, resolved
- * in the documented order: explicit `wsBaseUrl` → the client's own absolute
- * `apiUrl` → the page origin (a dev proxy).
- *
- * `Core.apiUrl` is an ORIGIN (`https://api.unifiedai.app`) — the version prefix
- * lives in each path (`/api/v1/models`). The relay is mounted under both
- * `/v1/relay` and `/api/v1/relay`; `/api/v1` is the one a dev proxy already
- * forwards, so it is appended here unless the configured base carries a version
- * segment of its own.
- */
-export declare function relayWsBase(): string;
 //# sourceMappingURL=config.d.ts.map

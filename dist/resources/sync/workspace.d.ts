@@ -31,10 +31,7 @@ export declare class WorkspaceSync {
     private loopPromise;
     private saveTimer;
     private abort;
-    private readonly live;
-    private socketOpts;
-    private liveSocket;
-    private releaseLive;
+    private readonly socketOpts;
     private readonly docs;
     constructor(client: Core, workspaceId: string, backend?: SnapshotBackend | null, opts?: WorkspaceSyncOptions, timing?: SyncTiming);
     /**
@@ -58,13 +55,10 @@ export declare class WorkspaceSync {
     sync(): Promise<void>;
     /**
      * A handle on the document log for one record (PROTOCOL.md "Sync
-     * documents"). Each call returns a new handle; handles on the same record
-     * share the workspace socket and see each other's updates. Call `load()`
-     * first and `close()` when done. Opening one opens the live socket.
+     * documents"). Each call returns a new handle with its own live socket. Call
+     * `load()` first and `close()` when done.
      */
     doc(ref: DocRef): SyncDoc;
-    /** The workspace's live socket, created on first use. */
-    private socket;
     /** A read handle to one `(ns, collection)` within the local view. */
     collection(ns: string, collection: string): SyncCollection;
     /**

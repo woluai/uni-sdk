@@ -1,14 +1,14 @@
 import { MemoryGrantStore } from "../_kv/sharing.js";
+/** One live socket, on one document (`room` names it). */
 interface FakePeer {
     sock: FakeSocketLike;
     clientId: string;
-    workspaceId: string;
-    rooms: Set<string>;
-    presence: Map<string, unknown>;
+    room: string;
+    presence: unknown;
 }
 interface FakeSocketLike {
     deliver(frame: unknown): void;
-    drop(): void;
+    drop(code: number): void;
 }
 export interface FakeSyncServerOptions {
     /** Workspace ids that reject blob ops with 400 `blobs_not_supported_in_shared_workspaces`. */
@@ -44,7 +44,9 @@ export declare class FakeSyncServer {
     private readonly peers;
     private peerCounter;
     private socketsRefused;
-    private dropNextAck;
+    private loseAnswer;
+    private loseBroadcast;
+    private stallAppend;
     /** Frames the fake socket received, for assertions. */
     readonly socketLog: Array<{
         clientId: string;
@@ -53,16 +55,25 @@ export declare class FakeSyncServer {
     /**
      * A WebSocket class bound to this server, for
      * `sdk.sync.workspace(id, { webSocket: server.WebSocket })`. Speaks the same
-     * frames as unified-api's live hub, asynchronously (one macrotask per hop).
+     * frames as the live hub, asynchronously (one macrotask per hop).
      */
     readonly WebSocket: typeof WebSocket;
     constructor(opts?: FakeSyncServerOptions);
-    /** Close every open fake socket (as a deploy or network drop would). */
-    dropSockets(): void;
-    /** While on, new fake sockets close immediately (clients fall back to HTTP). */
+    /**
+     * Close every open fake socket, by default as a deploy or network drop would.
+     * Code 4403 is how the hub ends access.
+     */
+    dropSockets(code?: number): void;
+    /** While on, new fake sockets fail (with `dropSockets()`: the live layer is down). */
     refuseSockets(on: boolean): void;
-    /** Store the next socket update, then drop the socket before acking it. */
-    dropAfterNextStore(): void;
+    /** From now on nothing arrives on the sockets there are, and none closes: their network went without a word. */
+    silenceSockets(): void;
+    /** Store the next append, then fail its request instead of answering. */
+    loseNextAnswer(): void;
+    /** Store the next append without telling any socket. */
+    loseNextBroadcast(): void;
+    /** Never answer the next append, and don't store it; only an abort ends the request. */
+    stallNextAppend(): void;
     /** Number of open fake sockets. */
     get socketCount(): number;
     /** A document log's raw state, for assertions. */
@@ -77,11 +88,17 @@ export declare class FakeSyncServer {
     _socketClose(peer: FakePeer): void;
     /** @internal */
     _socketMessage(peer: FakePeer, text: string): void;
-    private leaveRoom;
+    private presenceFrame;
+    private setPresence;
+    /** To every socket on the document, the author's included. */
     private publishDoc;
-    private poke;
     private docAppend;
-    /** Server-side append (bypassing HTTP), broadcast to live rooms like a real write. */
+    /** Where the log is, when it is not the one the client names. Never written: no log, id null. */
+    private otherLog;
+    private docCompact;
+    /** One page of the log after `after`; `more` when it stops before the head. */
+    private docRead;
+    /** Server-side append (bypassing HTTP), broadcast to the document's sockets like a real write. */
     appendDoc(workspaceId: string, ns: string, collection: string, id: string, data: Uint8Array): number;
     private docRoute;
     /** Override the caller's plan for the Pro gate (`0` = Free). */
@@ -111,7 +128,7 @@ export declare class FakeSyncServer {
     remove(workspaceId: string, ns: string, collection: string, id: string): void;
     /** When on, `/apply` returns 500. */
     setApplyFailing(on: boolean): void;
-    /** When on, `/bootstrap` and `/delta` return 503 (simulating a network outage). */
+    /** When on, `/bootstrap`, `/delta` and every document route return 503 (simulating an outage). */
     setOffline(on: boolean): void;
     /** The `fetch` implementation to pass as `new UnifiedAI({ fetch: server.fetch })`. */
     fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;

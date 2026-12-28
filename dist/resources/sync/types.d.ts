@@ -124,13 +124,7 @@ export interface WorkspaceSyncOptions {
      * this base and returns to it on recovery.
      */
     pollIntervalMs?: number;
-    /**
-     * Open the workspace's live socket on `start()`: a change made anywhere
-     * (a "poke") triggers a delta fetch at once instead of on the next poll.
-     * Documents (`doc()`) always use the socket while open, whatever this says.
-     */
-    live?: boolean;
-    /** Absolute unified-api base for the live socket (see live.ts for the fallbacks). */
+    /** Absolute unified-api base for a document's live socket (see live.ts for the fallbacks). */
     wsBaseUrl?: string;
     /** WebSocket implementation (tests, node). Defaults to `globalThis.WebSocket`. */
     webSocket?: typeof WebSocket;
@@ -167,6 +161,8 @@ export interface DocRef {
     collection: string;
     id: string;
 }
+/** The server's cap on one update of a document log, in bytes. */
+export declare const MAX_UPDATE_BYTES: number;
 /** What `SyncDoc.load()` returns: apply `snapshot` (if any), then `updates` in order. */
 export interface SyncDocLoad {
     snapshot: Uint8Array | null;
@@ -174,10 +170,19 @@ export interface SyncDocLoad {
     /** The log's seq as of this read. */
     seq: number;
 }
-/** Passed with each remote update. `snapshot: true` = state through `seq` (we fell behind a compaction). */
+/**
+ * Passed with each remote update. `snapshot: true` = state through `seq` (we fell behind a
+ * compaction). Zero bytes at another `seq` than 0: our own marker is there (`WholeState`).
+ */
 export interface DocUpdateInfo {
     seq: number;
     snapshot: boolean;
+    /**
+     * The server has another log than before (a restored database, a record deleted and
+     * made again), delivered from its start. The first call has zero bytes at `seq` 0:
+     * drop everything received so far. The new log may lack edits the old one had stored.
+     */
+    replay: boolean;
 }
 /** Someone else in a document. `userId` is stamped by the server; `state` is whatever they set. */
 export interface PresencePeer {

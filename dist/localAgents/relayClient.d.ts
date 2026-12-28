@@ -108,13 +108,6 @@ export declare function postRelayPresence(presence: RelayPresence): Promise<{
     answer: RelayPresenceAnswer | null;
 }>;
 /**
- * Relay WebSockets connect to unified-api DIRECTLY rather than through the
- * local proxies the HTTP calls use: dev proxies do not handle upgrades
- * reliably. `relayWsBase()` resolves the absolute unified-api base (see
- * config.ts), so `/relay/*` hangs off it directly.
- */
-export declare function relayWsUrl(path: string): string;
-/**
  * Browsers cannot set headers on a WebSocket handshake, so the token rides the
  * subprotocol (agent-relay.md § WS auth). The server echoes the selected
  * subprotocol back.

@@ -1928,6 +1928,21 @@ class Actions {
   constructor(client) {
     this.client = client;
   }
+  async accountApps() {
+    const res = await this.client.request("/api/v1/apps/actions", {
+      method: "GET",
+      retry: false
+    });
+    return res.apps;
+  }
+  runAccount(appId, actionId, args = {}, options = {}) {
+    const { approvalId, signal } = options;
+    return this.client.request(`/api/v1/apps/${encodeURIComponent(appId)}/actions/${encodeURIComponent(actionId)}`, {
+      method: "POST",
+      body: approvalId ? { approvalId } : { args },
+      ...signal ? { signal } : {}
+    });
+  }
   registerApp(input) {
     return this.client.request("/api/v1/registry/apps", {
       method: "POST",
@@ -3221,7 +3236,7 @@ class Images {
     this.client = client;
   }
   generate(params, options = {}) {
-    const req = withSignal({ method: "POST", body: params, idempotent: true }, options.signal);
+    const req = withSignal({ method: "POST", body: params }, options.signal);
     if (options.cache)
       req.cache = true;
     return this.client.request("/api/v1/images/generations", req);
@@ -3773,7 +3788,7 @@ class Projects {
     const { members } = await this.client.request(`${projectPath(projectId)}/members`, { method: "GET" });
     return members;
   }
-  addMember(projectId, userId, role = "member") {
+  addMember(projectId, userId, role) {
     return this.client.request(`${projectPath(projectId)}/members`, {
       method: "POST",
       body: { userId, role }
@@ -4156,6 +4171,65 @@ function throwIfAborted2(signal, what, cause) {
   throw storageAbortError(what, signal.reason ?? cause);
 }
 
+// src/resources/storage/heldPages.ts
+var MIN_CHARS = 64 * 1024;
+var MAX_CHARS = 8 * 1024 * 1024;
+
+class HeldPages {
+  maxChars;
+  pages = new Map;
+  chars = 0;
+  constructor(maxChars = MAX_CHARS) {
+    this.maxChars = maxChars;
+  }
+  ask(key) {
+    const page = this.pages.get(key);
+    if (!page)
+      return { syncIds: [] };
+    this.pages.delete(key);
+    this.pages.set(key, page);
+    return { epoch: page.epoch, syncIds: page.syncIds };
+  }
+  take(key, held, answer) {
+    if (answer.epoch === undefined)
+      return answer;
+    const { epoch, nextCursor } = answer;
+    for (const [k, page2] of this.pages)
+      if (page2.epoch !== epoch)
+        this.drop(k);
+    const page = this.pages.get(key);
+    const mine = page?.syncIds === held.syncIds ? page : undefined;
+    let records = mine ? JSON.parse(mine.json) : [];
+    if ("same" in answer) {
+      if (!mine)
+        return null;
+    } else {
+      const rows = new Map([...records, ...answer.records].map((r) => [r.syncId, r]));
+      records = answer.syncIds.flatMap((id) => rows.get(id) ?? []);
+      if (records.length !== answer.syncIds.length)
+        return null;
+      this.hold(key, { epoch, syncIds: answer.syncIds, json: JSON.stringify(records) });
+    }
+    return { records, ...nextCursor === undefined ? {} : { nextCursor } };
+  }
+  hold(key, page) {
+    this.drop(key);
+    if (page.json.length < MIN_CHARS || page.json.length > this.maxChars / 2)
+      return;
+    this.pages.set(key, page);
+    this.chars += page.json.length;
+    for (const oldest of this.pages.keys()) {
+      if (this.chars <= this.maxChars)
+        break;
+      this.drop(oldest);
+    }
+  }
+  drop(key) {
+    this.chars -= this.pages.get(key)?.json.length ?? 0;
+    this.pages.delete(key);
+  }
+}
+
 // src/resources/storage/cloud.ts
 var SAVE_GAP_MS = 1000;
 var GZIP_MIN_CHARS = 8 * 1024;
@@ -4182,6 +4256,7 @@ class CloudStorageBackend {
   client;
   name = "cloud";
   lanes = new Map;
+  held = new HeldPages;
   constructor(client) {
     this.client = client;
   }
@@ -4320,8 +4395,12 @@ class CloudStorageBackend {
       return { ...record, blob: base64ToBytes(blobB64) };
     return record;
   }
-  query(ns, collection, query, opts) {
-    return this.post("/query-v2", { ns, collection, query }, opts, true);
+  async query(ns, collection, query, opts) {
+    const body = { ns, collection, query };
+    const key = JSON.stringify(body);
+    const held = this.held.ask(key);
+    const answer = await this.post("/query-v2", { ...body, held }, opts, true);
+    return this.held.take(key, held, answer) ?? this.post("/query-v2", body, opts, true);
   }
   async count(ns, collection, query, opts) {
     throwIfAborted2(opts?.signal, `count on "${collection}"`);
@@ -5087,334 +5166,6 @@ function emit(listeners, ...args) {
   }
 }
 
-// src/resources/sync/doc.ts
-var POLL_MS = 3000;
-var GAP_WAIT_MS = 400;
-var refCounter = 0;
-function decodeRead(res) {
-  return {
-    snapshot: res.snapshot ? base64ToBytes(res.snapshot) : null,
-    updates: res.updates.map((u) => base64ToBytes(u.data)),
-    seq: res.seq
-  };
-}
-
-class SyncDoc {
-  client;
-  workspaceId;
-  ref;
-  socket;
-  onClose;
-  seq = 0;
-  snapshotSeq = 0;
-  loaded = false;
-  closed = false;
-  ahead = new Map;
-  pending = [];
-  updateListeners = new Set;
-  presenceListeners = new Set;
-  peers = new Map;
-  myPresence = null;
-  gapTimer = null;
-  pollTimer = null;
-  catchingUp = null;
-  unsubs = [];
-  release = null;
-  joined = false;
-  key;
-  frameListener = (f) => this.onFrame(f);
-  constructor(client, workspaceId, ref, socket, onClose) {
-    this.client = client;
-    this.workspaceId = workspaceId;
-    this.ref = ref;
-    this.socket = socket;
-    this.onClose = onClose;
-    this.key = JSON.stringify([ref.ns, ref.collection, ref.id]);
-  }
-  async load() {
-    if (this.closed)
-      throw new Error("SyncDoc is closed");
-    this.unsubs.push(this.socket.onFrame(this.frameListener));
-    this.unsubs.push(this.socket.onConnection((c) => this.onConnection(c)));
-    this.release = this.socket.retain();
-    this.socket.join(this.key, this.ref);
-    this.joined = true;
-    const res = await this.read(0);
-    this.seq = res.seq;
-    this.snapshotSeq = res.snapshotSeq;
-    this.loaded = true;
-    this.dropAhead();
-    this.drain();
-    this.syncPolling();
-    return decodeRead(res);
-  }
-  async readFrom(after = 0) {
-    const res = await this.read(after);
-    this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
-    return decodeRead(res);
-  }
-  onUpdate(listener) {
-    this.updateListeners.add(listener);
-    return () => this.updateListeners.delete(listener);
-  }
-  append(data, opts = {}) {
-    if (this.closed)
-      return Promise.reject(new Error("SyncDoc is closed"));
-    return new Promise((resolve, reject) => {
-      const p = {
-        ref: `r${++refCounter}`,
-        data: bytesToBase64(data),
-        resolve,
-        reject,
-        sent: false,
-        ...opts.expectSeq !== undefined ? { expectSeq: opts.expectSeq } : {}
-      };
-      this.pending.push(p);
-      this.flushPending();
-    });
-  }
-  async snapshot(state, seq) {
-    const res = await this.client.request(this.path("/snapshot"), {
-      method: "POST",
-      body: { data: bytesToBase64(state), seq },
-      retry: false
-    });
-    this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
-  }
-  setPresence(state) {
-    this.myPresence = state ?? null;
-    this.socket.send({ type: "presence", doc: this.ref, state: this.myPresence });
-  }
-  presence() {
-    return [...this.peers.values()];
-  }
-  onPresence(listener) {
-    this.presenceListeners.add(listener);
-    return () => this.presenceListeners.delete(listener);
-  }
-  get live() {
-    return this.socket.connected;
-  }
-  close() {
-    if (this.closed)
-      return;
-    this.closed = true;
-    if (this.joined)
-      this.socket.leave(this.key);
-    for (const u of this.unsubs.splice(0))
-      u();
-    if (this.gapTimer)
-      clearTimeout(this.gapTimer);
-    if (this.pollTimer)
-      clearInterval(this.pollTimer);
-    this.release?.();
-    for (const p of this.pending.splice(0))
-      p.reject(new Error("SyncDoc closed"));
-    this.onClose();
-  }
-  sameDoc(doc) {
-    const d = doc;
-    return !!d && d.ns === this.ref.ns && d.collection === this.ref.collection && d.id === this.ref.id;
-  }
-  onFrame(frame) {
-    if (!this.sameDoc(frame.doc))
-      return;
-    if (frame.type === "update") {
-      const seq = Number(frame.seq);
-      if (seq > this.seq && !this.ahead.has(seq))
-        this.ahead.set(seq, base64ToBytes(String(frame.data)));
-      this.drain();
-    } else if (frame.type === "ack" || frame.type === "nack") {
-      const i = this.pending.findIndex((p2) => p2.ref === frame.ref);
-      if (i < 0)
-        return;
-      const p = this.pending.splice(i, 1)[0];
-      if (frame.type === "ack")
-        this.ownSeq(p, Number(frame.seq));
-      else
-        p.reject(Object.assign(new Error(String(frame.message ?? frame.code)), { code: frame.code }));
-    } else if (frame.type === "presence") {
-      const clientId = String(frame.clientId);
-      if (frame.state === null || frame.state === undefined)
-        this.peers.delete(clientId);
-      else
-        this.peers.set(clientId, { clientId, userId: String(frame.userId), state: frame.state });
-      this.emitPresence();
-    }
-  }
-  onConnection(connected) {
-    if (this.closed)
-      return;
-    if (connected) {
-      if (this.myPresence !== null)
-        this.socket.send({ type: "presence", doc: this.ref, state: this.myPresence });
-      for (const p of this.pending)
-        p.sent = false;
-      this.flushPending();
-      if (this.loaded)
-        this.catchUp();
-    } else {
-      if (this.peers.size) {
-        this.peers.clear();
-        this.emitPresence();
-      }
-      if (this.pending.length)
-        this.flushPending();
-    }
-    this.syncPolling();
-  }
-  ownSeq(p, seq) {
-    if (seq > this.seq)
-      this.ahead.set(seq, null);
-    this.socket.echo({ type: "update", doc: this.ref, seq, data: p.data, origin: "local" }, this.frameListener);
-    p.resolve({ seq });
-    this.drain();
-  }
-  drain() {
-    if (!this.loaded)
-      return;
-    for (;; ) {
-      const next = this.seq + 1;
-      if (!this.ahead.has(next))
-        break;
-      const data = this.ahead.get(next);
-      this.ahead.delete(next);
-      this.seq = next;
-      if (data)
-        this.emitUpdate(data, { seq: next, snapshot: false });
-    }
-    if (this.ahead.size && !this.gapTimer) {
-      this.gapTimer = setTimeout(() => {
-        this.gapTimer = null;
-        if (this.ahead.size)
-          this.catchUp();
-      }, GAP_WAIT_MS);
-    }
-  }
-  dropAhead() {
-    for (const seq of this.ahead.keys())
-      if (seq <= this.seq)
-        this.ahead.delete(seq);
-  }
-  catchUp() {
-    this.catchingUp ??= this.doCatchUp().finally(() => {
-      this.catchingUp = null;
-    });
-    return this.catchingUp;
-  }
-  async doCatchUp() {
-    if (this.closed || !this.loaded)
-      return;
-    let res;
-    try {
-      res = await this.read(this.seq);
-    } catch {
-      return;
-    }
-    if (this.closed)
-      return;
-    if (res.snapshot) {
-      this.seq = res.snapshotSeq;
-      this.emitUpdate(base64ToBytes(res.snapshot), { seq: res.snapshotSeq, snapshot: true });
-    }
-    this.snapshotSeq = res.snapshotSeq;
-    for (const u of res.updates) {
-      if (u.seq <= this.seq)
-        continue;
-      if (!this.ahead.has(u.seq))
-        this.ahead.set(u.seq, base64ToBytes(u.data));
-    }
-    this.drain();
-    this.dropAhead();
-  }
-  flushPending() {
-    if (this.socket.connected) {
-      for (const p of this.pending) {
-        if (p.sent)
-          continue;
-        const frame = { type: "update", doc: this.ref, ref: p.ref, data: p.data };
-        if (p.expectSeq !== undefined)
-          frame.expectSeq = p.expectSeq;
-        p.sent = this.socket.send(frame);
-      }
-      return;
-    }
-    this.flushHttp();
-  }
-  httpFlushing = false;
-  async flushHttp() {
-    if (this.httpFlushing)
-      return;
-    this.httpFlushing = true;
-    try {
-      while (!this.socket.connected && this.pending.length && !this.closed) {
-        const p = this.pending[0];
-        p.sent = true;
-        try {
-          const res = await this.client.request(this.path("/updates"), {
-            method: "POST",
-            body: {
-              data: p.data,
-              ...p.expectSeq !== undefined ? { expectSeq: p.expectSeq } : {},
-              ...this.socket.clientId ? { origin: this.socket.clientId } : {}
-            },
-            retry: false
-          });
-          this.pending.shift();
-          this.ownSeq(p, res.seq);
-        } catch (err) {
-          const e = err;
-          const status = e.status;
-          if (status !== undefined && status < 500 && status !== 429) {
-            this.pending.shift();
-            p.reject(Object.assign(new Error(e.message), {
-              code: typeof e.body?.code === "string" ? e.body.code : e.code,
-              status,
-              cause: err
-            }));
-            continue;
-          }
-          p.sent = false;
-          break;
-        }
-      }
-    } finally {
-      this.httpFlushing = false;
-    }
-  }
-  syncPolling() {
-    const want = this.loaded && !this.closed && !this.socket.connected;
-    if (want && !this.pollTimer) {
-      this.pollTimer = setInterval(() => {
-        if (this.pending.length)
-          this.flushHttp();
-        this.catchUp();
-      }, POLL_MS);
-    } else if (!want && this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-  }
-  read(after) {
-    return this.client.request(this.path(""), {
-      method: "GET",
-      query: { after },
-      retry: false
-    });
-  }
-  path(suffix) {
-    const { ns, collection, id } = this.ref;
-    const doc = [ns, collection, id].map(encodeURIComponent).join("/");
-    return `/api/v1/sync/${encodeURIComponent(this.workspaceId)}/docs/${doc}${suffix}`;
-  }
-  emitUpdate(data, info) {
-    emit(this.updateListeners, data, info);
-  }
-  emitPresence() {
-    emit(this.presenceListeners, this.presence());
-  }
-}
-
 // src/resources/sync/errors.ts
 var syncError = subsystemError;
 function isEpochMismatch(err) {
@@ -5449,154 +5200,108 @@ async function unifiedToken() {
 function unifiedApiUrl() {
   return config.client?.apiUrl ?? "";
 }
-function relayWsBase() {
-  const explicit = config.wsBaseUrl?.trim();
-  if (explicit)
-    return withApiPrefix(explicit);
-  const api = unifiedApiUrl().trim();
-  if (api && /^https?:\/\//i.test(api))
-    return withApiPrefix(api);
-  const origin = typeof location !== "undefined" ? location.origin : "http://localhost";
-  return `${origin}/api/v1`;
+
+// src/resources/sync/live.ts
+var [RETRY_MIN_MS, RETRY_MAX_MS] = [3000, 20000];
+var SIGN_WAIT_MS = 1e4;
+var ACCESS_ENDED = 4403;
+function retryDelay(tries, maxMs, minMs = 1000) {
+  return minMs + Math.random() * (Math.min(maxMs, minMs * 2 ** tries) - minMs);
+}
+function pageHidden() {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
 function withApiPrefix(base) {
   const trimmed = base.replace(/\/+$/, "");
   return /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
 }
-
-// src/resources/sync/live.ts
-var HIDDEN_CLOSE_MS = 60000;
-var BACKOFF_MIN_MS = 1000;
-var BACKOFF_MAX_MS = 30000;
-function withApiPrefix2(base) {
-  const trimmed = base.replace(/\/+$/, "");
-  return /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
-}
-function liveSocketUrl(client, workspaceId, explicit) {
+function liveSocketUrl(client, path, explicit) {
   const api = client.apiUrl.trim();
   const configured = localAgentsConfig().wsBaseUrl?.trim();
-  const base = explicit?.trim() && withApiPrefix2(explicit.trim()) || configured && withApiPrefix2(configured) || /^https?:\/\//i.test(api) && withApiPrefix2(api) || `${typeof location !== "undefined" ? location.origin : "http://localhost"}/api/v1`;
-  const url = new URL(`${base}/sync/${encodeURIComponent(workspaceId)}/live`);
+  const base = explicit?.trim() && withApiPrefix(explicit.trim()) || configured && withApiPrefix(configured) || /^https?:\/\//i.test(api) && withApiPrefix(api) || `${typeof location !== "undefined" ? location.origin : "http://localhost"}/api/v1`;
+  const url = new URL(`${base}${path}`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.toString();
 }
 
 class LiveSocket {
   client;
-  workspaceId;
+  path;
   opts;
+  onFrame;
+  onConnection;
   clientId = null;
+  heard = 0;
   ws = null;
-  holders = 0;
-  listeners = new Set;
-  connectListeners = new Set;
-  backoff = BACKOFF_MIN_MS;
+  opened = false;
+  barred = false;
+  awaited = false;
+  tries = 0;
   retryTimer = null;
-  hiddenTimer = null;
   WS;
-  onVisibility = () => this.visibilityChanged();
-  joins = new Map;
-  constructor(client, workspaceId, opts = {}) {
+  constructor(client, path, opts, onFrame, onConnection) {
     this.client = client;
-    this.workspaceId = workspaceId;
+    this.path = path;
     this.opts = opts;
+    this.onFrame = onFrame;
+    this.onConnection = onConnection;
     this.WS = opts.webSocket ?? globalThis.WebSocket;
   }
   get connected() {
     return this.clientId !== null;
   }
-  retain() {
-    this.holders += 1;
-    if (this.holders === 1) {
-      if (typeof document !== "undefined")
-        document.addEventListener("visibilitychange", this.onVisibility);
+  open() {
+    this.opened = true;
+    this.connect();
+  }
+  close() {
+    this.opened = false;
+    this.disconnect();
+  }
+  wake() {
+    this.awaited = this.barred;
+    if (!this.barred)
       this.connect();
-    }
-    let released = false;
-    return () => {
-      if (released)
-        return;
-      released = true;
-      this.holders -= 1;
-      if (this.holders === 0) {
-        if (typeof document !== "undefined")
-          document.removeEventListener("visibilitychange", this.onVisibility);
-        this.disconnect();
-      }
-    };
   }
-  onFrame(listener) {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
-  onConnection(listener) {
-    this.connectListeners.add(listener);
-    return () => this.connectListeners.delete(listener);
-  }
-  join(key, doc) {
-    const j = this.joins.get(key);
-    if (j)
-      j.count += 1;
-    else {
-      this.joins.set(key, { doc, count: 1 });
-      this.send({ type: "join", doc });
-    }
-  }
-  leave(key) {
-    const j = this.joins.get(key);
-    if (!j)
+  allow() {
+    if (!this.barred)
       return;
-    j.count -= 1;
-    if (j.count > 0)
-      return;
-    this.joins.delete(key);
-    this.send({ type: "leave", doc: j.doc });
+    this.barred = false;
+    if (this.awaited)
+      this.connect();
+    else
+      this.scheduleRetry();
+    this.awaited = false;
   }
-  echo(frame, from) {
-    for (const l of this.listeners)
-      if (l !== from)
-        emit([l], frame);
+  renewed(clientId, before) {
+    this.tries = 0;
+    if (this.heard > before)
+      return;
+    setTimeout(() => this.heard > before || this.drop(clientId), SIGN_WAIT_MS);
+  }
+  drop(clientId) {
+    if (this.clientId !== clientId)
+      return;
+    this.disconnect();
+    this.scheduleRetry();
   }
   send(frame) {
-    if (!this.connected || !this.ws)
-      return false;
+    if (!this.connected)
+      return;
     try {
-      this.ws.send(JSON.stringify(frame));
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  hidden() {
-    return typeof document !== "undefined" && document.visibilityState === "hidden";
-  }
-  visibilityChanged() {
-    if (!this.hidden()) {
-      if (this.hiddenTimer)
-        clearTimeout(this.hiddenTimer);
-      this.hiddenTimer = null;
-      if (this.holders > 0 && !this.ws)
-        this.connect();
-      return;
-    }
-    if (this.hiddenTimer || !this.ws)
-      return;
-    this.hiddenTimer = setTimeout(() => {
-      this.hiddenTimer = null;
-      if (this.hidden())
-        this.disconnect();
-    }, HIDDEN_CLOSE_MS);
+      this.ws?.send(JSON.stringify(frame));
+    } catch {}
   }
   async connect() {
-    if (!this.WS || this.ws || this.holders === 0 || this.hidden())
+    if (!this.WS || this.ws || !this.opened || pageHidden())
       return;
     if (this.retryTimer)
       clearTimeout(this.retryTimer);
     this.retryTimer = null;
     const token = await this.client.accessToken?.().catch(() => "");
-    if (this.ws || this.holders === 0)
+    if (this.ws || !this.opened)
       return;
-    const url = liveSocketUrl(this.client, this.workspaceId, this.opts.wsBaseUrl);
+    const url = liveSocketUrl(this.client, this.path, this.opts.wsBaseUrl);
     let ws;
     try {
       ws = token ? new this.WS(url, [`unified-bearer.${token}`]) : new this.WS(url);
@@ -5605,6 +5310,9 @@ class LiveSocket {
     }
     this.ws = ws;
     ws.onmessage = (e) => {
+      if (this.ws !== ws)
+        return;
+      this.heard++;
       let frame;
       try {
         frame = JSON.parse(String(e.data));
@@ -5613,41 +5321,31 @@ class LiveSocket {
       }
       if (frame.type === "hello") {
         this.clientId = String(frame.clientId);
-        this.backoff = BACKOFF_MIN_MS;
-        for (const j of this.joins.values())
-          this.send({ type: "join", doc: j.doc });
-        emit(this.connectListeners, true);
+        emit([this.onConnection], true);
         return;
       }
-      emit(this.listeners, frame);
+      emit([this.onFrame], frame);
     };
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       if (this.ws !== ws)
         return;
-      this.ws = null;
-      const was = this.connected;
-      this.clientId = null;
-      if (was)
-        emit(this.connectListeners, false);
+      this.barred = e.code === ACCESS_ENDED;
+      this.disconnect();
       this.scheduleRetry();
     };
   }
   scheduleRetry() {
-    if (this.holders === 0 || this.hidden() || this.retryTimer)
+    if (!this.opened || this.barred || pageHidden() || this.retryTimer)
       return;
-    const delay2 = this.backoff;
-    this.backoff = Math.min(this.backoff * 2, BACKOFF_MAX_MS);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       this.connect();
-    }, delay2);
+    }, retryDelay(++this.tries, RETRY_MAX_MS, RETRY_MIN_MS));
   }
   disconnect() {
     if (this.retryTimer)
       clearTimeout(this.retryTimer);
-    if (this.hiddenTimer)
-      clearTimeout(this.hiddenTimer);
-    this.retryTimer = this.hiddenTimer = null;
+    this.retryTimer = null;
     const ws = this.ws;
     this.ws = null;
     const was = this.connected;
@@ -5656,7 +5354,633 @@ class LiveSocket {
       ws?.close(1000);
     } catch {}
     if (was)
-      emit(this.connectListeners, false);
+      emit([this.onConnection], false);
+  }
+}
+
+// src/resources/sync/types.ts
+var MAX_UPDATE_BYTES = 256 * 1024;
+
+// src/resources/sync/doc.ts
+var [POLL_MIN_MS, POLL_MAX_MS] = [2250, 3750];
+var [RENEW_MIN_MS, RENEW_MAX_MS] = [16000, 20000];
+var GAP_WAIT_MS = 400;
+var TIMEOUT_MS = 15000;
+var LONG_READ_TIMEOUT_MS = 60000;
+var RETRY_MAX_MS2 = 15000;
+var MAX_PRESENCE_CHARS = 4096;
+var MAX_OUTLIVING_CHARS = 64 * 1024;
+var outlivingChars = 0;
+var sizeOf = ({ body }) => body.data.length + (body.snapshot?.length ?? 0) + 300;
+function outliving(client) {
+  const { options } = client;
+  const send = (url, init) => options.fetch(url, { ...init, keepalive: true });
+  const own = { ...options, fetch: send };
+  return new Proxy(client, { get: (c, key) => key === "options" ? own : Reflect.get(c, key) });
+}
+function codeOf(e) {
+  const code = typeof e.body?.code === "string" ? e.body.code : e.code;
+  return typeof code === "string" ? code : "network_error";
+}
+var STORED = new Error("already stored");
+var LOG_REPLACED = "doc_log_replaced";
+var logReplaced = () => Object.assign(new Error("the document's log was replaced"), { code: LOG_REPLACED });
+function isRefusal({ status }) {
+  return status !== undefined && status >= 400 && status < 500 && ![401, 408, 429].includes(status);
+}
+function decodeRead(res) {
+  return {
+    snapshot: res.snapshot ? base64ToBytes(res.snapshot) : null,
+    updates: res.updates.map((u) => base64ToBytes(u.data)),
+    seq: res.seq
+  };
+}
+
+class SyncDoc {
+  client;
+  ref;
+  onClose;
+  seq = 0;
+  snapshotSeq = 0;
+  closed = false;
+  loaded = false;
+  logId = null;
+  stale = false;
+  ahead = new Map;
+  pending = [];
+  reason = null;
+  noAccess = null;
+  pumping = false;
+  wake = null;
+  slow = false;
+  msPerChar = 1 / 50;
+  updateListeners = new Set;
+  presenceListeners = new Set;
+  peers = new Map;
+  myPresence = null;
+  gapTimer = null;
+  readTimer;
+  catchingUp = null;
+  readWanted = false;
+  renewWanted = false;
+  socket;
+  route;
+  onVisibility = (e) => {
+    if (pageHidden())
+      return this.sendAll();
+    if (e.type === "pagehide")
+      return;
+    this.socket.wake();
+    this.refresh();
+  };
+  constructor(client, workspaceId, ref, socketOpts, onClose) {
+    this.client = client;
+    this.ref = ref;
+    this.onClose = onClose;
+    const doc = [ref.ns, ref.collection, ref.id].map(encodeURIComponent).join("/");
+    this.route = `/sync/${encodeURIComponent(workspaceId)}/docs/${doc}`;
+    this.socket = new LiveSocket(client, `${this.route}/live`, socketOpts, (f) => this.onFrame(f), (c) => this.onConnection(c));
+  }
+  async load() {
+    if (this.closed)
+      throw new Error("SyncDoc is closed");
+    if (typeof document !== "undefined")
+      document.addEventListener("visibilitychange", this.onVisibility);
+    globalThis.addEventListener?.("pagehide", this.onVisibility);
+    this.socket.open();
+    const res = await this.read(0);
+    if (this.closed)
+      throw new Error("SyncDoc is closed");
+    this.seq = Math.max(this.seq, res.seq);
+    if (res.logId && res.logId !== this.logId)
+      this.ahead.clear();
+    this.logId = res.logId ?? this.logId;
+    this.loaded = true;
+    setTimeout(() => this.arrived(), 0);
+    this.scheduleReads();
+    if (this.readWanted)
+      this.catchUp();
+    return decodeRead(res);
+  }
+  async readFrom(after = 0) {
+    const res = await this.read(after);
+    if (!this.isOurs(res.logId)) {
+      this.catchUp();
+      throw logReplaced();
+    }
+    this.drain();
+    return decodeRead(res);
+  }
+  onUpdate(listener) {
+    this.updateListeners.add(listener);
+    return () => this.updateListeners.delete(listener);
+  }
+  append(data, opts = {}) {
+    if (this.closed)
+      return Promise.reject(new Error("SyncDoc is closed"));
+    return new Promise((resolve, reject) => {
+      const { orState, marker = false } = opts;
+      const several = Array.isArray(data);
+      const rebuild = !!orState && !several && data.length > MAX_UPDATE_BYTES;
+      const body = {
+        op: crypto.randomUUID(),
+        data: rebuild || several ? "" : bytesToBase64(data),
+        ...opts.expectSeq !== undefined ? { expectSeq: opts.expectSeq } : {},
+        ...opts.snapshot ? { snapshot: bytesToBase64(opts.snapshot) } : {}
+      };
+      const how = { parts: null, orState, marker, madeFor: null, replaced: false, rebuild };
+      const p = { body, ...how, resolve, reject, abort: null, outlives: false };
+      if (several)
+        this.startParts(p, data);
+      this.pending.push(p);
+      this.pump();
+      if (pageHidden())
+        this.sendAll();
+    });
+  }
+  get unsaved() {
+    const count = this.pending.length;
+    if (this.stale || this.held)
+      return { count, reason: LOG_REPLACED };
+    return { count, reason: (count ? this.reason : null) ?? (this.closed ? null : this.noAccess) };
+  }
+  get held() {
+    return this.pending.some((p) => this.isHeld(p));
+  }
+  isHeld({ orState, madeFor }) {
+    return !orState && madeFor !== null && madeFor !== this.logId;
+  }
+  async snapshot(state, seq) {
+    const { logId } = this;
+    const res = await this.post("/snapshot", {
+      data: bytesToBase64(state),
+      seq
+    });
+    if (logId === this.logId)
+      this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
+  }
+  setPresence(state) {
+    if (state && JSON.stringify(state).length > MAX_PRESENCE_CHARS)
+      throw syncError("invalid_input", `presence is over ${MAX_PRESENCE_CHARS} characters`);
+    this.myPresence = state ?? null;
+    this.socket.send({ type: "presence", state: this.myPresence });
+  }
+  presence() {
+    return [...this.peers.values()];
+  }
+  onPresence(listener) {
+    this.presenceListeners.add(listener);
+    return () => this.presenceListeners.delete(listener);
+  }
+  get live() {
+    return this.socket.connected;
+  }
+  close() {
+    if (this.closed)
+      return;
+    this.closed = true;
+    if (!this.pumping)
+      this.leavePage();
+    this.socket.close();
+    if (this.gapTimer)
+      clearTimeout(this.gapTimer);
+    this.scheduleReads();
+    this.updateListeners.clear();
+    this.handBack();
+    this.onClose();
+  }
+  leavePage() {
+    if (typeof document !== "undefined")
+      document.removeEventListener("visibilitychange", this.onVisibility);
+    globalThis.removeEventListener?.("pagehide", this.onVisibility);
+  }
+  onFrame(frame) {
+    if (frame.type === "update") {
+      if (frame.logId !== this.logId)
+        return void this.catchUp();
+      const seq = Number(frame.seq);
+      this.settle(frame.op, seq);
+      if (seq > this.seq && !this.ahead.has(seq))
+        this.ahead.set(seq, base64ToBytes(String(frame.data)));
+      this.arrived();
+    } else if (frame.type === "presence") {
+      const clientId = String(frame.clientId);
+      if (frame.state === null || frame.state === undefined)
+        this.peers.delete(clientId);
+      else
+        this.peers.set(clientId, { clientId, userId: String(frame.userId), state: frame.state });
+      this.emitPresence();
+    }
+  }
+  onConnection(connected) {
+    if (this.closed)
+      return;
+    if (connected) {
+      if (this.myPresence !== null)
+        this.socket.send({ type: "presence", state: this.myPresence });
+      this.catchUp();
+      this.wake?.();
+    } else if (this.peers.size) {
+      this.peers.clear();
+      this.emitPresence();
+    }
+    this.scheduleReads();
+  }
+  drain() {
+    if (!this.loaded)
+      return;
+    for (const seq of this.ahead.keys())
+      if (seq <= this.seq)
+        this.ahead.delete(seq);
+    for (let next = this.seq + 1;this.ahead.has(next); next++) {
+      const data = this.ahead.get(next);
+      this.ahead.delete(next);
+      this.seq = next;
+      if (data)
+        this.emitUpdate(data, { seq: next, snapshot: false, replay: false });
+    }
+  }
+  arrived() {
+    this.drain();
+    if (!this.loaded || this.closed || !this.ahead.size || this.gapTimer)
+      return;
+    this.gapTimer = setTimeout(() => {
+      this.gapTimer = null;
+      if (this.ahead.size)
+        this.catchUp();
+    }, GAP_WAIT_MS);
+  }
+  catchUp() {
+    this.readWanted = true;
+    if (!this.loaded)
+      return Promise.resolve();
+    this.catchingUp ??= this.doCatchUp();
+    return this.catchingUp;
+  }
+  async doCatchUp() {
+    try {
+      while (this.readWanted) {
+        this.readWanted = false;
+        const clientId = this.renewWanted ? this.socket.clientId : null;
+        this.renewWanted = false;
+        const { logId } = this;
+        try {
+          const res = await this.read(this.seq, clientId);
+          this.slow = false;
+          const replay = res.logId !== this.logId;
+          if (replay && this.logId !== logId) {
+            this.readWanted = true;
+            continue;
+          }
+          if (replay)
+            this.adopt(res);
+          this.stale = false;
+          this.deliver(res, replay);
+          this.pump();
+        } catch (err) {
+          const e = err;
+          this.slow = !this.slow && codeOf(e) === "timeout";
+          if (e.status === 401)
+            this.noAccess = "sign_in_again";
+          else if (isRefusal(e))
+            this.noAccess = codeOf(e);
+        }
+      }
+    } finally {
+      this.catchingUp = null;
+    }
+  }
+  isOurs(logId) {
+    if (!this.loaded)
+      return true;
+    this.logId ??= logId;
+    return logId === this.logId;
+  }
+  adopt(res) {
+    for (const p of this.pending)
+      p.madeFor ??= this.logId;
+    this.logId = res.logId;
+    this.seq = 0;
+    this.snapshotSeq = 0;
+    this.ahead.clear();
+    for (const u of res.updates)
+      if (u.op)
+        this.settle(u.op, u.seq, true);
+    for (const p of this.pending) {
+      p.rebuild = p.replaced = !!p.orState;
+      p.abort?.abort(logReplaced());
+    }
+    this.handBack();
+    this.wake?.();
+    this.emitUpdate(new Uint8Array, { seq: 0, snapshot: true, replay: true });
+  }
+  handBack() {
+    if (!this.closed || !this.held)
+      return;
+    for (const p of this.pending.splice(0)) {
+      if (this.isHeld(p))
+        p.reject(logReplaced());
+      else
+        this.pending.push(p);
+    }
+  }
+  deliver(res, replay) {
+    const from = replay ? 0 : this.seq;
+    if (res.snapshot && res.snapshotSeq > from) {
+      this.seq = Math.max(this.seq, res.snapshotSeq);
+      const info = { seq: res.snapshotSeq, snapshot: true, replay };
+      this.emitUpdate(base64ToBytes(res.snapshot), info);
+    }
+    for (const u of res.updates) {
+      if (u.seq <= from)
+        continue;
+      const own = !replay && this.ahead.get(u.seq) === null;
+      this.seq = Math.max(this.seq, u.seq);
+      if (!own)
+        this.emitUpdate(base64ToBytes(u.data), { seq: u.seq, snapshot: false, replay });
+    }
+    this.drain();
+  }
+  scheduleReads() {
+    clearTimeout(this.readTimer);
+    if (!this.loaded || this.closed)
+      return;
+    const [min, max] = this.live ? [RENEW_MIN_MS, RENEW_MAX_MS] : [POLL_MIN_MS, POLL_MAX_MS];
+    this.readTimer = setTimeout(() => {
+      this.scheduleReads();
+      if (!pageHidden() || this.held)
+        this.refresh();
+    }, min + Math.random() * (max - min));
+  }
+  refresh() {
+    this.renewWanted = true;
+    this.catchUp();
+  }
+  settle(op, seq, byRead = false) {
+    const p = this.pending.find((p2) => p2.body.op === op);
+    if (!p)
+      return;
+    const { body, parts } = p;
+    if (byRead)
+      this.post("/updates", body).catch(() => {});
+    if (seq > this.seq)
+      this.ahead.set(seq, p.marker ? new Uint8Array : null);
+    if (body.snapshot)
+      this.snapshotSeq = Math.max(this.snapshotSeq, seq);
+    if (parts) {
+      if (!parts.at)
+        parts.first = seq;
+      parts.last = seq;
+      p.body = { op: crypto.randomUUID(), data: parts.data[++parts.at] ?? "" };
+    } else {
+      this.drop(p);
+      p.resolve({ seq });
+    }
+    p.abort?.abort(STORED);
+    this.wake?.();
+  }
+  startParts(p, updates) {
+    const data = updates.map(bytesToBase64);
+    p.parts = { data, at: 0, first: 0, last: 0 };
+    p.body = { op: crypto.randomUUID(), data: data[0] };
+  }
+  async finish(p, parts) {
+    const start = parts.first - 1;
+    const inRow = parts.last - start === parts.data.length;
+    let log = await this.read(inRow ? parts.last : start);
+    const isCovered = this.snapshotSeq > start;
+    if (inRow && isCovered)
+      log = await this.read(start);
+    if (p.rebuild || !this.isOurs(log.logId))
+      throw logReplaced();
+    const again = !inRow || isCovered ? p.orState?.again?.(decodeRead(log)) : null;
+    if (again)
+      return this.startParts(p, again);
+    this.drop(p);
+    p.resolve({ seq: parts.last });
+  }
+  async pump() {
+    if (this.pumping)
+      return;
+    this.pumping = true;
+    let tries = 0;
+    let redone = null;
+    for (;; ) {
+      const p = this.pending.find((p2) => !this.isHeld(p2));
+      if (!p)
+        break;
+      try {
+        await this.trySend(p, tries > 0);
+        tries = 0;
+      } catch (err) {
+        const e = err;
+        const code = codeOf(e);
+        const redo = p.orState && (code === "doc_log_full" || code === "doc_seq_conflict");
+        if (redo)
+          p.rebuild = true;
+        if (err === STORED || !this.pending.includes(p) || this.isHeld(p)) {
+          tries = 0;
+        } else if (redo && redone !== p) {
+          redone = p;
+          tries = 1;
+          continue;
+        } else if (isRefusal(e) && !redo && code !== LOG_REPLACED) {
+          this.drop(p);
+          p.reject(Object.assign(new Error(e.message), { code, status: e.status, cause: err }));
+          continue;
+        } else {
+          this.reason = e.status === 401 ? "sign_in_again" : code;
+          tries = redo ? 1 : tries + 1;
+          await this.wait(retryDelay(tries, RETRY_MAX_MS2));
+          continue;
+        }
+      }
+      this.reason = null;
+      if (this.noAccess)
+        this.refresh();
+    }
+    this.reason = null;
+    this.pumping = false;
+    if (this.closed)
+      this.leavePage();
+  }
+  fits(p) {
+    return outlivingChars + sizeOf(p) <= MAX_OUTLIVING_CHARS;
+  }
+  sendAll() {
+    for (const p of this.pending) {
+      if (this.isHeld(p) || p.rebuild)
+        return;
+      if (!p.outlives && p.body.data) {
+        if (!this.fits(p))
+          return;
+        this.store(p).catch(() => {});
+      }
+      if (!p.orState && !p.marker)
+        return;
+    }
+  }
+  async store(p, abort) {
+    const { body } = p;
+    const size = pageHidden() && this.fits(p) ? sizeOf(p) : 0;
+    outlivingChars += size;
+    if (size)
+      p.outlives = true;
+    let res;
+    try {
+      res = await this.post("/updates", body, abort, size > 0);
+    } finally {
+      outlivingChars -= size;
+      if (size)
+        p.outlives = false;
+    }
+    if (typeof res?.seq !== "number")
+      throw new Error("the server's answer has no seq");
+    if (!this.loaded && res.logId !== this.logId) {
+      this.ahead.clear();
+      this.logId = res.logId;
+    }
+    if (!this.isOurs(res.logId))
+      throw logReplaced();
+    this.settle(body.op, res.seq);
+    this.arrived();
+  }
+  drop(p) {
+    this.pending.splice(this.pending.indexOf(p), 1);
+  }
+  async trySend(p, again) {
+    if (again) {
+      await this.catchUp();
+      if (!this.pending.includes(p))
+        return;
+    }
+    if (this.stale || this.isHeld(p))
+      throw logReplaced();
+    if (p.rebuild && p.orState) {
+      const log = await this.read(0);
+      if (!this.pending.includes(p))
+        return;
+      if (!this.isOurs(log.logId))
+        throw logReplaced();
+      let state;
+      try {
+        state = p.orState.state(decodeRead(log), p.replaced);
+      } catch (err) {
+        this.drop(p);
+        return p.reject(err);
+      }
+      p.body = {
+        op: crypto.randomUUID(),
+        data: bytesToBase64(p.orState.marker),
+        expectSeq: log.seq,
+        snapshot: bytesToBase64(state)
+      };
+      p.parts = null;
+      p.marker = true;
+      p.rebuild = false;
+    }
+    if (p.parts && p.parts.at === p.parts.data.length)
+      return this.finish(p, p.parts);
+    p.abort = new AbortController;
+    await this.store(p, p.abort);
+  }
+  wait(ms) {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        globalThis.removeEventListener?.("online", done);
+        this.wake = null;
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      globalThis.addEventListener?.("online", done);
+      this.wake = done;
+    });
+  }
+  async read(after, clientId = null) {
+    const out = { logId: this.logId, seq: 0, snapshotSeq: 0, snapshot: null, updates: [] };
+    const long = this.slow || after === 0 || after < Math.max(this.seq, this.snapshotSeq);
+    let ms = long ? LONG_READ_TIMEOUT_MS : TIMEOUT_MS;
+    let compacted = 0;
+    let from = after;
+    const { heard } = this.socket;
+    for (let renew = clientId;; renew = null) {
+      const page = renew ? await this.request("/live", { method: "POST", body: { clientId: renew, after: from } }, ms) : await this.request("", { method: "GET", query: { after: from } }, ms);
+      if (renew && page.live === false)
+        this.socket.drop(renew);
+      else if (renew)
+        this.socket.renewed(renew, heard);
+      if (page.logId !== out.logId) {
+        const restart = out.logId !== null && from > 0;
+        Object.assign(out, { logId: page.logId, snapshotSeq: 0, snapshot: null, updates: [] });
+        if (restart) {
+          from = compacted = 0;
+          ms = LONG_READ_TIMEOUT_MS;
+          continue;
+        }
+      }
+      const ours = this.isOurs(page.logId);
+      if (!ours)
+        this.stale = true;
+      else
+        for (const u of page.updates)
+          if (u.op)
+            this.settle(u.op, u.seq, true);
+      compacted = page.snapshotSeq ?? compacted;
+      if (page.snapshot) {
+        out.snapshot = page.snapshot;
+        out.snapshotSeq = compacted;
+        out.updates = [];
+      }
+      out.updates = out.updates.concat(page.updates);
+      out.seq = page.seq;
+      if (!page.more)
+        break;
+      const last = page.updates.at(-1)?.seq ?? compacted;
+      if (last <= from)
+        throw new Error("the document read made no progress");
+      from = last;
+    }
+    if (this.isOurs(out.logId))
+      this.snapshotSeq = Math.max(this.snapshotSeq, compacted);
+    this.noAccess = null;
+    this.socket.allow();
+    return out;
+  }
+  async post(suffix, body, abort, outlives = false) {
+    const { snapshot, data } = body;
+    const ms = TIMEOUT_MS + (snapshot ?? data).length * this.msPerChar;
+    const log = this.loaded && this.logId ? { logId: this.logId } : {};
+    try {
+      return await this.request(suffix, { method: "POST", body: { ...body, ...log } }, ms, abort, outlives ? outliving(this.client) : this.client);
+    } catch (err) {
+      if (codeOf(err) === "timeout")
+        this.msPerChar = Math.min(this.msPerChar * 2, 0.1);
+      if (err.status === 409 && codeOf(err) === LOG_REPLACED) {
+        this.stale = true;
+        this.catchUp();
+      }
+      throw err;
+    }
+  }
+  request(suffix, options, ms, abort = new AbortController, client = this.client) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        abort.abort(Object.assign(new Error("the request timed out"), { code: "timeout" }));
+      }, ms);
+      abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true });
+      client.request(`/api/v1${this.route}${suffix}`, {
+        ...options,
+        retry: false,
+        signal: abort.signal
+      }).then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+  }
+  emitUpdate(data, info) {
+    emit(this.updateListeners, data, info);
+  }
+  emitPresence() {
+    emit(this.presenceListeners, this.presence());
   }
 }
 
@@ -5777,10 +6101,7 @@ class WorkspaceSync {
   loopPromise = null;
   saveTimer = null;
   abort = new AbortController;
-  live;
   socketOpts;
-  liveSocket = null;
-  releaseLive = null;
   docs = new Set;
   constructor(client, workspaceId, backend = null, opts = {}, timing = defaultTiming) {
     this.client = client;
@@ -5788,7 +6109,6 @@ class WorkspaceSync {
     this.backend = backend;
     this.timing = timing;
     this.pollIntervalMs = Math.max(MIN_POLL_MS, opts.pollIntervalMs ?? DEFAULT_POLL_MS);
-    this.live = opts.live === true;
     this.socketOpts = {
       ...opts.wsBaseUrl !== undefined ? { wsBaseUrl: opts.wsBaseUrl } : {},
       ...opts.webSocket !== undefined ? { webSocket: opts.webSocket } : {}
@@ -5802,8 +6122,6 @@ class WorkspaceSync {
   async stop() {
     this.running = false;
     this.abort.abort();
-    this.releaseLive?.();
-    this.releaseLive = null;
     for (const d of [...this.docs])
       d.close();
     if (this.saveTimer) {
@@ -5823,21 +6141,9 @@ class WorkspaceSync {
     return this.syncInflight;
   }
   doc(ref) {
-    const d = new SyncDoc(this.client, this.workspaceId, { ...ref }, this.socket(), () => this.docs.delete(d));
+    const d = new SyncDoc(this.client, this.workspaceId, { ...ref }, this.socketOpts, () => this.docs.delete(d));
     this.docs.add(d);
     return d;
-  }
-  socket() {
-    if (!this.liveSocket) {
-      this.liveSocket = new LiveSocket(this.client, this.workspaceId, this.socketOpts);
-      const syncIf = (changed) => {
-        if (changed && this.running)
-          this.sync().catch(() => {});
-      };
-      this.liveSocket.onFrame((f) => syncIf(f.type === "poke"));
-      this.liveSocket.onConnection(syncIf);
-    }
-    return this.liveSocket;
   }
   collection(ns, collection) {
     const cpk = cpkOf(ns, collection);
@@ -5914,8 +6220,6 @@ class WorkspaceSync {
   }
   async doStart() {
     this.running = true;
-    if (this.live)
-      this.releaseLive = this.socket().retain();
     if (this.backend) {
       this.setStatus({ state: "hydrating" });
       try {
@@ -6818,8 +7122,9 @@ var WAKE_TIMEOUT_MS = 1e4;
 var WAKE_RETRY_MS = 500;
 var PING_INTERVAL_MS = 25000;
 var TICKET_REFRESH_MARGIN_MS = 5000;
-var BACKOFF_MIN_MS2 = 500;
-var BACKOFF_MAX_MS2 = 15000;
+var BACKOFF_MIN_MS = 500;
+var BACKOFF_MAX_MS = 15000;
+var RENEW_AFTER_MS = 5.5 * 60 * 60000;
 var DECLINED = "That computer declined this device.";
 async function listRelayHosts() {
   const token = await unifiedToken();
@@ -6877,11 +7182,6 @@ async function postRelayPresence(presence) {
     answer: res.ok ? await res.json() : null
   };
 }
-function relayWsUrl(path) {
-  const url = new URL(`${relayWsBase()}/relay${path}`);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  return url.toString();
-}
 
 class RelayTicketError extends Error {
   fatal;
@@ -6904,7 +7204,8 @@ async function fetchRelayTicket(hostDeviceId) {
   if (!res)
     throw new RelayTicketError("Not signed in.", true);
   if (res.status === 503) {
-    throw new RelayTicketError("The relay hub isn't available right now.", true);
+    const { code } = await res.json().catch(() => ({}));
+    throw new RelayTicketError("The relay hub isn't available right now.", code === "no_hub");
   }
   if (res.status === 401)
     throw new RelayTicketError("Relay sign-in was refused.", true);
@@ -6967,19 +7268,35 @@ function createConnection(deviceId) {
   const lastError = new Observable(null);
   const pending = new Map;
   const runs = new Map;
+  const calls = new Map;
   const readyWaiters = [];
   let socket = null;
-  let backoff = BACKOFF_MIN_MS2;
+  let age = 0;
+  let agedAt = 0;
+  let backoff = BACKOFF_MIN_MS;
   let retryTimer = null;
   let closedByUs = false;
   let opening = false;
   let wakeUntil = 0;
   let ticket = null;
-  let pingTimer = null;
-  function stopPing() {
-    if (pingTimer)
-      clearInterval(pingTimer);
-    pingTimer = null;
+  function socketAge() {
+    const now = Date.now();
+    age += Math.max(0, now - agedAt);
+    agedAt = now;
+    return age;
+  }
+  function setAside() {
+    const old = socket;
+    socket = null;
+    wakeUntil = 0;
+    closeIfDone(old);
+    approval.set("unknown");
+    connected.set(false);
+  }
+  function closeIfDone(ws) {
+    const busy = [...runs.values(), ...pending.values()].some((entry) => entry.ws === ws);
+    if (ws !== socket && !busy)
+      ws?.close();
   }
   function settleReady() {
     if (approval.get() !== "approved" || !connected.get())
@@ -7002,24 +7319,24 @@ function createConnection(deviceId) {
       return DECLINED;
     return "That computer didn't answer in time.";
   }
-  function send(frame) {
-    if (socket?.readyState !== 1) {
+  function send(frame, ws = socket) {
+    if (ws?.readyState !== 1) {
       throw new Error("Not connected to that computer.");
     }
-    socket.send(JSON.stringify(frame));
+    ws.send(JSON.stringify(frame));
   }
-  function trySend(frame) {
+  function trySend(frame, ws) {
     try {
-      send(frame);
+      send(frame, ws);
     } catch {}
   }
   function request(frame, timeoutMs = REQUEST_TIMEOUT_MS2) {
     const id = crypto.randomUUID();
     return new Promise((resolve, reject) => {
-      const entry = { resolve, reject };
+      const entry = { resolve, reject, ws: socket };
       if (timeoutMs !== null) {
         entry.timer = setTimeout(() => {
-          pending.delete(id);
+          takePending(id);
           reject(new Error("The other computer didn't answer in time."));
         }, timeoutMs);
       }
@@ -7032,13 +7349,21 @@ function createConnection(deviceId) {
       }
     });
   }
+  function take(from, id) {
+    const entry = from.get(id);
+    from.delete(id);
+    if (entry)
+      closeIfDone(entry.ws);
+    return entry;
+  }
   function takePending(id) {
-    const entry = pending.get(id);
-    pending.delete(id);
+    const entry = take(pending, id);
     clearTimeout(entry?.timer);
     return entry;
   }
-  function handleFrame(frame) {
+  function handleFrame(frame, ws) {
+    if (ws !== socket && (frame.type === "attached" || frame.type === "approval"))
+      return;
     switch (frame.type) {
       case "attached": {
         const h = frame.host;
@@ -7059,7 +7384,7 @@ function createConnection(deviceId) {
       case "host-closed":
         if (runs.size)
           lastError.set("That computer went offline.");
-        endAllRuns("the host went offline");
+        endAllRuns("the host went offline", ws);
         break;
       case "detect-result":
       case "cursor-models-result":
@@ -7071,19 +7396,20 @@ function createConnection(deviceId) {
         break;
       case "exit": {
         const runId = typeof frame.runId === "string" ? frame.runId : "";
-        const run = runs.get(runId);
-        if (!run)
-          break;
-        runs.delete(runId);
-        dispatchRunEvent("exit", frame, run);
+        const run = take(runs, runId);
+        if (run)
+          dispatchRunEvent("exit", frame, run.handlers);
         break;
       }
       case "line":
       case "mcp-list":
       case "mcp-call": {
         const run = typeof frame.runId === "string" ? runs.get(frame.runId) : undefined;
-        if (run)
-          dispatchRunEvent(frame.type, frame, run);
+        if (!run)
+          break;
+        if (frame.type !== "line" && typeof frame.id === "string")
+          calls.set(frame.id, ws);
+        dispatchRunEvent(frame.type, frame, run.handlers);
         break;
       }
       case "error": {
@@ -7092,22 +7418,27 @@ function createConnection(deviceId) {
         if (typeof frame.id === "string")
           takePending(frame.id)?.reject(new Error(message));
         if (typeof frame.runId === "string") {
-          const run = runs.get(frame.runId);
-          if (run) {
-            runs.delete(frame.runId);
-            run.onExit({ code: null, canceled: false, stderr: message });
-          }
+          const run = take(runs, frame.runId);
+          run?.handlers.onExit({ code: null, canceled: false, stderr: message });
         }
         break;
       }
     }
   }
-  function endAllRuns(reason) {
-    for (const [runId, handlers] of [...runs]) {
-      runs.delete(runId);
-      handlers.onExit({ code: null, canceled: false, stderr: `Relay connection lost: ${reason}` });
+  function endAllRuns(reason, ws) {
+    for (const [runId, run] of [...runs]) {
+      if (ws && run.ws !== ws)
+        continue;
+      take(runs, runId);
+      run.handlers.onExit({
+        code: null,
+        canceled: false,
+        stderr: `Relay connection lost: ${reason}`
+      });
     }
-    for (const id of [...pending.keys()]) {
+    for (const [id, entry] of [...pending]) {
+      if (ws && entry.ws !== ws)
+        continue;
       takePending(id)?.reject(new Error(`Relay connection lost: ${reason}`));
     }
   }
@@ -7158,16 +7489,20 @@ function createConnection(deviceId) {
       return;
     }
     let opened = false;
+    let ping;
     socket = ws;
+    age = 0;
+    agedAt = Date.now();
     ws.onopen = () => {
       opened = true;
-      stopPing();
-      pingTimer = setInterval(() => {
-        if (ws.readyState === 1)
-          ws.send("ping");
+      ping = setInterval(() => {
+        if (ws.readyState !== 1)
+          return clearInterval(ping);
+        socketAge();
+        ws.send("ping");
       }, PING_INTERVAL_MS);
       connected.set(true);
-      backoff = BACKOFF_MIN_MS2;
+      backoff = BACKOFF_MIN_MS;
       lastError.set(null);
     };
     ws.onmessage = (event) => {
@@ -7179,16 +7514,17 @@ function createConnection(deviceId) {
       } catch {
         return;
       }
-      handleFrame(frame);
+      handleFrame(frame, ws);
     };
     ws.onclose = (event) => {
+      clearInterval(ping);
+      if (socket !== ws)
+        return endAllRuns("socket closed", ws);
       connected.set(false);
-      stopPing();
       if (!opened && event.code < 4000)
         ticket = null;
-      if (socket === ws)
-        socket = null;
-      endAllRuns("socket closed");
+      socket = null;
+      endAllRuns("socket closed", ws);
       if (event.code === 4403) {
         wakeUntil = 0;
         approval.set("denied");
@@ -7204,7 +7540,8 @@ function createConnection(deviceId) {
         scheduleRetry();
     };
     ws.onerror = () => {
-      lastError.set("Relay connection error.");
+      if (socket === ws)
+        lastError.set("Relay connection error.");
     };
   }
   function scheduleRetry(fixedMs) {
@@ -7212,7 +7549,7 @@ function createConnection(deviceId) {
       return;
     const delay2 = fixedMs ?? backoff;
     if (fixedMs === undefined)
-      backoff = Math.min(backoff * 2, BACKOFF_MAX_MS2);
+      backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
     retryTimer = setTimeout(() => {
       retryTimer = null;
       open();
@@ -7230,6 +7567,8 @@ function createConnection(deviceId) {
     host,
     lastError,
     ready(timeoutMs = REQUEST_TIMEOUT_MS2) {
+      if (socket && approval.get() === "approved" && socketAge() >= RENEW_AFTER_MS)
+        setAside();
       if (connected.get() && approval.get() === "approved")
         return Promise.resolve();
       if (approval.get() === "denied") {
@@ -7283,19 +7622,20 @@ function createConnection(deviceId) {
     },
     async startRun(args, handlers) {
       await conn.ready();
-      runs.set(args.runId, handlers);
+      runs.set(args.runId, { handlers, ws: socket });
       try {
         send({ type: "start", ...args });
       } catch (err) {
-        runs.delete(args.runId);
+        take(runs, args.runId);
         throw err;
       }
     },
     stopRun(runId) {
-      trySend({ type: "stop", runId });
+      trySend({ type: "stop", runId }, runs.get(runId)?.ws);
     },
     mcpResult(id, result) {
-      trySend({ type: "mcp-result", id, result });
+      trySend({ type: "mcp-result", id, result }, calls.get(id));
+      calls.delete(id);
     },
     close() {
       closedByUs = true;
@@ -7304,7 +7644,6 @@ function createConnection(deviceId) {
         retryTimer = null;
       }
       endAllRuns("disconnected");
-      stopPing();
       socket?.close();
       socket = null;
       connected.set(false);
@@ -10315,7 +10654,6 @@ export {
   refreshLocalAgents,
   refreshRelayHosts,
   relayStatus,
-  relayWsUrl,
   resolveLocalAgentSource,
   resolveSourceFor,
   roleFor,
@@ -10347,5 +10685,5 @@ export {
   webTools
 };
 
-//# debugId=A8DA1085B2CC7BCF64756E2164756E21
+//# debugId=B9C74035A04B8D1A64756E2164756E21
 //# sourceMappingURL=index.js.map

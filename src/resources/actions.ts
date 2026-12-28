@@ -54,11 +54,76 @@ export type InvocationResult =
   | { status: "pending" }
   | { status: "done"; result?: unknown; error?: { code: string; message: string } };
 
+/** What the server does with an account action: `major` waits for the person to allow it. */
+export type AccountActionEffect = "read" | "edit" | "major";
+
+/** An app whose data in the account can be read and changed without the app. */
+export interface AccountApp {
+  id: string;
+  name: string;
+  actions: {
+    id: string;
+    description: string;
+    effect: AccountActionEffect;
+    /** JSON Schema of the arguments. */
+    params: Record<string, unknown>;
+  }[];
+}
+
+/** A change the server worked out and has not made. */
+export interface HeldChange {
+  id: string;
+  summary: string;
+  preview: { kind: "add" | "del" | "same"; text: string }[];
+  /** ISO-8601. After this it can't be allowed any more. */
+  expiresAt: string;
+}
+
+export type AccountActionResult =
+  | { status: "done"; result: unknown }
+  | { status: "needs_approval"; approval: HeldChange }
+  /** It was allowed, but the data changed after it was worked out. Nothing was written. */
+  | { status: "changed" };
+
 /** A handler for one action: receives the invocation args, returns a JSON result. */
 export type ActionHandler = (args: unknown) => Promise<unknown> | unknown;
 
 export class Actions {
   constructor(private readonly client: Core) {}
+
+  // ── Account actions ─────────────────────────────────────────────────────────
+
+  /** The apps the server can act on by itself, installed or not, and what each can do. */
+  async accountApps(): Promise<AccountApp[]> {
+    const res = await this.client.request<{ apps: AccountApp[] }>("/api/v1/apps/actions", {
+      method: "GET",
+      // A chat turn waits for this list, so with no connection it fails at once.
+      retry: false,
+    });
+    return res.apps;
+  }
+
+  /**
+   * Run an account action. A big change comes back as `needs_approval` with nothing
+   * written: once the person has allowed it from their own sign-in, call this again
+   * with `approvalId` to make exactly that change. The arguments are then ignored.
+   */
+  runAccount(
+    appId: string,
+    actionId: string,
+    args: Record<string, unknown> = {},
+    options: { approvalId?: string; signal?: AbortSignal } = {},
+  ): Promise<AccountActionResult> {
+    const { approvalId, signal } = options;
+    return this.client.request<AccountActionResult>(
+      `/api/v1/apps/${encodeURIComponent(appId)}/actions/${encodeURIComponent(actionId)}`,
+      {
+        method: "POST",
+        body: approvalId ? { approvalId } : { args },
+        ...(signal ? { signal } : {}),
+      },
+    );
+  }
 
   // ── Developer app registration (§2a) ─────────────────────────────────────────
 

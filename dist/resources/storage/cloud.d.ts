@@ -4,6 +4,7 @@ export declare class CloudStorageBackend implements StorageBackend {
     private readonly client;
     readonly name = "cloud";
     private readonly lanes;
+    private readonly held;
     constructor(client: Core);
     private lane;
     private drain;

@@ -1,11 +1,19 @@
 import type { Core } from "../core/core.js";
 export type TargetKind = "object" | "file";
-/** A user-owned project container. */
+export type ProjectRole = "owner" | "editor" | "viewer";
+/** Someone the project was shared with. An older server says `member`: it may read. */
+export interface ProjectMember {
+    userId: string;
+    role: ProjectRole | "member";
+}
+/** A project: the caller's own, or one that was shared with them. */
 export interface Project {
     id: string;
     name: string;
     metadata: Record<string, unknown>;
     archived: boolean;
+    /** What the caller may do in it. An older server does not say. */
+    myRole?: ProjectRole;
     createdAt: number;
     updatedAt: number;
 }
@@ -74,7 +82,7 @@ export declare class Projects {
     constructor(client: Core);
     /** Create a project. */
     create(input: CreateProjectInput): Promise<Project>;
-    /** List the user's projects (active only unless `archived: true`). */
+    /** List the user's projects and those shared with them (active only unless `archived: true`). */
     list(options?: ListProjectsOptions): Promise<Project[]>;
     /** Fetch one project, or null if it doesn't exist / isn't the user's. */
     get(id: string): Promise<Project | null>;
@@ -95,16 +103,11 @@ export declare class Projects {
     /** Detach an artifact from a project. Returns whether a row existed. */
     removeLink(projectId: string, linkId: string): Promise<boolean>;
     /** List a project's members (owner or a member may read). */
-    members(projectId: string): Promise<Array<{
-        userId: string;
-        role: string;
-    }>>;
-    /** Share a project with a user (owner only). */
-    addMember(projectId: string, userId: string, role?: string): Promise<{
+    members(projectId: string): Promise<ProjectMember[]>;
+    /** Share a project with a user (owner only): as a `viewer`, who may read it, unless said otherwise. */
+    addMember(projectId: string, userId: string, role?: "editor" | "viewer"): Promise<{
         projectId: string;
-        userId: string;
-        role: string;
-    }>;
+    } & ProjectMember>;
     /** Remove a member (owner only). Returns whether a row existed. */
     removeMember(projectId: string, userId: string): Promise<boolean>;
 }
