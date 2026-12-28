@@ -469,13 +469,18 @@ GET    /projects                       → { projects }   // list; each project.
 GET    /projects/:id                   → { project }    // project.policy included
 PATCH  /projects/:id                   Body: { policy?, name?, metadata?, archived? }
 GET    /projects/:id/members           → { members: [{ userId, role }] }   // owner or member may read
-POST   /projects/:id/members           Body: { userId, role? }   // owner-only
-DELETE /projects/:id/members/:userId   → { removed }              // owner-only
+POST   /projects/:id/members           Body: { userId, role? }   // owner-only → { projectId, userId, role }
+DELETE /projects/:id/members/:userId   → { removed }              // owner; anyone else only themselves
 ```
 
 Omitting `policy` on PATCH leaves it unchanged; policy fields are merged
-shallowly (a partial `policy` patches only the named keys). Member **mutations**
-are owner-only; a member gets read-only access to the project's shared reads.
+shallowly (a partial `policy` patches only the named keys).
+
+The list has the caller's own projects **and those shared with them**; each says in
+`myRole` what the caller may do: `owner`, `editor` or `viewer`. A member is an `editor`
+or a `viewer`, who may only read. Without a `role` they become a `viewer`, and so does
+one named `member`, the word of older servers. An app may read the members with read
+access to `projects`; adding and removing people takes the person's own session.
 
 ### Artifacts
 
@@ -590,7 +595,7 @@ is available for apps that can host one.
 
 ```
 # Developer app identity (the platform-first root; appId is developer-chosen + unique)
-POST /registry/apps                 Body: { appId, display?, declaredScopes?, oauthClientId? }  → RegisteredApp
+POST /registry/apps                 Body: { appId, display?, declaredScopes? }  → RegisteredApp
 GET  /registry/apps                 → { apps: RegisteredApp[] }     // the caller's own registered apps
 GET  /registry/whoami               → { appId, scopes }             // resolve the caller's app identity (class-4 enroll)
 
@@ -606,6 +611,9 @@ GET  /registry/invocations/:id          → { status: "pending" } | { status: "d
 POST /registry/webhook                  Body: { url }   // optional: push invocations here instead of pull (https + public host)
 ```
 
+- An app cannot name its own OAuth client (403 `oauth_client_taken`). An operator links
+  the two in the database, once it is known that both belong to the same developer:
+  `update registered_apps set oauth_client_id = '<client id>' where app_id = '<app id>'`.
 - Wire action names remain `<appId>__<actionId>` — identical to the in-shell
   path, so the (embedded)/(standalone) surfaces cannot drift. `ActionSpec` is the
   exact shape from the shell (`src/apps/types.ts`); it is not redefined here.
@@ -826,7 +834,8 @@ A **per-workspace, live-first** materialized-view protocol: a client hydrates a
 workspace's records (bootstrap), polls changes (delta), and writes optimistic
 updates (apply). The wire counter is a monotonic per-workspace **`syncId`**;
 ordering, paging, and dedupe are all keyed off it. All three routes are scoped
-by a `workspaceId` path segment.
+by a `workspaceId` path segment. Every `/sync` and `/storage` path in this document
+is under `/api/v1`: the copies at the root are gone.
 
 ```json
 // SyncRecord — on read (bootstrap + delta)
@@ -1156,6 +1165,22 @@ to granted namespaces and reject `apply` ops against an ungranted `ns` with
 `403 sync_not_granted`. Storage collection ops against an ungranted `ns`
 return `403 storage_not_granted`.
 
+### A big query that is repeated
+
+`POST /api/v1/storage/query-v2` takes `held` beside `{ ns, collection, query }`: what the
+client still has of its last answer to the same query.
+
+```
+held: { epoch?: string, syncIds: number[] }      (nothing held: { syncIds: [] })
+→ { epoch, same: true, nextCursor? }             exactly the held rows, in that order
+→ { epoch, syncIds, records, nextCursor? }       syncIds: the whole page now, in order;
+                                                 records (each with its syncId): only those not held
+```
+
+A `syncId` is one row as it was at one write. `epoch` is opaque and names the workspace: when
+it is not the one that was held, everything held is void. Without `held`, and from a server that
+does not know it, the answer is `{ records, nextCursor? }`.
+
 ### Agent access
 
 In-process agents (`sdk.agent.run`) are the calling app: bind
@@ -1163,6 +1188,9 @@ In-process agents (`sdk.agent.run`) are the calling app: bind
 a collection allowlist and `write: true`). External/authenticated agents need
 a `{ type: "agent" }` grant, then use the same tools or the same
 `namespace("other-app")` / `workspace().collection(ns, name)` reads.
+
+An agent's own key (`uagt_…`, `Authorization: Bearer`) opens `/api/v1/storage/*` and
+`/api/v1/sync/*` and nothing else: any other route is a 403 `agent_key_not_allowed`.
 
 ### Local-dev wiring (no production API)
 
@@ -1231,6 +1259,15 @@ works keeps working. `GET /sync/workspaces` is not gated (discovery).
 Entitlement source of truth is unified-db + base-api (`plans` joined from
 `account_type`). This repo is the client: it maps the wire error and exposes
 `isCloudPlan(plan)` / `PLAN_FREE_ID` for UX preflight via `sdk.usage.get()`.
+
+## Limits of one request
+
+| What | At most |
+| --- | --- |
+| Any body, also what a compressed one unpacks to | 20 MB (413 `body_too_large`) |
+| A file sent whole, `POST /api/v1/files` | 10 MB; larger ones in pieces, `POST /api/v1/files/uploads` |
+| A picture to edit, `POST /api/v1/images/uploads` | 20 MB |
+| Texts in one `POST /api/v1/embeddings` | 2,048 |
 
 ## Decisions
 

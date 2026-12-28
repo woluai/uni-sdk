@@ -21,7 +21,7 @@ export interface LocalAgentsConfig {
    */
   client?: UnifiedAI | undefined;
   /**
-   * Absolute unified-api origin+base for the relay WebSocket, when the client
+   * Absolute unified-api origin+base for WebSockets (`sdk.sync` documents), when the client
    * is configured RELATIVE (`apiUrl: ""`, i.e. a dev proxy serves `/api/v1/*`).
    *
    * HTTP through a dev proxy is fine, but an upgrade through one is not
@@ -71,29 +71,4 @@ export async function unifiedToken(): Promise<string | null> {
 /** The base every unified-api HTTP path hangs off (`""` = relative). */
 export function unifiedApiUrl(): string {
   return config.client?.apiUrl ?? "";
-}
-
-/**
- * The absolute base the relay's `/relay/*` WebSocket paths hang off, resolved
- * in the documented order: explicit `wsBaseUrl` → the client's own absolute
- * `apiUrl` → the page origin (a dev proxy).
- *
- * `Core.apiUrl` is an ORIGIN (`https://api.unifiedai.app`) — the version prefix
- * lives in each path (`/api/v1/models`). The relay is mounted under both
- * `/v1/relay` and `/api/v1/relay`; `/api/v1` is the one a dev proxy already
- * forwards, so it is appended here unless the configured base carries a version
- * segment of its own.
- */
-export function relayWsBase(): string {
-  const explicit = config.wsBaseUrl?.trim();
-  if (explicit) return withApiPrefix(explicit);
-  const api = unifiedApiUrl().trim();
-  if (api && /^https?:\/\//i.test(api)) return withApiPrefix(api);
-  const origin = typeof location !== "undefined" ? location.origin : "http://localhost";
-  return `${origin}/api/v1`;
-}
-
-function withApiPrefix(base: string): string {
-  const trimmed = base.replace(/\/+$/, "");
-  return /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
 }

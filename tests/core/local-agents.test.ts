@@ -531,17 +531,6 @@ describe("relay listing", () => {
     expect(call?.url).toBe("http://api.test/api/v1/relay/hosts");
   });
 
-  test("the WebSocket goes straight to unified-api under the /api/v1 relay prefix", async () => {
-    const { relayWsUrl } = await import("../../src/localAgents/relayClient");
-    // `Core.apiUrl` is an origin — the version prefix lives in the paths — so
-    // the relay base has to add it back, or the upgrade 404s.
-    configureLocalAgents({ client: new UnifiedAI({ apiUrl: "https://api.test", token: "t" }) });
-    expect(relayWsUrl("/connect/dev-1")).toBe("wss://api.test/api/v1/relay/connect/dev-1");
-    // An explicitly configured base that already carries a version is left alone.
-    configureLocalAgents({ wsBaseUrl: "http://localhost:3141/api/v1" });
-    expect(relayWsUrl("/host")).toBe("ws://localhost:3141/api/v1/relay/host");
-  });
-
   test("no client configured means no hosts, and no request", async () => {
     configureLocalAgents({ client: undefined });
     expect(await listRelayHosts()).toEqual([]);

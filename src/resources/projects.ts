@@ -14,12 +14,22 @@ import { withSignal } from "./_internal/request";
 
 export type TargetKind = "object" | "file";
 
-/** A user-owned project container. */
+export type ProjectRole = "owner" | "editor" | "viewer";
+
+/** Someone the project was shared with. An older server says `member`: it may read. */
+export interface ProjectMember {
+  userId: string;
+  role: ProjectRole | "member";
+}
+
+/** A project: the caller's own, or one that was shared with them. */
 export interface Project {
   id: string;
   name: string;
   metadata: Record<string, unknown>;
   archived: boolean;
+  /** What the caller may do in it. An older server does not say. */
+  myRole?: ProjectRole;
   createdAt: number;
   updatedAt: number;
 }
@@ -105,7 +115,7 @@ export class Projects {
     });
   }
 
-  /** List the user's projects (active only unless `archived: true`). */
+  /** List the user's projects and those shared with them (active only unless `archived: true`). */
   async list(options: ListProjectsOptions = {}): Promise<Project[]> {
     const req: RequestOptions = { method: "GET" };
     if (options.archived) req.query = { archived: "1" };
@@ -199,19 +209,20 @@ export class Projects {
   // ── Sharing / membership ──────────────────────────────────────────────────
 
   /** List a project's members (owner or a member may read). */
-  async members(projectId: string): Promise<Array<{ userId: string; role: string }>> {
-    const { members } = await this.client.request<{
-      members: Array<{ userId: string; role: string }>;
-    }>(`${projectPath(projectId)}/members`, { method: "GET" });
+  async members(projectId: string): Promise<ProjectMember[]> {
+    const { members } = await this.client.request<{ members: ProjectMember[] }>(
+      `${projectPath(projectId)}/members`,
+      { method: "GET" },
+    );
     return members;
   }
 
-  /** Share a project with a user (owner only). */
+  /** Share a project with a user (owner only): as a `viewer`, who may read it, unless said otherwise. */
   addMember(
     projectId: string,
     userId: string,
-    role = "member",
-  ): Promise<{ projectId: string; userId: string; role: string }> {
+    role?: "editor" | "viewer",
+  ): Promise<{ projectId: string } & ProjectMember> {
     return this.client.request(`${projectPath(projectId)}/members`, {
       method: "POST",
       body: { userId, role },

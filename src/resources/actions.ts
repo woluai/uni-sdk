@@ -36,6 +36,7 @@ export interface RegisteredApp {
   display: Record<string, unknown>;
   declaredScopes: string[];
   reviewStatus: string;
+  /** Its OAuth client, which only an operator can link to it. */
   oauthClientId: string | null;
   createdAt: number;
   updatedAt: number;
@@ -46,7 +47,6 @@ export interface RegisterAppInput {
   appId: string;
   display?: Record<string, unknown>;
   declaredScopes?: string[];
-  oauthClientId?: string | null;
 }
 
 export type InvokeResult = { id: string } | { status: "offline" };

@@ -17,7 +17,7 @@
 // `connectRelayHost()` is only called once a source has actually been chosen.
 import { Observable } from "../core/_internal/observable";
 import { dispatchRunEvent } from "./_internal/runEvents";
-import { localAgentsConfig, relayWsBase, unifiedApiUrl, unifiedToken } from "./config";
+import { localAgentsConfig, unifiedApiUrl, unifiedToken } from "./config";
 import { type LocalAgentDirListing, normalizeDirListing } from "./dirListing";
 
 export interface RelayCapabilities {
@@ -202,20 +202,6 @@ export async function postRelayPresence(
     status: res.status,
     answer: res.ok ? ((await res.json()) as RelayPresenceAnswer) : null,
   };
-}
-
-// ── WebSocket URL ───────────────────────────────────────────────────────────
-
-/**
- * Relay WebSockets connect to unified-api DIRECTLY rather than through the
- * local proxies the HTTP calls use: dev proxies do not handle upgrades
- * reliably. `relayWsBase()` resolves the absolute unified-api base (see
- * config.ts), so `/relay/*` hangs off it directly.
- */
-export function relayWsUrl(path: string): string {
-  const url = new URL(`${relayWsBase()}/relay${path}`);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  return url.toString();
 }
 
 interface RelayTicket {

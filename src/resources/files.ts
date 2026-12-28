@@ -97,6 +97,7 @@ export interface FileCreateOptions extends FileUploadOptions {
    * chunked-path overhead is wasted.
    *
    * Set to `Infinity` to disable chunked uploads entirely (legacy behavior).
+   * The server refuses a file over 10 MB that is sent in one piece.
    */
   chunkedUploadThreshold?: number;
   /**

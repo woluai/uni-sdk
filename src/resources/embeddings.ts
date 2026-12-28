@@ -5,6 +5,7 @@ export type EmbeddingEncodingFormat = "float" | "base64";
 
 export interface EmbeddingCreateParams {
   model: string;
+  /** At most 2,048 texts in one call; `createBatch` splits longer lists. */
   input: EmbeddingInput;
   encoding_format?: EmbeddingEncodingFormat;
   dimensions?: number;
@@ -44,7 +45,8 @@ export interface EmbeddingBatchOptions extends EmbeddingRequestOptions {
   /**
    * Maximum inputs per underlying request. Defaults to 96, which fits inside
    * the lowest documented provider limit (Voyage, Mistral) with headroom.
-   * Set higher if you've verified your provider's max-batch is larger.
+   * Set higher if you've verified your provider's max-batch is larger. The
+   * server refuses more than 2,048.
    */
   batchSize?: number;
 }

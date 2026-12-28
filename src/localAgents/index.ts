@@ -88,16 +88,11 @@ export {
   type RelayPresence,
   type RelayPresenceAnswer,
   type RelayStatus,
-  // The relay's own transport primitives. A HOST — the machine that executes
-  // the runs — speaks the same URL and subprotocol as the client but the
-  // opposite half of the contract (`/relay/host` rather than `/relay/connect`),
-  // and it lives outside this module because hosting needs a real machine
-  // behind it. Exporting these keeps that half from re-deriving the URL and the
-  // bearer framing by hand.
+  // For a HOST, the machine that executes the runs. Its half lives outside this
+  // module, because hosting needs a real machine behind it.
   bearerSubprotocol,
   clientDeviceId,
   clientDeviceName,
-  relayWsUrl,
   type RelayDetectResult,
   type RelayRunHandlers,
   type RelayStartArgs,
