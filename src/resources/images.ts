@@ -159,7 +159,8 @@ export class Images {
   constructor(private readonly client: Core) {}
 
   generate(params: ImageGenerateParams, options: ImageRequestOptions = {}): Promise<ImageResponse> {
-    const req = withSignal({ method: "POST", body: params, idempotent: true }, options.signal);
+    // Never repeated by itself: after a lost answer the picture may already be made and paid for.
+    const req = withSignal({ method: "POST", body: params }, options.signal);
     if (options.cache) req.cache = true;
     return this.client.request<ImageResponse>("/api/v1/images/generations", req);
   }

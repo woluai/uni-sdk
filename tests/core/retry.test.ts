@@ -200,6 +200,23 @@ describe("UnifiedAI retry integration", () => {
     expect(calls).toBe(1);
   });
 
+  test("images.generate is sent once when the answer is lost (a repeat would be paid twice)", async () => {
+    let calls = 0;
+    const sdk = new UnifiedAI({
+      apiUrl: "https://example.test",
+      token: "t",
+      fetch: (async () => {
+        calls += 1;
+        throw new TypeError("network blip");
+      }) as unknown as typeof fetch,
+      retry: { maxRetries: 3, initialDelayMs: 1, maxDelayMs: 1 },
+    });
+    await expect(sdk.images.generate({ model: "m", prompt: "p" })).rejects.toBeInstanceOf(
+      TypeError,
+    );
+    expect(calls).toBe(1);
+  });
+
   test("POST with idempotent=true retries on network error", async () => {
     let calls = 0;
     const fetchImpl = (async () => {
