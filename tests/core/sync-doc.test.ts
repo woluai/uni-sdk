@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { UnifiedAI } from "../../src/core/client";
-import type { SyncDoc } from "../../src/resources/sync";
+import type { SyncDoc, SyncDocLoad } from "../../src/resources/sync";
 import { FakeSyncServer } from "../../src/testing";
 
 const DOC = { ns: "docs", collection: "documents", id: "d1" };
@@ -1395,6 +1395,256 @@ describe("sdk.sync doc: a replaced log", () => {
     expect(log(server)?.updates).toBe(2);
     await pass(3_000);
     expect(a.live).toBe(true);
+    a.close();
+  });
+});
+
+describe("sdk.sync doc: an edit in several updates", () => {
+  /** Two parts; `again` and `state` say what they were asked with. */
+  function inTwo(has: (updates: string[]) => boolean = () => true) {
+    const asked: string[][] = [];
+    const states: boolean[] = [];
+    const orState = {
+      marker: enc("marker"),
+      state: (_: unknown, replaced: boolean) => {
+        states.push(replaced);
+        return enc("state");
+      },
+      again: ({ updates }: { updates: Uint8Array[] }) => {
+        asked.push(updates.map(dec));
+        return has(updates.map(dec)) ? null : [enc("p1 again"), enc("p2 again")];
+      },
+    };
+    return { orState, asked, states, parts: [enc("p1"), enc("p2")] };
+  }
+
+  test("answers that never come hold up none of its updates", async () => {
+    const server = new FakeSyncServer();
+    const a = client(server, {
+      fetch: async (input, init) => {
+        const res = await server.fetch(input, init);
+        return isAppend(input) ? new Promise(() => {}) : res;
+      },
+    }).doc(DOC);
+    await a.load();
+    await until(() => a.live);
+    const { parts, orState, asked } = inTwo();
+    const saved = a.append(parts, { orState });
+    await until(() => log(server)?.seq === 2, 500); // the broadcasts show them stored
+    expect(a.unsaved.reason).toBeNull();
+    expect(await saved).toEqual({ seq: 2 });
+    expect(asked).toEqual([]); // nothing came between them
+    a.close();
+  });
+
+  test("with another's update in between the log is asked; what it lacks is sent again", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let sent = 0;
+    const a = client(server, {
+      fetch: async (input, init) => {
+        // All that was stored since the first of them can take longer than 15 s to read.
+        if (String(input).endsWith("?after=1") && sent)
+          await new Promise((r) => setTimeout(r, 20_000));
+        const res = await server.fetch(input, init);
+        if (isAppend(input) && ++sent === 1) peerEdit(server, "peer");
+        return res;
+      },
+    }).doc(DOC);
+    peerEdit(server, "0");
+    await a.load();
+    await pass(100);
+    const { parts, orState, asked } = inTwo((updates) => updates.includes("p2 again"));
+    const saved = a.append(parts, { orState });
+    await pass(30_000);
+    expect(asked).toEqual([["p1", "peer", "p2"]]);
+    expect(await saved).toEqual({ seq: 6 });
+    expect(log(server)?.seq).toBe(6);
+    a.close();
+  });
+
+  test("a snapshot just after the last of them is looked into", async () => {
+    const server = new FakeSyncServer();
+    const b = client(server).doc(DOC);
+    await b.load();
+    let sent = 0;
+    const a = client(server, {
+      fetch: async (input, init) => {
+        const res = await server.fetch(input, init);
+        if (isAppend(input) && ++sent === 2) {
+          await b.catchUp();
+          await b.snapshot(enc("all"), 2);
+        }
+        return res;
+      },
+    }).doc(DOC);
+    await a.load();
+    const { parts, orState } = inTwo();
+    const snapshots: unknown[] = [];
+    const again = (log: SyncDocLoad) => {
+      snapshots.push(log.snapshot && dec(log.snapshot));
+      return null;
+    };
+    expect(await a.append(parts, { orState: { ...orState, again } })).toEqual({ seq: 2 });
+    expect(snapshots).toEqual(["all"]);
+    a.close();
+    b.close();
+  });
+
+  test.each([
+    ["before", 0],
+    ["during", 1_000],
+  ])("a log replaced %s the last look gets the edit too", async (_, delay) => {
+    jest.useFakeTimers();
+    const [server, other] = [new FakeSyncServer(), new FakeSyncServer()];
+    for (const s of [server, other]) s.refuseSockets(true);
+    peerEdit(other, "x");
+    let current = server;
+    let sent = 0;
+    const a = client(server, {
+      fetch: async (input, init) => {
+        const res = await current.fetch(input, init);
+        if (isAppend(input) && ++sent === 2) current = other;
+        else if (sent === 2 && String(input).endsWith("?after=2")) {
+          sent++;
+          if (delay) void a.catchUp(); // finds the new log while this one is on its way
+          await new Promise((r) => setTimeout(r, delay));
+        }
+        return res;
+      },
+    }).doc(DOC);
+    await a.load();
+    const { parts, orState, states } = inTwo();
+    const saved = a.append(parts, { orState });
+    await pass(6_000);
+    expect(states).toEqual([true]);
+    expect(await saved).toEqual({ seq: 2 });
+    expect(log(other)).toEqual({ seq: 2, snapshotSeq: 2, updates: 0 });
+    a.close();
+  });
+
+  test("our own whole state shows in onUpdate, in its place", async () => {
+    jest.useFakeTimers();
+    for (const isLive of [true, false]) {
+      const server = new FakeSyncServer();
+      if (!isLive) server.refuseSockets(true);
+      const a = client(server).doc(DOC);
+      const seen: string[] = [];
+      a.onUpdate((data, { seq }) => seen.push(`${seq} ${dec(data)}`));
+      await a.load();
+      await pass(100);
+      peerEdit(server, "1");
+      await pass(4_000);
+      if (!isLive) server.loseNextAnswer(); // then a read shows it
+      const { orState } = inTwo();
+      const saved = a.append(new Uint8Array(300 * 1024), { orState });
+      await pass(4_000);
+      await saved;
+      expect(a.snapshotSeq).toBe(2); // so nobody here stores another for it
+      peerEdit(server, "3");
+      await pass(4_000);
+      expect(seen).toEqual(["1 1", isLive ? "2 " : "2 state", "3 3"]);
+      a.close();
+    }
+  });
+
+  test("others writing first again and again does not make the wait longer", async () => {
+    jest.useFakeTimers();
+    const random = spyOn(Math, "random").mockReturnValue(0.99);
+    const server = new FakeSyncServer();
+    let conflicts = 0;
+    const a = client(server, {
+      fetch: (input, init) => {
+        if (isAppend(input) && conflicts < 6) {
+          conflicts++;
+          peerEdit(server, "peer");
+        }
+        return server.fetch(input, init);
+      },
+    }).doc(DOC);
+    await a.load();
+    await pass(100);
+    const { orState } = inTwo();
+    const saved = a.append(new Uint8Array(300 * 1024), { orState });
+    await pass(14_000); // it would be over 40 s
+    expect(await Promise.race([saved, "waiting"])).toEqual({ seq: 7 });
+    random.mockRestore();
+    a.close();
+  });
+
+  test("256 KiB get through a line of 15 KB/s", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    server.refuseSockets(true);
+    const a = client(server, {
+      fetch: async (input, init) => {
+        await new Promise((r) => setTimeout(r, String(init?.body ?? "").length / 15));
+        if (init?.signal?.aborted) throw init.signal.reason;
+        return server.fetch(input, init);
+      },
+    }).doc(DOC);
+    const loading = a.load();
+    await pass(100);
+    await loading;
+    const big = new Uint8Array(256 * 1024);
+    const saved = a.append(big);
+    await pass(60_000);
+    expect(await Promise.race([saved, "waiting"])).toEqual({ seq: 1 });
+    // The next one needs no failure first.
+    const next = a.append(big);
+    await pass(26_000);
+    expect(await Promise.race([next, "waiting"])).toEqual({ seq: 2 });
+    a.close();
+  });
+
+  test("our edit that a read shows comes back only with a replay, which has all of the log", async () => {
+    jest.useFakeTimers();
+    for (const replaced of [false, true]) {
+      const server = new FakeSyncServer();
+      server.refuseSockets(true);
+      peerEdit(server, "1");
+      const [logId, newId] = [await logIdOf(server), crypto.randomUUID()];
+      let isNew = false;
+      const a = client(server, {
+        fetch: async (input, init) => {
+          const body = String(init?.body).replace(newId, String(logId));
+          const res = await server.fetch(input, init?.body ? { ...init, body } : init);
+          if (!isNew) return res;
+          return new Response((await res.text()).replace(String(logId), newId), res);
+        },
+      }).doc(DOC);
+      const seen: string[] = [];
+      await a.load();
+      a.onUpdate((data, info) => seen.push(`${info.seq} ${dec(data)}`));
+      server.loseNextAnswer();
+      const saved = a.append(enc("2"));
+      await pass(50);
+      isNew = replaced;
+      await pass(6_000);
+      expect(await saved).toEqual({ seq: 2 });
+      expect(seen).toEqual(replaced ? ["0 ", "1 1", "2 2"] : []);
+      a.close();
+    }
+  });
+
+  test("once an edit is saved again, a refused read is not held against the document", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let refuse = false;
+    const a = client(server, {
+      fetch: async (input, init) =>
+        refuse ? new Response("{}", { status: 401 }) : server.fetch(input, init),
+    }).doc(DOC);
+    await a.load();
+    await pass(100);
+    refuse = true;
+    void a.catchUp();
+    await pass(100);
+    expect([a.live, a.unsaved]).toEqual([true, { count: 0, reason: "sign_in_again" }]);
+    refuse = false;
+    void a.append(enc("x"));
+    await pass(100);
+    expect(a.unsaved).toEqual({ count: 0, reason: null });
     a.close();
   });
 });

@@ -69,13 +69,22 @@ interface Read {
 
 /** How to store an update the log can't take: `append()`'s `orState`. */
 export interface WholeState {
-  /** Stored in the update's place; a peer that gets it reads the snapshot (`readFrom(seq - 1)`). */
+  /**
+   * Stored in the update's place; a peer that gets it reads the snapshot (`readFrom(seq - 1)`).
+   * Our own `onUpdate` gets zero bytes for it, in its place among the updates of others; or the
+   * snapshot, if a read shows it first.
+   */
   marker: Uint8Array;
   /**
    * The state to store: everything in `log` plus the update. `replaced`: `log` is not
    * the one the update was made for. Throw to have `append()` reject with that error.
    */
   state: (log: SyncDocLoad, replaced: boolean) => Uint8Array;
+  /**
+   * For an edit in several updates. `log` is what the log has now, from just before the first of
+   * them or from a snapshot on. null if the edit is in it, else the updates to send instead.
+   */
+  again?: (log: SyncDocLoad) => Uint8Array[] | null;
 }
 
 /** An edit that is stored as several updates, one after the other. */
@@ -98,8 +107,8 @@ interface Pending {
   replaced: boolean;
   /** Before the next try, replace `body` with one made by `orState`. */
   rebuild: boolean;
-  /** The last try of `body` failed: the server may have stored it and told nobody. */
-  failed: boolean;
+  /** It is one: `onUpdate` is told where it went in. */
+  marker: boolean;
   resolve: (r: { seq: number }) => void;
   reject: (e: unknown) => void;
   /** Ends the try in flight. */
@@ -147,7 +156,7 @@ export class SyncDoc {
   private logId: string | null = null;
   /** Something showed that the server has another log, and it is not read yet. */
   private stale = false;
-  /** seq → bytes, or null for our own stored update (already applied locally). */
+  /** seq → bytes: none for our own marker, null for our own stored update (already applied locally). */
   private readonly ahead = new Map<number, Uint8Array | null>();
   private readonly pending: Pending[] = [];
   private reason: string | null = null;
@@ -158,6 +167,8 @@ export class SyncDoc {
   private wake: (() => void) | null = null;
   /** The last read of what's new timed out, so the next one gets longer. */
   private slow = false;
+  /** Allowed for the upload of each character, on top of 15 s. Grows when that was too little. */
+  private msPerChar = 1 / 50;
   private readonly updateListeners = new Set<(data: Uint8Array, info: DocUpdateInfo) => void>();
   private readonly presenceListeners = new Set<(peers: PresencePeer[]) => void>();
   private readonly peers = new Map<string, PresencePeer>();
@@ -254,30 +265,41 @@ export class SyncDoc {
    * replaced is held while `onUpdate` gives the new content (`replay`). It is sent if
    * its own log comes back, and rejects with `doc_log_replaced` on `close()`. An edit
    * made after the replay is for the new log, and is sent there.
-   * An array is one edit in several updates, for one over 256 KiB (needs `orState`, takes no
-   * condition). Each goes in like any other, with whatever others store in between, so it
-   * needs no quiet moment. A reader puts them together, and must not make a `snapshot()`
-   * while it lacks one. Resolves with the seq of the last.
+   * `marker`: `data` is a marker by itself, so our own `onUpdate` is told of it as well.
+   * An array is one edit in several updates, for one over 256 KiB. Each goes in like any
+   * other, with whatever others store in between, so it needs no quiet moment. A reader puts
+   * them together; a `snapshot()` must not cover one before the last is there. In case one did,
+   * `orState.again` is asked at the end. Resolves with the seq of the last.
    */
   append(
+    data: Uint8Array,
+    opts?: { expectSeq?: number; snapshot?: Uint8Array; orState?: WholeState; marker?: boolean },
+  ): Promise<{ seq: number }>;
+  append(data: Uint8Array[], opts: { orState: Required<WholeState> }): Promise<{ seq: number }>;
+  append(
     data: Uint8Array | Uint8Array[],
-    opts: { expectSeq?: number; snapshot?: Uint8Array; orState?: WholeState } = {},
+    opts: {
+      expectSeq?: number;
+      snapshot?: Uint8Array;
+      orState?: WholeState;
+      marker?: boolean;
+    } = {},
   ): Promise<{ seq: number }> {
     if (this.closed) return Promise.reject(new Error("SyncDoc is closed"));
     return new Promise((resolve, reject) => {
-      const { orState } = opts;
-      const several = Array.isArray(data) ? data.map(bytesToBase64) : null;
-      const parts = several && { data: several, at: 0, first: 0, last: 0 };
-      const whole = several ? null : (data as Uint8Array);
-      const rebuild = !!orState && !!whole && whole.length > MAX_UPDATE_BYTES;
+      const { orState, marker = false } = opts;
+      const several = Array.isArray(data);
+      const rebuild = !!orState && !several && data.length > MAX_UPDATE_BYTES;
       const body = {
         op: crypto.randomUUID(),
-        data: rebuild ? "" : whole ? bytesToBase64(whole) : (several?.[0] ?? ""),
+        data: rebuild || several ? "" : bytesToBase64(data),
         ...(opts.expectSeq !== undefined ? { expectSeq: opts.expectSeq } : {}),
         ...(opts.snapshot ? { snapshot: bytesToBase64(opts.snapshot) } : {}),
       };
-      const how = { parts, orState, madeFor: null, replaced: false, rebuild, failed: false };
-      this.pending.push({ body, ...how, resolve, reject, abort: null });
+      const how = { parts: null, orState, marker, madeFor: null, replaced: false, rebuild };
+      const p: Pending = { body, ...how, resolve, reject, abort: null };
+      if (several) this.startParts(p, data);
+      this.pending.push(p);
       void this.pump();
     });
   }
@@ -545,9 +567,8 @@ export class SyncDoc {
     const { body, parts } = p;
     // The server may have died between storing it and telling the others, who would then
     // get it with their next renewal. A repeat has it tell them.
-    if (byRead && p.failed) this.post("/updates", body).catch(() => {});
-    p.failed = false;
-    if (seq > this.seq) this.ahead.set(seq, null);
+    if (byRead) this.post("/updates", body).catch(() => {});
+    if (seq > this.seq) this.ahead.set(seq, p.marker ? new Uint8Array() : null);
     if (body.snapshot) this.snapshotSeq = Math.max(this.snapshotSeq, seq);
     if (parts) {
       if (!parts.at) parts.first = seq;
@@ -561,20 +582,28 @@ export class SyncDoc {
     this.wake?.();
   }
 
+  /** Send `p` as these updates, from the first. */
+  private startParts(p: Pending, updates: Uint8Array[]): void {
+    const data = updates.map(bytesToBase64);
+    p.parts = { data, at: 0, first: 0, last: 0 };
+    p.body = { op: crypto.randomUUID(), data: data[0] as string };
+  }
+
   /**
-   * All parts are in the log. Whoever stored a whole state between two of them had only some,
-   * and the log dropped those: then all are sent again.
+   * All parts are in the log. If something else is between them, or a snapshot has taken the
+   * place of the first, readers may not have joined them: then the log itself is looked at.
    */
   private async finish(p: Pending, parts: Parts): Promise<void> {
-    const log = await this.read(parts.last);
-    if (!this.pending.includes(p) || p.rebuild) return;
-    if (!this.isOurs(log.logId)) throw logReplaced();
-    if (this.snapshotSeq < parts.first) {
-      this.drop(p);
-      return p.resolve({ seq: parts.last });
-    }
-    parts.at = 0;
-    p.body = { op: crypto.randomUUID(), data: parts.data[0] as string };
+    const start = parts.first - 1;
+    const inRow = parts.last - start === parts.data.length;
+    let log = await this.read(inRow ? parts.last : start);
+    const isCovered = this.snapshotSeq > start;
+    if (inRow && isCovered) log = await this.read(start);
+    if (p.rebuild || !this.isOurs(log.logId)) throw logReplaced();
+    const again = !inRow || isCovered ? p.orState?.again?.(decodeRead(log)) : null;
+    if (again) return this.startParts(p, again);
+    this.drop(p);
+    p.resolve({ seq: parts.last });
   }
 
   /** Send the queue, one edit at a time, until nothing is left but held edits. */
@@ -596,7 +625,6 @@ export class SyncDoc {
         // The log has no room for the update, or is not at the seq it was made for.
         const redo = p.orState && (code === "doc_log_full" || code === "doc_seq_conflict");
         if (redo) p.rebuild = true;
-        p.failed = err !== STORED;
         if (err === STORED || !this.pending.includes(p) || this.isHeld(p)) {
           // A broadcast or a read showed it stored, the caller has it back, or it must wait.
           tries = 0;
@@ -617,6 +645,8 @@ export class SyncDoc {
         }
       }
       this.reason = null;
+      // We may write again, so probably read too. Only a read can tell.
+      if (this.noAccess) this.refresh();
     }
     this.reason = null;
     this.pumping = false;
@@ -651,6 +681,7 @@ export class SyncDoc {
         snapshot: bytesToBase64(state),
       };
       p.parts = null; // the state has them
+      p.marker = true;
       p.rebuild = false;
     }
     if (p.parts && p.parts.at === p.parts.data.length) return this.finish(p, p.parts);
@@ -692,7 +723,8 @@ export class SyncDoc {
    */
   private async read(after: number, clientId: string | null = null): Promise<Read> {
     const out: Read = { logId: this.logId, seq: 0, snapshotSeq: 0, snapshot: null, updates: [] };
-    const long = this.slow || after === 0 || after < this.snapshotSeq;
+    // From the start, or back over what we had: all that may be a lot.
+    const long = this.slow || after === 0 || after < Math.max(this.seq, this.snapshotSeq);
     let ms = long ? LONG_READ_TIMEOUT_MS : TIMEOUT_MS;
     let compacted = 0;
     let from = after;
@@ -740,9 +772,9 @@ export class SyncDoc {
 
   /** Store something in the log we know, and in no other. */
   private async post<T>(suffix: string, body: object, abort?: AbortController): Promise<T> {
-    // A whole state can take longer than 15 s to upload: allow for 50 KB/s.
+    // A part or a whole state can take longer than 15 s to upload.
     const { snapshot, data } = body as { snapshot?: string; data: string };
-    const ms = TIMEOUT_MS + Math.max(0, (snapshot ?? data).length - 400_000) / 50;
+    const ms = TIMEOUT_MS + (snapshot ?? data).length * this.msPerChar;
     const log = this.loaded && this.logId ? { logId: this.logId } : {};
     try {
       return await this.request<T>(
@@ -752,6 +784,8 @@ export class SyncDoc {
         abort,
       );
     } catch (err) {
+      if (codeOf(err as HttpError) === "timeout")
+        this.msPerChar = Math.min(this.msPerChar * 2, 0.1);
       if ((err as HttpError).status === 409 && codeOf(err as HttpError) === LOG_REPLACED) {
         this.stale = true;
         void this.catchUp();

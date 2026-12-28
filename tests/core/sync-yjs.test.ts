@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import * as Y from "yjs";
 import { UnifiedAI } from "../../src/core/client";
 import { FakeSyncServer } from "../../src/testing";
@@ -1372,8 +1372,9 @@ describe("@unifiedai/sdk/yjs", () => {
     for (let i = 0; i < 12; i++)
       server.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, updateOf(`${i} `));
     let snapshots = 0;
-    const counted: Fetch = (input, init) => {
+    const counted: Fetch = async (input, init) => {
       if (storesState(input, init)) snapshots++;
+      await new Promise((r) => setTimeout(r, 20)); // so that all would do it at once
       return server.fetch(input, init);
     };
     const docs = [open(server, counted), open(server, counted), open(server, counted)];
@@ -1540,5 +1541,612 @@ describe("@unifiedai/sdk/yjs", () => {
     expect(errors).toEqual(["doc_deleted"]); // said once
     ba.unbind();
     da.close();
+  });
+});
+
+describe("updates in parts, and snapshots", () => {
+  const log = (server: FakeSyncServer) =>
+    server.docLog("ws", DOC.ns, DOC.collection, DOC.id) ?? { seq: 0, snapshotSeq: 0, updates: 0 };
+  const put = (server: FakeSyncServer, row: Uint8Array) =>
+    server.appendDoc("ws", DOC.ns, DOC.collection, DOC.id, row);
+  let ids = 0;
+  /** `update` in `count` parts, as PROTOCOL.md has them. */
+  function partsOf(update: Uint8Array, count: number): Uint8Array[] {
+    const id = [9, 9, 9, 9, 9, 9, 9, ++ids];
+    const size = Math.ceil(update.length / count);
+    return Array.from({ length: count }, (_, i) =>
+      Uint8Array.from([0, 0, ...id, i, count, ...update.slice(i * size, (i + 1) * size)]),
+    );
+  }
+  const MARKER = new Uint8Array([0, 0]);
+  const dataOf = (init?: RequestInit) => (JSON.parse(String(init?.body)) as { data: string }).data;
+  /** Bound under fake timers. */
+  async function bound(
+    doc: ReturnType<typeof open>,
+    opts: Parameters<typeof bindYDoc>[2] = {},
+    y = new Y.Doc(),
+  ) {
+    const opening = bindYDoc(doc, y, opts);
+    await pass(500);
+    const b = await opening;
+    const text = () => short(y.getText("t").toString());
+    const type = (s: string) => y.getText("t").insert(0, s);
+    const end = () => {
+      b.unbind();
+      doc.close();
+    };
+    return { doc, y, b, text, type, end };
+  }
+  const reopened = async (server: FakeSyncServer) => {
+    const r = await bound(open(server));
+    r.end();
+    return r.text();
+  };
+
+  test("a paste that overtakes the marker which clears away what someone left is kept", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const [left] = partsOf(updateOf("gone"), 2) as [Uint8Array];
+    const c = await bound(open(server));
+    let cleared = false;
+    const b = await bound(
+      open(server, async (input, init) => {
+        if (cleared || !isUpdate(input, init) || dataOf(init) !== btoa("\0\0"))
+          return server.fetch(input, init);
+        cleared = true;
+        // B hears of the marker by the answer alone, and before that all of C's paste.
+        server.loseNextBroadcast();
+        const res = await server.fetch(input, init);
+        c.type(BIG);
+        await new Promise((r) => setTimeout(r, 200));
+        return res;
+      }),
+      { compactEvery: 2 },
+    );
+    put(server, left);
+    await pass(61_000);
+    for (let i = 0; i < 8; i++) {
+      b.type("b");
+      await pass(3_000);
+    }
+    expect(cleared).toBe(true);
+    expect(log(server).snapshotSeq).toBeGreaterThan(5);
+    expect(c.b.unsaved).toEqual({ count: 0, reason: null });
+    expect(b.text().replaceAll("b", "")).toBe("[BIG]");
+    expect(await reopened(server)).toBe(b.text());
+    b.end();
+    c.end();
+  });
+
+  test("a paste is sent once, however many snapshots others store meanwhile", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let sent = 0;
+    let slow = 0;
+    const a = await bound(
+      open(server, async (input, init) => {
+        if (isUpdate(input, init) && String(init?.body).length > 10_000) sent++;
+        if (slow) await new Promise((r) => setTimeout(r, slow));
+        const res = await server.fetch(input, init);
+        if (slow) await new Promise((r) => setTimeout(r, slow));
+        return res;
+      }),
+    );
+    const others = [
+      await bound(open(server), { compactEvery: 5 }),
+      await bound(open(server), { compactEvery: 5 }),
+    ];
+    slow = 600;
+    const typing = setInterval(() => {
+      for (const o of others) o.type("b");
+    }, 100);
+    await pass(1_000);
+    a.type(BIG);
+    await pass(500);
+    const { snapshotSeq } = log(server);
+    await pass(10_000);
+    clearInterval(typing);
+    await pass(3_000);
+    expect(log(server).snapshotSeq).toBeGreaterThan(snapshotSeq + 50);
+    expect([sent, a.b.unsaved]).toEqual([2, { count: 0, reason: null }]);
+    expect((await reopened(server)).replaceAll("b", "")).toBe("[BIG]");
+    for (const e of [a, ...others]) e.end();
+  });
+
+  test("parts that someone left hold up neither typing nor snapshots", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const refused: number[] = [];
+    const slowState: Fetch = async (input, init) => {
+      if (storesState(input, init)) await new Promise((r) => setTimeout(r, 3_000));
+      const res = await server.fetch(input, init);
+      if (!res.ok) refused.push(res.status);
+      return res;
+    };
+    const opts = { compactEvery: 5 };
+    const [b, c] = [await bound(open(server, slowState), opts), await bound(open(server), opts)];
+    for (let i = 0; i < 7; i++) {
+      b.type("b");
+      await pass(300);
+    }
+    put(server, partsOf(updateOf("gone"), 2)[0] as Uint8Array);
+    let unsaved = 0;
+    const typing = setInterval(() => {
+      unsaved = Math.max(unsaved, b.b.unsaved.count);
+      b.type("b");
+      c.type("c");
+    }, 500);
+    await pass(30_000);
+    expect(log(server).snapshotSeq).toBe(7); // up to them: the rest may still come
+    await pass(60_000);
+    clearInterval(typing);
+    expect(log(server).snapshotSeq).toBeGreaterThan(200);
+    expect([refused, unsaved]).toEqual([[], 0]);
+    b.end();
+    c.end();
+  });
+
+  test("a slow paste is not taken for one that was left", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const b = await bound(open(server), { compactEvery: 2 });
+    put(server, partsOf(updateOf("gone"), 2)[0] as Uint8Array); // nor cleared away with one
+    for (const part of partsOf(updateOf("[paste]"), 3)) {
+      put(server, part);
+      for (let i = 0; i < 8; i++) {
+        b.type("b");
+        await pass(5_000);
+      }
+    }
+    expect(b.text().replaceAll("b", "")).toBe("[paste]");
+    b.end();
+  });
+
+  test("the last part of an update is not joined to one from before a marker, one's own included", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let full = false;
+    const b = await bound(
+      open(server, async (input, init) =>
+        full && isUpdate(input, init) && !storesState(input, init)
+          ? Response.json({ code: "doc_log_full" }, { status: 413 })
+          : server.fetch(input, init),
+      ),
+    );
+    const c = await bound(open(server));
+    const opened = [b, c];
+    for (const marker of ["b's state", "plain"]) {
+      const [first, last] = partsOf(updateOf("[lost]"), 2) as [Uint8Array, Uint8Array];
+      put(server, first);
+      await pass(100);
+      full = marker !== "plain";
+      if (full) b.type("b");
+      else put(server, MARKER);
+      await pass(1_000);
+      full = false;
+      put(server, last);
+      await pass(1_000);
+      expect([await reopened(server), ...opened.map((e) => e.text())]).toEqual(["b", "b", "b"]);
+    }
+    for (const e of opened) e.end();
+  });
+
+  test("a paste with a marker between its parts is sent again", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let sent = 0;
+    const a = await bound(
+      open(server, async (input, init) => {
+        const res = await server.fetch(input, init);
+        if (isUpdate(input, init) && ++sent === 1) put(server, MARKER);
+        return res;
+      }),
+    );
+    const b = await bound(open(server));
+    b.type("x"); // without which the paste can't be placed
+    await pass(500);
+    a.type(BIG);
+    await pass(2_000);
+    expect([sent, a.b.unsaved]).toEqual([4, { count: 0, reason: null }]);
+    expect([await reopened(server), b.text()]).toEqual(["[BIG]x", "[BIG]x"]);
+    a.end();
+    b.end();
+  });
+
+  test("whoever opens the document between two parts gets the update with the last", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const [first, last] = partsOf(updateOf("[paste]"), 2) as [Uint8Array, Uint8Array];
+    put(server, first);
+    const b = await bound(open(server), { compactEvery: 1 });
+    b.type("b");
+    await pass(1_000);
+    expect([b.text(), log(server).snapshotSeq]).toEqual(["b", 0]);
+    put(server, last);
+    await pass(1_000);
+    expect(b.text().replace("b", "")).toBe("[paste]");
+    expect(await reopened(server)).toBe(b.text());
+    b.end();
+  });
+
+  test("whoever opens it there knows how far a snapshot may go", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const put3 = () => {
+      for (let i = 0; i < 3; i++) put(server, updateOf("x"));
+    };
+    put3();
+    const opts = { compactEvery: 1 };
+    const b = await bound(open(server), opts);
+    await pass(2_000);
+    b.end();
+    expect(log(server).snapshotSeq).toBe(3);
+    put3();
+    put(server, partsOf(updateOf("[paste]"), 2)[0] as Uint8Array);
+    const c = await bound(open(server), opts);
+    await pass(2_000);
+    expect(log(server).snapshotSeq).toBe(6);
+    c.end();
+  });
+
+  test("parts of a log that was replaced count for nothing in the next, those in it do", async () => {
+    jest.useFakeTimers();
+    const servers = [new FakeSyncServer(), new FakeSyncServer()] as const;
+    let current: FakeSyncServer = servers[0];
+    for (const s of servers) {
+      s.refuseSockets(true);
+      put(s, updateOf("")); // of no matter
+    }
+    const b = await bound(open(servers[0], (input, init) => current.fetch(input, init)));
+    const shared = updateOf("shared ");
+    const [old, next] = [partsOf(updateOf("[old]"), 2), partsOf(updateOf("[new]"), 2)];
+    for (const s of servers) put(s, shared);
+    put(servers[0], old[0] as Uint8Array);
+    put(servers[1], next[0] as Uint8Array);
+    await pass(4_000);
+    current = servers[1];
+    await pass(4_000);
+    put(servers[1], old[1] as Uint8Array);
+    put(servers[1], next[1] as Uint8Array);
+    await pass(4_000);
+    expect(b.text().replace("shared ", "")).toBe("[new]");
+    expect(await reopened(servers[1])).toBe(b.text());
+    b.end();
+  });
+
+  test("parts from before a snapshot that we fell behind count for nothing", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    server.refuseSockets(true);
+    const b = await bound(open(server));
+    const [first, last] = partsOf(updateOf("[lost]"), 2) as [Uint8Array, Uint8Array];
+    put(server, first);
+    await pass(4_000);
+    const at = `${server.baseUrl}/api/v1/sync/ws/docs/${DOC.ns}/${DOC.collection}/${DOC.id}`;
+    const { logId } = (await (await server.fetch(`${at}?after=1`)).json()) as { logId: string };
+    const data = btoa(String.fromCharCode(...updateOf("state")));
+    const body = {
+      op: crypto.randomUUID(),
+      data: btoa("\0\0"),
+      snapshot: data,
+      expectSeq: 1,
+      logId,
+    };
+    await server.fetch(`${at}/updates`, { method: "POST", body: JSON.stringify(body) });
+    put(server, last);
+    await pass(4_000);
+    expect([b.text(), await reopened(server)]).toEqual(["state", "state"]);
+    b.end();
+  });
+
+  test("a snapshot that waits for the rest of a paste is made when that comes", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const [first, last] = partsOf(updateOf("[paste]"), 2) as [Uint8Array, Uint8Array];
+    const b = await bound(open(server), { compactEvery: 3 });
+    put(server, first);
+    for (const _ of "12") {
+      b.type("b");
+      await pass(200);
+    }
+    expect(log(server)).toMatchObject({ seq: 3, snapshotSeq: 0 });
+    put(server, last);
+    await pass(200);
+    expect(log(server)).toMatchObject({ seq: 4, snapshotSeq: 4 });
+    b.end();
+  });
+
+  test("rows that Yjs can't read, or that are no parts, don't keep anyone from opening it", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    put(server, updateOf("text"));
+    const id = [1, 2, 3, 4, 5, 6, 7, 8];
+    for (const row of [
+      [7, 255, 255, 255],
+      [0, 0, 1],
+      [0, 0, ...id, 9, 2, 255, 255, 255],
+      [0, 0, ...id, 0, 0, 255, 255, 255],
+      [0, 0, ...id, 0, 1, 255, 255, 255],
+    ])
+      put(server, new Uint8Array(row));
+    const b = await bound(open(server));
+    expect(b.text()).toBe("text");
+    b.type("more ");
+    await pass(500);
+    expect(await reopened(server)).toBe("more text");
+    b.end();
+  });
+
+  test("of an update only the part that comes next counts", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const [p0, p1, p2] = partsOf(updateOf("[paste]"), 3) as [Uint8Array, Uint8Array, Uint8Array];
+    for (const part of [p0, p2, p1, p2]) put(server, part);
+    expect(await reopened(server)).toBe("[paste]");
+  });
+
+  test("a snapshot is left to whose turn it is until twice as many updates are there", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    for (let i = 0; i < 9; i++) put(server, updateOf("x"));
+    const b = await bound(open(server), { compactEvery: 5 });
+    await pass(3_000);
+    expect(log(server).snapshotSeq).toBe(0);
+    b.type("b"); // the 10th
+    await pass(3_000);
+    expect(log(server).snapshotSeq).toBe(10);
+    b.end();
+  });
+
+  test("a snapshot does not go ahead of an edit that is still on its way", async () => {
+    jest.useFakeTimers();
+    const random = spyOn(Math, "random").mockReturnValue(0.92);
+    const server = new FakeSyncServer();
+    for (let i = 0; i < 12; i++) put(server, updateOf("x"));
+    let states = 0;
+    const b = await bound(
+      open(server, async (input, init) => {
+        if (storesState(input, init)) states++;
+        else if (isUpdate(input, init)) await new Promise((r) => setTimeout(r, 4_000));
+        return server.fetch(input, init);
+      }),
+      { compactEvery: 5 },
+    );
+    b.type("b");
+    await pass(3_000);
+    expect(states).toBe(0);
+    await pass(5_000);
+    expect(states).toBe(1);
+    random.mockRestore();
+    b.end();
+  });
+
+  test("no snapshot is stored if the editor pauses while it waits its turn", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    for (let i = 0; i < 12; i++) put(server, updateOf("x"));
+    const doc = open(server);
+    const opening = bindYDoc(doc, new Y.Doc(), { compactEvery: 5 });
+    await pass(0);
+    const b = await opening;
+    b.pause();
+    put(server, updateOf("held"));
+    await pass(3_000);
+    expect(log(server).snapshotSeq).toBe(0);
+    expect(await reopened(server)).toContain("held");
+    b.unbind();
+    doc.close();
+  });
+
+  test("typing while a snapshot is overdue or on its way causes no other, nor more reads", async () => {
+    jest.useFakeTimers();
+    const random = spyOn(Math, "random").mockReturnValue(0.92); // its turn comes between two letters
+    const server = new FakeSyncServer();
+    for (let i = 0; i < 12; i++) put(server, updateOf("x"));
+    let [reads, states] = [0, 0];
+    const b = await bound(
+      open(server, async (input, init) => {
+        if (init?.method !== "POST") reads++;
+        if (!storesState(input, init)) return server.fetch(input, init);
+        states++;
+        await new Promise((r) => setTimeout(r, 5_000));
+        return server.fetch(input, init);
+      }),
+      { compactEvery: 5 },
+    );
+    reads = 0;
+    for (let i = 0; i < 45; i++) {
+      b.type("b");
+      await pass(100);
+    }
+    expect([reads, states]).toEqual([1, 1]);
+    random.mockRestore();
+    b.end();
+  });
+
+  test("a snapshot that fails is not tried again with every save", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let failed = 0;
+    const b = await bound(
+      open(server, async (input, init) => {
+        if (!storesState(input, init)) return server.fetch(input, init);
+        failed++;
+        return new Response("{}", { status: 503 });
+      }),
+      { compactEvery: 10 },
+    );
+    for (let i = 0; i < 40; i++) {
+      b.type("b");
+      await pass(100);
+    }
+    expect([failed, b.b.unsaved]).toEqual([4, { count: 0, reason: null }]);
+    b.end();
+  });
+
+  test("a document over 8 MiB: nothing is uploaded in vain, and undoing the paste saves it", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let large = 0;
+    let reads = 0;
+    const errors: unknown[] = [];
+    const a = await bound(
+      open(server, (input, init) => {
+        if (String(init?.body).length > 1000) large++;
+        if (init?.method !== "POST") reads++;
+        return server.fetch(input, init);
+      }),
+      { compactEvery: 5, onError: (e) => errors.push((e as { code: string }).code) },
+    );
+    const undo = new Y.UndoManager(a.y.getText("t"), { captureTimeout: 0 });
+    a.type("a");
+    await pass(500);
+    reads = 0;
+    a.type("x".repeat(9 * 1024 * 1024));
+    await pass(500);
+    for (let i = 0; i < 10; i++) {
+      a.type("b");
+      await pass(100);
+    }
+    // Not merged with each letter: that takes long.
+    expect(a.b.unsaved).toEqual({ count: 11, reason: "doc_snapshot_too_large" });
+    await pass(20_000);
+    expect([large, reads, log(server).seq, errors]).toEqual([0, 0, 1, ["doc_snapshot_too_large"]]);
+    for (let i = 0; i < 11; i++) undo.undo();
+    await pass(20_000);
+    expect(a.b.unsaved).toEqual({ count: 0, reason: null });
+    // The undo history still holds the paste. The snapshots leave it out.
+    for (let i = 0; i < 6; i++) {
+      a.type("c");
+      await pass(500);
+    }
+    expect(large).toBe(0);
+    expect(log(server).snapshotSeq).toBeGreaterThan(2);
+    expect(await reopened(server)).toBe("cccccca");
+    a.end();
+  }, 30_000);
+
+  test("a document that grew over 8 MiB is still saved; no snapshot of it is uploaded", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    for (let i = 0; i < 33; i++) put(server, updateOf("x".repeat(255 * 1024)));
+    let large = 0;
+    let full = false;
+    const a = await bound(
+      open(server, async (input, init) => {
+        if (String(init?.body).length > 1000) large++;
+        return full && isUpdate(input, init)
+          ? Response.json({ code: "doc_log_full" }, { status: 413 })
+          : server.fetch(input, init);
+      }),
+      { compactEvery: 5 },
+    );
+    for (let i = 0; i < 12; i++) {
+      a.type("b");
+      await pass(500);
+    }
+    expect([large, a.b.unsaved, log(server).seq]).toEqual([0, { count: 0, reason: null }, 45]);
+    full = true;
+    a.type("b");
+    await pass(1_000);
+    expect([large, a.b.unsaved.reason]).toEqual([0, "doc_snapshot_too_large"]);
+    full = false;
+    await pass(20_000);
+    expect(a.b.unsaved).toEqual({ count: 0, reason: null });
+    a.type(BIG);
+    await pass(1_000);
+    expect([large, a.b.unsaved.reason]).toEqual([0, "doc_snapshot_too_large"]);
+    a.end();
+  }, 30_000);
+
+  test("a huge edit that leaves a small document goes in as its state", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    let large = 0;
+    const a = await bound(
+      open(server, (input, init) => {
+        if (String(init?.body).length > 10_000) large++;
+        return server.fetch(input, init);
+      }),
+    );
+    server.setOffline(true);
+    a.type("a");
+    for (let i = 0; i < 2; i++) {
+      a.type("x".repeat(5 * 1024 * 1024));
+      a.y.getText("t").delete(0, 5 * 1024 * 1024);
+    }
+    await pass(500);
+    server.setOffline(false);
+    await pass(5_000);
+    expect([large, a.b.unsaved]).toEqual([0, { count: 0, reason: null }]);
+    expect(await reopened(server)).toBe("a");
+    a.end();
+  }, 30_000);
+
+  test("a large document goes into an emptied log in one step, not in parts", async () => {
+    jest.useFakeTimers();
+    const [server, empty] = [new FakeSyncServer(), new FakeSyncServer()];
+    server.refuseSockets(true);
+    let current = server;
+    const a = await bound(open(server, (input, init) => current.fetch(input, init)));
+    a.type(BIG);
+    await pass(1_000);
+    current = empty;
+    await pass(10_000);
+    // Someone who came between two parts would find a log to fill with something else.
+    expect(log(empty)).toEqual({ seq: 1, snapshotSeq: 1, updates: 0 });
+    a.end();
+  });
+
+  test("a deleted document is tried now and then, not with each letter, and not after leaving", async () => {
+    jest.useFakeTimers();
+    const server = new FakeSyncServer();
+    const record = { ns: DOC.ns, collection: DOC.collection, id: DOC.id };
+    server.applyOps("ws", [{ ...record, patch: { title: "x" } }]);
+    const tries = [0, 0, 0];
+    let slow = 0;
+    const editors = [];
+    for (const i of [0, 1, 2]) {
+      const e = await bound(
+        open(server, async (input, init) => {
+          if (slow) await new Promise((r) => setTimeout(r, slow));
+          return server.fetch(input, init);
+        }),
+      );
+      const { append } = e.doc;
+      e.doc.append = ((...args: Parameters<typeof append>) => {
+        tries[i] = (tries[i] ?? 0) + 1;
+        return append.apply(e.doc, args);
+      }) as typeof append;
+      editors.push(e);
+    }
+    const [a, b, c] = editors as [(typeof editors)[0], (typeof editors)[0], (typeof editors)[0]];
+    a.type("a");
+    await pass(500);
+    server.applyOps("ws", [{ ...record, delete: true }]);
+    for (const e of editors) e.type("x");
+    await pass(3_000); // the log is gone too, which is found first
+    b.b.unbind();
+    c.doc.close();
+    await pass(1_000);
+    for (let i = 0; i < 3; i++) await a.b.flush().catch(() => {}); // starts no tries of its own
+    tries.fill(0);
+    for (let i = 0; i < 60; i++) {
+      a.type("b");
+      await pass(1_000);
+    }
+    expect(tries).toEqual([3, 0, 1]); // C had one waiting
+    server.applyOps("ws", [{ ...record, patch: { title: "y" } }]);
+    slow = 200;
+    const saved = a.b.flush(); // now, without waiting for the next try
+    await pass(100);
+    a.type("c");
+    await pass(1_000);
+    await saved;
+    expect(a.b.unsaved).toEqual({ count: 0, reason: null });
+    a.type("d"); // the next letter goes at once again
+    await pass(500);
+    expect(await reopened(server)).toBe(a.text());
+    for (const e of editors) e.end();
   });
 });

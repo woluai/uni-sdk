@@ -947,7 +947,7 @@ POST /sync/:workspaceId/docs/:ns/:collection/:id/live
 - Writes need Pro (403 `plan_required`); reads stay open to members.
 
 **How a client saves.** One append in flight per document, in order, each try
-given up after 15 s (longer for a large `snapshot`) and retried with the **same
+given up after 15 s (longer the more it carries) and retried with the **same
 `op` and bytes** after 1–15 s with jitter, or at once when the socket or the
 browser comes back online. An edit leaves the queue when its `op` is seen in the
 answer, a broadcast or a read of the same log, whichever is first. Network errors,
@@ -966,18 +966,32 @@ parts: ordinary updates with an `op` of their own, in between which others may w
 part = 00 00 | id: 8 random bytes, the same in every part | index: 1 byte | count: 1 byte | bytes
 ```
 
-- A reader joins the bytes of all `count` parts in order of `index` and applies them as one
-  update. To Yjs itself each part is an empty update, so a reader that knows nothing of
-  parts goes on working, but **must not store a snapshot**: it would drop what it missed.
-- Nobody stores a snapshot while they lack a part. After 60 s without another one its author
-  has probably left: then a snapshot goes in with `expectSeq`, through **updates**.
-- After the last part the author reads the log. If `snapshotSeq` is not below the first
-  part's `seq`, someone may have dropped the parts before it: all are sent again, with a new `op` each.
-- A state over 8 MiB is not sent in parts, as nobody could store a snapshot of it any more.
+- The parts of an update are stored in order of `index`, from 0. A reader joins their bytes and
+  applies them as one update where the last part is. A part that doesn't follow the one before it
+  counts for nothing. To Yjs itself each part is an empty update, so a reader that knows nothing
+  of parts goes on working, but **must not store a snapshot**: it would drop what it missed.
+- A **marker** is the update `00 00` alone. It ends every update before it in the log that still lacks
+  a part: parts of those that come later count for nothing. A reader goes by the order of
+  the log, for its own markers too, so that all agree. A marker stored with a `snapshot` (above)
+  does the same, as that state lacks those updates.
+- A **snapshot** may hold more than it covers. It covers the log only through the `seq` before
+  the first part of an update that still lacks one, so it can be stored while a paste is under way.
+- Once the parts at the front have had no successor for 60 s, their author has probably left. Whoever
+  finds a snapshot overdue then stores a marker, and the next snapshot can go past them.
+- After the last part the author makes sure that the update counts. It does if no one stored
+  anything in between and `snapshotSeq` is below the first part's `seq`. Else the author reads the
+  log from just before the first part. If the update is not in it, all is sent again, as a
+  new update with a new id and new `op`s.
+- An update or a state over 8 MiB is not sent in parts: nobody could store a snapshot of it any more.
+- An update that Yjs can't decode is skipped, by those who open the document as by those who have it open.
 
 **When a snapshot is made.** By the client whose own append got a `seq` that 100 divides, once
-it has every update up to there. One that finds more than 200 updates since the last snapshot
-it knows of waits a random time up to 2 s, reads, and makes it if that is still so.
+it has every update up to there, whole. One that finds more than 200 updates since the last snapshot
+it knows of waits a random time up to 2 s, reads, and makes it if that is still so. A state over
+8 MiB is not sent. After a snapshot that failed, the same client makes none for another 100 updates.
+
+**A refusal that waiting may end.** An edit refused with `doc_deleted` or
+`doc_snapshot_too_large` is tried again every 20 s, and not with each edit typed meanwhile.
 
 **A replaced log.** `seq` counts within one log, and a log can be replaced: a
 database is restored, a record is deleted and made again, or a wrong server answers

@@ -199,7 +199,10 @@ export interface SyncDocLoad {
   seq: number;
 }
 
-/** Passed with each remote update. `snapshot: true` = state through `seq` (we fell behind a compaction). */
+/**
+ * Passed with each remote update. `snapshot: true` = state through `seq` (we fell behind a
+ * compaction). Zero bytes at another `seq` than 0: our own marker is there (`WholeState`).
+ */
 export interface DocUpdateInfo {
   seq: number;
   snapshot: boolean;
