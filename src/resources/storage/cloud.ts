@@ -30,7 +30,7 @@ const SAVE_GAP_MS = 1000;
 
 /** Below this, compressing a body saves less than it costs. */
 const GZIP_MIN_CHARS = 8 * 1024;
-/** unified-api unpacks at most 32 MB; a larger body goes out as it is. */
+/** unified-api takes at most 20 MB, unpacked; a larger body goes out as it is. */
 const GZIP_MAX_CHARS = 16 * 1024 * 1024;
 
 const utf8Encoder = new TextEncoder();

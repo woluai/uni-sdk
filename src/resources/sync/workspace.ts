@@ -12,9 +12,10 @@
 // disabled per request (`retry: false`) because the engine owns its own poll
 // backoff.
 import { bytesToBase64 } from "../../core/_internal/base64";
+import { stableStringify } from "../../core/_internal/cache";
 import { Observable } from "../../core/_internal/observable";
 import type { Core } from "../../core/core";
-import { cpkOf, pkOf } from "../_kv/keys";
+import { cpkOf, pkOf, refOf } from "../_kv/keys";
 import type { SyncedRecordFields } from "../_kv/records";
 import { SyncDoc } from "./doc";
 import { emit } from "./emit";
@@ -101,6 +102,54 @@ function fromWire(rec: WireRecord): SyncRecord {
   };
 }
 
+/** One op of an `apply()`, until the server's row has it or it failed. */
+interface Edit {
+  /** Its own copy: the caller may go on changing the object it passed. */
+  op: SyncOp;
+  at: number;
+  /** The `syncId` of the answer. */
+  syncId?: number;
+  /** The view was loaded anew since it was sent: its answer can't be placed against the rows now here. */
+  stale?: boolean;
+}
+
+/** A row with edits the server has not answered, the first of them first. */
+interface EditedRow {
+  /** The row without them. */
+  stored: SyncRecord | undefined;
+  edits: Edit[];
+}
+
+/** `rec` as `edit` leaves it (mirrors the server merge in JS). */
+function withEdit(rec: SyncRecord | undefined, { op, at }: Edit): SyncRecord | undefined {
+  if (op.delete) return undefined;
+  const blobEncoding = op.blobEncoding ?? rec?.blobEncoding;
+  return {
+    ns: op.ns,
+    collection: op.collection,
+    id: op.id,
+    metadata: nextMetadata(rec?.metadata, op.replace, op.patch),
+    version: rec?.version ?? 0,
+    deleted: false,
+    syncId: rec?.syncId ?? 0,
+    createdAt: rec?.createdAt ?? at,
+    updatedAt: at,
+    hasBlob: op.blobHash !== undefined || op.bytes !== undefined || (rec?.hasBlob ?? false),
+    ...(blobEncoding !== undefined ? { blobEncoding } : {}),
+  };
+}
+
+function sameRow(a: SyncRecord | undefined, b: SyncRecord | undefined): boolean {
+  const [x, y] = [a, b].map((r) => r && stableStringify([r.version, r.hasBlob, r.metadata]));
+  return x === y;
+}
+
+/** The bucket of the row `pk`. */
+function collectionOf(pk: string): string {
+  const [ns, collection] = refOf(pk);
+  return cpkOf(ns, collection);
+}
+
 function cloneRecord(rec: SyncRecord): SyncRecord {
   return { ...rec, metadata: { ...rec.metadata } };
 }
@@ -138,11 +187,17 @@ export class WorkspaceSync {
   // Local materialized view: cpk("ns","collection") → id → record. Only LIVE
   // records are stored (a tombstone removes the entry).
   private readonly store = new Map<string, Map<string, SyncRecord>>();
-  // pk("ns","collection","id") → highest syncId ever applied locally. Persists
-  // across deletes so a delete-echo arriving later via delta is deduped.
+  // pk("ns","collection","id") → the syncId up to which the feed has nothing new for
+  // this row. Kept across deletes.
   private readonly seenSyncId = new Map<string, number>();
-  /** One per `apply()` still out: how each row it touched goes back if it fails. */
-  private readonly undos = new Set<Map<string, () => void>>();
+  /** pk → the rows with an edit out. The view has them with their edits. */
+  private readonly edited = new Map<string, EditedRow>();
+  /**
+   * Rows that are the last one the feed sent plus our own accepted edits. Another
+   * device's change may be in between, and the feed sends a row only once, at its
+   * newest syncId, so the one it sends next is always taken.
+   */
+  private readonly guessed = new Set<string>();
   // cpk → collection-change listeners.
   private readonly collectionListeners = new Map<string, Set<() => void>>();
   private readonly statusObs = new Observable<SyncStatus>({ state: "idle" });
@@ -151,6 +206,7 @@ export class WorkspaceSync {
   private bootstrapped = false;
   private running = false;
   private failures = 0;
+  private stopped = false;
   private startPromise: Promise<void> | null = null;
   private syncInflight: Promise<void> | null = null;
   private loopPromise: Promise<void> | null = null;
@@ -202,6 +258,7 @@ export class WorkspaceSync {
    */
   async stop(): Promise<void> {
     this.running = false;
+    this.stopped = true;
     this.nap.abort();
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisibility);
@@ -251,11 +308,11 @@ export class WorkspaceSync {
     const cpk = cpkOf(ns, collection);
     return {
       get: (id: string): SyncRecord | null => {
-        const rec = this.getRecord(ns, collection, id);
+        const rec = this.store.get(cpk)?.get(id);
         return rec ? cloneRecord(rec) : null;
       },
       list: (filter?: SyncListFilter): SyncRecord[] => {
-        const rows = this.listCollection(ns, collection).map(cloneRecord);
+        const rows = [...(this.store.get(cpk)?.values() ?? [])].map(cloneRecord);
         const where = filter?.where;
         // A purely local read model with a much smaller filter contract than
         // `sdk.storage`'s predicates (compiled to SQL), so plain JS strict
@@ -278,64 +335,95 @@ export class WorkspaceSync {
   /**
    * Optimistically apply a batch of 1..200 ops: mirror the expected result into
    * the local view (and notify subscribers) BEFORE the network round-trip, POST
-   * to `/apply`, then stamp the server `syncId`/`version`. On any failure —
-   * including offline — every touched record is rolled back to its captured
-   * pre-image and the typed error is rethrown (no retry queue). A batch the
+   * to `/apply`. On any failure — including offline — the batch is taken off the
+   * local view again, which leaves the server's newest rows and the other edits
+   * still out, and the typed error is rethrown (no retry queue). A batch the
    * server refused (4xx) also goes to `onRefused`.
    */
   async apply(ops: SyncOp[]): Promise<SyncApplyResult[]> {
     if (ops.length < 1 || ops.length > 200) {
       throw syncError("invalid_input", "apply() expects between 1 and 200 ops");
     }
-    // One exact rollback per touched id, captured before its first op.
-    const undo = new Map<string, () => void>();
-    const touched = new Set<string>();
+    const at = this.timing.now();
+    const mine = new Map<Edit, string>();
     for (const op of ops) {
-      const { ns, collection, id } = op;
-      const pk = pkOf(ns, collection, id);
-      if (!undo.has(pk)) {
-        const current = this.getRecord(ns, collection, id);
-        const record = current && cloneRecord(current);
-        const seen = this.seenSyncId.get(pk);
-        undo.set(pk, () => {
-          if (record) this.setRecord(record);
-          else this.removeRecord(ns, collection, id);
-          if (seen === undefined) this.seenSyncId.delete(pk);
-          else this.seenSyncId.set(pk, seen);
-        });
-      }
-      this.applyOpLocally(op);
-      touched.add(cpkOf(ns, collection));
+      const pk = pkOf(op.ns, op.collection, op.id);
+      const current = this.getRecord(pk);
+      const row = this.edited.get(pk) ?? { stored: current, edits: [] };
+      const { patch, replace } = op;
+      const edit: Edit = {
+        op: {
+          ...op,
+          ...(patch && { patch: { ...patch } }),
+          ...(replace && { replace: { ...replace } }),
+        },
+        at,
+      };
+      row.edits.push(edit);
+      this.edited.set(pk, row);
+      this.setRecord(pk, withEdit(current, edit));
+      mine.set(edit, pk);
     }
-    this.undos.add(undo);
-    this.notifyCollections(touched);
+    const pks = new Set(mine.values());
+    this.notifyRows(pks);
     try {
       const res = await this.client.request<ApplyResponse>(this.path("/apply"), {
         method: "POST",
         body: { ops: ops.map(toWireOp) },
         retry: false,
       });
-      for (const r of res.results) {
-        const rec = this.getRecord(r.ns, r.collection, r.id);
-        if (rec) {
-          rec.syncId = r.syncId;
-          rec.version = r.version;
-        }
-        // Dedupe the apply-echo that will arrive later via a delta poll.
-        this.seenSyncId.set(pkOf(r.ns, r.collection, r.id), r.syncId);
-      }
+      const syncIds = new Map(res.results.map((r) => [pkOf(r.ns, r.collection, r.id), r.syncId]));
+      for (const [edit, pk] of mine) edit.syncId = syncIds.get(pk) ?? 0;
+      this.notifyRows([...pks].filter((pk) => this.settle(pk)));
       this.scheduleSnapshotSave();
-      this.stir();
+      if ([...mine.keys()].some((edit) => edit.stale)) this.pollNow();
+      else this.stir();
       return res.results;
     } catch (err) {
-      for (const restore of undo.values()) restore();
-      this.notifyCollections(touched);
+      for (const pk of pks) {
+        const row = this.edited.get(pk);
+        if (row) row.edits = row.edits.filter((edit) => !mine.has(edit));
+        this.settle(pk);
+      }
+      this.notifyRows(pks);
       const status = (err as { status?: number } | null)?.status ?? 0;
       if (status >= 400 && status < 500) emit(this.refusedListeners, { ops, error: err });
       throw err;
-    } finally {
-      this.undos.delete(undo);
     }
+  }
+
+  /**
+   * Some edit of this row was answered or failed: put the accepted ones into the
+   * stored row, up to the first still out, and show the result. True when one was
+   * left out, so that the view may have changed.
+   */
+  private settle(pk: string): boolean {
+    const row = this.edited.get(pk);
+    if (!row) return false;
+    let leftOut = false;
+    for (let edit = row.edits[0]; edit?.syncId !== undefined; edit = row.edits[0]) {
+      row.edits.shift();
+      const seen = this.seenSyncId.get(pk) ?? -1;
+      // The feed's row has it already, and maybe what came after.
+      if (edit.stale || (seen >= edit.syncId && !this.guessed.has(pk))) {
+        leftOut = true;
+        continue;
+      }
+      const next = withEdit(row.stored, edit);
+      row.stored = next && { ...next, version: next.version + 1, syncId: edit.syncId };
+      this.guessed.add(pk);
+      this.seenSyncId.set(pk, Math.max(seen, edit.syncId - 1));
+    }
+    this.setStored(pk, row.stored);
+    if (!row.edits.length) this.edited.delete(pk);
+    return leftOut;
+  }
+
+  /** The server's row is now `stored`; edits still out stay on top of it. */
+  private setStored(pk: string, stored: SyncRecord | undefined): void {
+    const row = this.edited.get(pk);
+    if (row) row.stored = stored;
+    this.setRecord(pk, row ? row.edits.reduce(withEdit, stored) : stored);
   }
 
   /**
@@ -453,10 +541,13 @@ export class WorkspaceSync {
   }
 
   private readonly onVisibility = (): void => {
-    if (pageHidden()) return;
+    if (!pageHidden()) this.pollNow();
+  };
+
+  private pollNow(): void {
     this.quietMs = this.pollIntervalMs;
     this.nap.abort();
-  };
+  }
 
   private recordFailure(err: unknown): void {
     this.failures += 1;
@@ -507,9 +598,7 @@ export class WorkspaceSync {
     // server-side while we were away — drop it once the whole snapshot is seen.
     // Rows created locally DURING the bootstrap (e.g. an optimistic apply, whose
     // syncId is above the snapshot ceiling) are NOT candidates and are kept.
-    const staleCandidates = new Set(
-      this.allLiveRecords().map((r) => pkOf(r.ns, r.collection, r.id)),
-    );
+    const staleCandidates = new Set([...this.viewKeys(), ...this.edited.keys()]);
     const seenKeys = new Set<string>();
     let res: BootstrapResponse | undefined;
     do {
@@ -536,13 +625,15 @@ export class WorkspaceSync {
    * tombstone to signal it). Touched collections are recorded for notification.
    */
   private reconcileStale(candidates: Set<string>, seen: Set<string>, touched: Set<string>): void {
-    for (const rec of this.allLiveRecords()) {
-      const key = pkOf(rec.ns, rec.collection, rec.id);
-      if (candidates.has(key) && !seen.has(key)) {
-        if (this.removeRecord(rec.ns, rec.collection, rec.id))
-          touched.add(cpkOf(rec.ns, rec.collection));
-        this.seenSyncId.delete(key);
-      }
+    for (const pk of candidates) {
+      if (seen.has(pk)) continue;
+      const row = this.edited.get(pk);
+      // Stored before the rows were read, and gone since, or stored after: the delta then has it.
+      for (const edit of row?.edits ?? []) edit.stale = true;
+      if (row || this.getRecord(pk)) touched.add(collectionOf(pk));
+      this.setStored(pk, undefined);
+      this.seenSyncId.delete(pk);
+      this.guessed.delete(pk);
     }
   }
 
@@ -566,53 +657,23 @@ export class WorkspaceSync {
     for (const rec of records) {
       const pk = pkOf(rec.ns, rec.collection, rec.id);
       const seen = this.seenSyncId.get(pk);
-      // Dedupe: anything we already applied at or beyond this syncId (an
-      // apply-echo, or a re-sent row) is a no-op — no store change, no notify.
+      // Dedupe: anything we already applied at or beyond this syncId (a re-sent
+      // row) is a no-op — no store change, no notify.
       if (seen !== undefined && seen >= rec.syncId) continue;
       this.seenSyncId.set(pk, rec.syncId);
-      // Newer than what a failing `apply()` would go back to, and the feed won't send it again.
-      for (const undo of this.undos) undo.delete(pk);
-      const cpk = cpkOf(rec.ns, rec.collection);
-      if (rec.deleted) {
-        // A tombstone REMOVES the local record entirely. Only notify if it was
-        // actually present (a delete of an unknown id is a silent no-op).
-        if (this.removeRecord(rec.ns, rec.collection, rec.id)) touched.add(cpk);
-      } else {
-        this.setRecord(fromWire(rec));
-        touched.add(cpk);
-      }
+      const stored = rec.deleted ? undefined : fromWire(rec);
+      const had = this.getRecord(pk);
+      const row = this.edited.get(pk);
+      // Our own edits come back as we have them: not news either.
+      const echo = this.guessed.delete(pk) && sameRow(row ? row.stored : had, stored);
+      this.setStored(pk, stored);
+      if (echo) continue;
+      // A tombstone REMOVES the local record entirely. Only notify if it was
+      // actually present (a delete of an unknown id is a silent no-op).
+      if (stored || had) touched.add(collectionOf(pk));
       changed = true;
     }
     if (changed) this.stir();
-  }
-
-  // ─── Optimistic local mutation (mirrors the server merge in JS) ──────────────
-
-  private applyOpLocally(op: SyncOp): void {
-    if (op.delete) {
-      this.removeRecord(op.ns, op.collection, op.id);
-      return;
-    }
-    const existing = this.getRecord(op.ns, op.collection, op.id);
-    const now = this.timing.now();
-    const metadata = nextMetadata(existing?.metadata, op.replace, op.patch);
-    const hasBlob =
-      op.blobHash !== undefined || op.bytes !== undefined ? true : (existing?.hasBlob ?? false);
-    const blobEncoding = op.blobEncoding ?? existing?.blobEncoding;
-    const rec: SyncRecord = {
-      ns: op.ns,
-      collection: op.collection,
-      id: op.id,
-      metadata,
-      version: existing?.version ?? 0,
-      deleted: false,
-      syncId: existing?.syncId ?? 0,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-      hasBlob,
-      ...(blobEncoding !== undefined ? { blobEncoding } : {}),
-    };
-    this.setRecord(rec);
   }
 
   // ─── Snapshot (debounced save; hydration) ────────────────────────────────────
@@ -621,8 +682,9 @@ export class WorkspaceSync {
     this.clearStore();
     for (const rec of snap.records) {
       // Snapshots only carry live records; normalize + seed the dedupe map.
-      this.setRecord({ ...rec, deleted: false, metadata: { ...rec.metadata } });
-      this.seenSyncId.set(pkOf(rec.ns, rec.collection, rec.id), rec.syncId);
+      const pk = pkOf(rec.ns, rec.collection, rec.id);
+      this.setStored(pk, { ...rec, deleted: false, metadata: { ...rec.metadata } });
+      this.seenSyncId.set(pk, rec.syncId);
     }
     this.cursor = snap.cursor ?? null;
     // With a saved cursor we resume via delta (skip bootstrap); without one we
@@ -631,7 +693,8 @@ export class WorkspaceSync {
   }
 
   private scheduleSnapshotSave(): void {
-    if (!this.backend) return;
+    // An answer that arrives after stop() must not bring back what the app has cleared since.
+    if (!this.backend || this.stopped) return;
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
       void this.flushSnapshot();
@@ -644,12 +707,13 @@ export class WorkspaceSync {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    const bytes = encodeSnapshot(
-      this.workspaceId,
-      this.cursor,
-      this.allLiveRecords(),
-      this.timing.now(),
-    );
+    // Without the edits still out: the server may refuse them, and no delta would say so.
+    const records = [...new Set([...this.viewKeys(), ...this.edited.keys()])].flatMap((pk) => {
+      const row = this.edited.get(pk);
+      const rec = row ? row.stored : this.getRecord(pk);
+      return rec ? [{ ...rec, syncId: this.seenSyncId.get(pk) ?? rec.syncId }] : [];
+    });
+    const bytes = encodeSnapshot(this.workspaceId, this.cursor, records, this.timing.now());
     await this.backend.save(this.workspaceId, bytes);
   }
 
@@ -669,42 +733,43 @@ export class WorkspaceSync {
 
   // ─── In-memory store helpers ────────────────────────────────────────────────
 
-  private getRecord(ns: string, collection: string, id: string): SyncRecord | undefined {
-    return this.store.get(cpkOf(ns, collection))?.get(id);
+  private getRecord(pk: string): SyncRecord | undefined {
+    return this.store.get(collectionOf(pk))?.get(refOf(pk)[2]);
   }
 
-  private setRecord(rec: SyncRecord): void {
-    const cpk = cpkOf(rec.ns, rec.collection);
-    let m = this.store.get(cpk);
-    if (!m) {
-      m = new Map();
-      this.store.set(cpk, m);
-    }
-    m.set(rec.id, rec);
+  private setRecord(pk: string, rec: SyncRecord | undefined): void {
+    const cpk = collectionOf(pk);
+    const id = refOf(pk)[2];
+    const rows = this.store.get(cpk) ?? new Map<string, SyncRecord>();
+    this.store.set(cpk, rows);
+    if (rec) rows.set(id, rec);
+    else rows.delete(id);
   }
 
-  private removeRecord(ns: string, collection: string, id: string): boolean {
-    return this.store.get(cpkOf(ns, collection))?.delete(id) ?? false;
-  }
-
-  private listCollection(ns: string, collection: string): SyncRecord[] {
-    return [...(this.store.get(cpkOf(ns, collection))?.values() ?? [])];
-  }
-
-  private allLiveRecords(): SyncRecord[] {
-    return [...this.store.values()].flatMap((m) => [...m.values()]);
+  private viewKeys(): string[] {
+    return [...this.store.values()].flatMap((rows) =>
+      [...rows.values()].map((r) => pkOf(r.ns, r.collection, r.id)),
+    );
   }
 
   private clearStore(): void {
     this.store.clear();
     this.seenSyncId.clear();
-    for (const undo of this.undos) undo.clear();
+    this.guessed.clear();
+    for (const row of this.edited.values()) {
+      row.stored = undefined;
+      for (const edit of row.edits) edit.stale = true;
+    }
   }
 
   // ─── Subscriber notification ─────────────────────────────────────────────────
 
   private notifyCollections(touched: Set<string>): void {
     for (const cpk of touched) this.fireCollection(cpk);
+  }
+
+  private notifyRows(pks: Iterable<string>): void {
+    this.notifyCollections(new Set([...pks].map(collectionOf)));
   }
 
   private notifyAllSubscribers(): void {

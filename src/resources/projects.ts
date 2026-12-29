@@ -25,6 +25,14 @@ export interface ProjectMember {
   role: ProjectRole | "member";
 }
 
+/** Who may add to a project (PROTOCOL.md "Project policy"). What is left out is not set. */
+export interface ProjectPolicy {
+  autoCapture?: "off" | "ask" | "on";
+  appContrib?: "off" | "embedded-only" | "all";
+  mcpRead?: boolean;
+  perApp?: Record<string, { memory?: boolean; artifacts?: boolean }>;
+}
+
 /** A project: the caller's own, or one that was shared with them. */
 export interface Project {
   id: string;
@@ -33,6 +41,7 @@ export interface Project {
   archived: boolean;
   /** What the caller may do in it. An older server does not say. */
   myRole?: ProjectRole;
+  policy: ProjectPolicy;
   createdAt: number;
   updatedAt: number;
 }
@@ -69,6 +78,8 @@ export interface UpdateProjectInput {
   name?: string;
   metadata?: Record<string, unknown>;
   archived?: boolean;
+  /** Only the keys named here change. Only the person may: 403 `storage_not_granted` for an app or key. */
+  policy?: ProjectPolicy;
 }
 
 /** App-extracted bytes for a portion snapshot. A string is captured as UTF-8. */
@@ -137,7 +148,7 @@ export class Projects {
     return project;
   }
 
-  /** Patch a project's name/metadata/archived. */
+  /** Patch a project's name/metadata/archived/policy. */
   update(id: string, patch: UpdateProjectInput): Promise<Project> {
     return this.client.request<Project>(projectPath(id), {
       method: "PATCH",

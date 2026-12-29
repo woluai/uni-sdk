@@ -481,7 +481,8 @@ every program needs a grant for them:
   `storage_not_granted` MUST ask the person to allow it in Wolu.
 - A grant without `workspace_id` is for all the person's workspaces; with one, for
   that workspace only. In a team, records go by the grants of the team's owner, and
-  projects by the person's own, of which only those without `workspace_id` count there.
+  projects by the person's own; in a team someone else owns, only those without
+  `workspace_id` count.
 - The apps `planner`, `notes` and `design` start with a grant on `projects`, which the person
   can take back.
 - Records and files of `peak` are written only by that app, signed in with OAuth. Anyone else,
@@ -523,7 +524,7 @@ GET    /projects/:id/links             → { links: ProjectLink[] }
 POST   /projects/:id/links             Body: { linkId?, targetApp, targetKind, collection?, id?, path?, fragment?,
                                                artifactType, label?, role?, addedByApp?, snapshotB64?,
                                                snapshotEncoding?, snapshotPreview? }  → ProjectLink
-DELETE /projects/:id/links/:linkId     → { deleted }
+DELETE /projects/:id/links/:linkId     → { deleted }    // false: no such link, too low a role, or a project or link the caller can't see
 
 GET    /references/:linkId/resolve     → { reference }
 POST   /references/:linkId/resync      Body: { snapshotB64, snapshotEncoding?, snapshotPreview? }  → { reference }
@@ -721,13 +722,15 @@ not installed. (SDK: `sdk.actions.accountApps()` and `runAccount()`.)
 GET  /apps/actions                   → { apps: [{ id, name, actions: [{ id, description, effect, params }] }] }
 POST /apps/:app/actions/:action      Body: { args? } | { approvalId }
                                      → { status: "done", result }
-                                     | { status: "needs_approval", approval: { id, summary, preview, expiresAt } }
+                                     | { status: "needs_approval", approval: { id, summary, preview, view?, expiresAt } }
                                      | { status: "changed" }
 ```
 
 `needs_approval`: it is a big change and nothing is written. Once the person allowed it from their
 own sign-in, the same call with `approvalId` makes it. `changed`: the data is not what the change was
-worked out from any more, and nothing was written.
+worked out from any more, and nothing was written. `preview` is lines of text. `view`,
+`{ kind, … }`, is the same change as data, for an app that draws its own card of that `kind`; it is
+only in this answer and not kept with the approval.
 
 ### Embedded apps
 
@@ -1015,7 +1018,11 @@ POST /sync/:workspaceId/apply                       Body: { ops: SyncOp[] }   //
   locally and rethrown; the client does **NOT** queue a local write log for
   later replay. Reads continue to serve the last-known view (optionally from a
   host-provided snapshot) while offline. The rollback MUST NOT undo a newer row the
-  server sent in the meantime.
+  server sent in the meantime, nor leave another failed edit in place. A snapshot MUST NOT
+  hold edits the server has not accepted.
+- **An accepted edit is not the whole row.** `delta` sends a row once, at its newest
+  `syncId`, which after an `apply` is that edit's. Another device's change from just before
+  comes with it, so a client MUST take that row and not skip it as its own echo.
 - **A refused edit is handed back.** On a 4xx the server will not take the edit as it
   is. An SDK MUST give its ops back to the app with the error, never drop them in
   silence. (SDK: `apply()` rejects, and `workspace.onRefused(({ ops, error }) => …)`
@@ -1530,6 +1537,8 @@ Sync API (HTTP status in parentheses):
   kept.
 - `use_app_actions` (403) — see *What a program may reach*.
 - `write_rate_limited` (429) — one record saved more than 120 times in a minute.
+- `server_busy` (429) — on any route: the server has no room for the request just now. Send it again
+  after `Retry-After`.
 - `database_unavailable`, `db_unavailable`, `auth_unavailable`, `plan_unavailable`,
   `membership_unavailable`, `storage_busy`, `query_timeout` (503) — the server could not find
   out. Not a refusal: ask again, and keep what was to be saved.

@@ -161,6 +161,10 @@
 - A sync edit that fails no longer puts back an older row over a newer one that came
   from the server in the meantime. An edit the server refuses is handed back with its
   ops through `workspace.onRefused()`.
+- `sdk.sync`: another device's change to a row edited here just after no longer stays
+  hidden, an accepted edit no longer vanishes when an older poll answer arrives, and
+  several failed edits of one row all leave the view. Snapshots hold no edit the server
+  has not accepted, and none is written after `stop()`.
 - **The node client signs in at `wolu.ai` by default.** The old default
   addresses, `web.unifiedai.app` and `api.unifiedai.app`, no longer exist. (a949586)
 - **Security: `web_fetch` blocks disguised private addresses.** A trailing dot

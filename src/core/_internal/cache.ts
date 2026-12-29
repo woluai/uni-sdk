@@ -97,7 +97,7 @@ export class LruCache {
  * fall back to `String(value)` — the cache will simply miss for those, which
  * is the right outcome.
  */
-function stableStringify(value: unknown): string {
+export function stableStringify(value: unknown): string {
   const seen = new WeakSet<object>();
   const walk = (v: unknown): unknown => {
     if (v === null || typeof v !== "object") return v;

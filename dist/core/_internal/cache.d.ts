@@ -22,5 +22,12 @@ export declare class LruCache {
     clear(): void;
     get size(): number;
 }
+/**
+ * Stable JSON: keys sorted recursively so `{a:1,b:2}` and `{b:2,a:1}` hash
+ * identically. Arrays preserve order. Unserializable inputs (cycles, BigInt)
+ * fall back to `String(value)` — the cache will simply miss for those, which
+ * is the right outcome.
+ */
+export declare function stableStringify(value: unknown): string;
 export declare function cacheKey(method: string, path: string, body: unknown, query?: unknown): string;
 //# sourceMappingURL=cache.d.ts.map

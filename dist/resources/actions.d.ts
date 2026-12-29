@@ -74,6 +74,11 @@ export interface HeldChange {
         kind: "add" | "del" | "same";
         text: string;
     }[];
+    /** The same change as data, for an app that draws its own card of this `kind`. */
+    view?: {
+        kind: string;
+        [key: string]: unknown;
+    };
     /** ISO-8601. After this it can't be allowed any more. */
     expiresAt: string;
 }

@@ -531,6 +531,184 @@ describe("sdk.sync — a quiet or hidden feed", () => {
   });
 });
 
+describe("sdk.sync — edits and polls crossing", () => {
+  const row = { ns: NS, collection: COL, id: "a" };
+
+  /** A device whose requests can be held back, and answered with `status` instead of by the server. */
+  function device(server: FakeSyncServer, backend: SnapshotBackend | null = null) {
+    const holds: Array<{
+      path: string;
+      at: "sent" | "answered";
+      status?: number;
+      go: Promise<void>;
+    }> = [];
+    const sdk = new UnifiedAI({
+      apiUrl: server.baseUrl,
+      token: "t",
+      fetch: (async (input: string, init?: RequestInit) => {
+        const i = holds.findIndex((h) => String(input).includes(h.path));
+        const [hold] = i < 0 ? [] : holds.splice(i, 1);
+        if (hold?.at === "sent") await hold.go;
+        if (hold?.status) return Response.json({ code: "refused" }, { status: hold.status });
+        const res = await server.fetch(input, init);
+        if (hold?.at === "answered") await hold.go;
+        return res;
+      }) as unknown as typeof fetch,
+    });
+    const ws = new WorkspaceSync(sdk, "ws", backend);
+    return {
+      ws,
+      shown: () => ws.collection(NS, COL).get("a")?.metadata,
+      /** Hold the next request to `path`; returns what lets it go on. */
+      hold(path: string, at: "sent" | "answered", status?: number): () => void {
+        let go = () => {};
+        holds.push({
+          path,
+          at,
+          ...(status ? { status } : {}),
+          go: new Promise((resolve) => {
+            go = resolve;
+          }),
+        });
+        return go;
+      },
+    };
+  }
+
+  function seeded(): FakeSyncServer {
+    const server = new FakeSyncServer();
+    server.seed("ws", [{ ...row, metadata: { title: "old", done: false } }]);
+    return server;
+  }
+
+  test("another device's change from just before an accepted edit is shown", async () => {
+    const server = seeded();
+    const { ws, shown } = device(server);
+    await ws.sync();
+    let fires = 0;
+    ws.collection(NS, COL).subscribe(() => fires++);
+    server.applyOps("ws", [{ ...row, patch: { title: "new" } }]);
+    await ws.apply([{ ...row, patch: { done: true } }]);
+    await ws.apply([{ ...row, patch: { more: 1 } }]);
+    await ws.sync();
+    expect(shown()).toEqual({ title: "new", done: true, more: 1 });
+    expect(fires).toBe(3);
+    await ws.stop();
+  });
+
+  test("an older poll answer that arrives while an edit is out doesn't take the edit away", async () => {
+    const server = seeded();
+    const { ws, shown, hold } = device(server);
+    await ws.sync();
+    server.applyOps("ws", [{ ...row, patch: { title: "new" } }]);
+    const answerPoll = hold("/delta", "answered");
+    const poll = ws.sync();
+    await new Promise((r) => setTimeout(r, 2)); // the server has read the row
+    const answerEdit = hold("/apply", "answered");
+    const edit = ws.apply([{ ...row, patch: { done: true } }]);
+    answerPoll();
+    await poll;
+    expect(shown()).toEqual({ title: "new", done: true });
+    answerEdit();
+    await edit;
+    await ws.sync();
+    expect(shown()).toEqual({ title: "new", done: true });
+    await ws.stop();
+  });
+
+  for (const status of [403, 503]) {
+    test(`two edits of one row that both fail (${status}) both leave the view`, async () => {
+      const { ws, shown, hold } = device(seeded());
+      await ws.sync();
+      const answers = ["first", "second"].map((title) => {
+        const go = hold("/apply", "sent", status);
+        const edit = ws.apply([{ ...row, patch: { title } }]);
+        return { go, edit };
+      });
+      for (const { go, edit } of answers) {
+        go();
+        await expect(edit).rejects.toMatchObject({ status });
+      }
+      expect(shown()).toEqual({ title: "old", done: false });
+      await ws.stop();
+    });
+  }
+
+  test("accepted edits stay in the view when their answers arrive in the other order", async () => {
+    const { ws, shown, hold } = device(seeded());
+    await ws.sync();
+    const answerFirst = hold("/apply", "answered");
+    const first = ws.apply([{ ...row, patch: { title: "mine" } }]);
+    await ws.apply([{ ...row, patch: { done: true } }]);
+    expect(shown()).toEqual({ title: "mine", done: true });
+    answerFirst();
+    await first;
+    expect(shown()).toEqual({ title: "mine", done: true });
+    await ws.stop();
+  });
+
+  test("an answer that arrives after the first load doesn't bring back a row deleted meanwhile", async () => {
+    const server = seeded();
+    const { ws, shown, hold } = device(server);
+    const answer = hold("/apply", "answered");
+    const edit = ws.apply([{ ...row, patch: { done: true } }]);
+    await new Promise((r) => setTimeout(r, 2)); // stored
+    server.remove("ws", NS, COL, "a");
+    await ws.sync();
+    answer();
+    await edit;
+    await ws.sync();
+    expect(shown()).toBeUndefined();
+    await ws.stop();
+  });
+
+  test("a snapshot has no edit that is still out", async () => {
+    const server = seeded();
+    const backend = new MemSnapshotBackend();
+    const { ws, hold } = device(server, backend);
+    await ws.sync();
+    const refuse = hold("/apply", "sent", 403);
+    const edit = ws.apply([{ ...row, patch: { title: "refused" } }]);
+    await ws.stop();
+    refuse();
+    await expect(edit).rejects.toMatchObject({ status: 403 });
+    const next = device(server, backend);
+    await next.ws.start();
+    await next.ws.sync();
+    expect(next.shown()).toEqual({ title: "old", done: false });
+    await next.ws.stop();
+  });
+
+  test("a snapshot taken right after an accepted edit doesn't hide what came before the edit", async () => {
+    const server = seeded();
+    const backend = new MemSnapshotBackend();
+    const { ws } = device(server, backend);
+    await ws.sync();
+    server.applyOps("ws", [{ ...row, patch: { title: "new" } }]);
+    await ws.apply([{ ...row, patch: { done: true } }]);
+    await ws.stop();
+    const next = device(server, backend);
+    await next.ws.start();
+    await next.ws.sync();
+    expect(next.shown()).toEqual({ title: "new", done: true });
+    await next.ws.stop();
+  });
+
+  test("an answer that arrives after stop() saves no snapshot", async () => {
+    const backend = new MemSnapshotBackend();
+    const { ws, hold } = device(seeded(), backend);
+    await ws.sync();
+    const answer = hold("/apply", "answered");
+    const edit = ws.apply([{ ...row, patch: { done: true } }]);
+    await ws.stop();
+    await backend.clear("ws"); // the person signed out
+    answer();
+    await edit;
+    await new Promise((r) => setTimeout(r, 2100)); // a save comes 2 s after a change
+    expect(backend.store.size).toBe(0);
+  });
+});
+
 describe("sdk.sync — listWorkspaces (discovery)", () => {
   test("returns the caller's workspaces with id, name, kind, role", async () => {
     const server = new FakeSyncServer();

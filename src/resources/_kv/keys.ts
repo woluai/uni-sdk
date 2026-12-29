@@ -12,6 +12,11 @@ export function pkOf(ns: string, collection: string, id: string): string {
   return JSON.stringify([ns, collection, id]);
 }
 
+/** What `pkOf` was given: `[ns, collection, id]`. */
+export function refOf(pk: string): [string, string, string] {
+  return JSON.parse(pk) as [string, string, string];
+}
+
 /** Bucket key grouping a collection's records: ["ns","collection"]. */
 export function cpkOf(ns: string, collection: string): string {
   return JSON.stringify([ns, collection]);
