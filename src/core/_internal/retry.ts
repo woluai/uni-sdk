@@ -21,8 +21,9 @@
 // Net effect worth knowing: the text surfaces (chat/messages/responses) POST
 // without opting in, so a 5xx or a dropped connection surfaces to the caller
 // immediately — only transient 429s retry. The exceptions are the two POSTs
-// that are really pure reads: `embeddings.create` and `images.generate` pass
-// `idempotent: true` themselves. Callers can opt in per request when the work
+// that are really pure reads: `embeddings.create` and `decisions.decide` pass
+// `idempotent: true` themselves. An answer with `x-should-retry: false` is
+// never retried. Callers can opt in per request when the work
 // is genuinely safe to repeat.
 
 export interface RetryConfig {

@@ -255,6 +255,20 @@ describe("integration: retry against real HTTP server", () => {
     expect(hits).toBe(2);
   });
 
+  test("an answer that says x-should-retry: false is final, whatever was asked for", async () => {
+    for (const status of [504, 429]) {
+      h.api.enqueue(`/v1/late-${status}`, {
+        status,
+        body: { error: { message: "No answer in time.", code: "upstream_timeout" } },
+        headers: { "x-should-retry": "false" },
+      });
+      await expect(
+        h.sdk.request(`/v1/late-${status}`, { method: "POST", body: {}, idempotent: true }),
+      ).rejects.toBeInstanceOf(UnifiedAIError);
+      expect(h.api.requestLog().filter((r) => r.path === `/v1/late-${status}`).length).toBe(1);
+    }
+  });
+
   test("503 between two attempts uses the SAME bearer token (no spurious refresh)", async () => {
     h.api.enqueue("/v1/auth", { status: 503, body: { error: "transient" } });
     await h.sdk.request("/v1/auth");

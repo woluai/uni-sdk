@@ -670,11 +670,14 @@ export class UnifiedAI extends Core {
       // before deciding. Only peek when we'd otherwise retry (cfg + 429).
       const usageLimited429 = !!cfg && res?.status === 429 && (await this.is429UsageLimit(res));
 
+      // "x-should-retry: false": the work may have been done and charged for (504 upstream_timeout).
       const retryable = cfg
         ? res
-          ? res.status === 429
-            ? !usageLimited429
-            : isRetryableStatus(res.status) && idempotent
+          ? res.headers.get("x-should-retry") === "false"
+            ? false
+            : res.status === 429
+              ? !usageLimited429
+              : isRetryableStatus(res.status) && idempotent
           : isNetworkErrorRetryable(err) && idempotent
         : false;
 

@@ -6230,7 +6230,7 @@ class UnifiedAI extends Core {
         err = e;
       }
       const usageLimited429 = !!cfg && res?.status === 429 && await this.is429UsageLimit(res);
-      const retryable = cfg ? res ? res.status === 429 ? !usageLimited429 : isRetryableStatus(res.status) && idempotent : isNetworkErrorRetryable(err) && idempotent : false;
+      const retryable = cfg ? res ? res.headers.get("x-should-retry") === "false" ? false : res.status === 429 ? !usageLimited429 : isRetryableStatus(res.status) && idempotent : isNetworkErrorRetryable(err) && idempotent : false;
       const giveUp = () => {
         if (err !== undefined)
           throw err;
@@ -8921,5 +8921,5 @@ export {
   runAgent
 };
 
-//# debugId=ACB4C496114572B464756E2164756E21
+//# debugId=890482B6527C619864756E2164756E21
 //# sourceMappingURL=dev-host-api.js.map
