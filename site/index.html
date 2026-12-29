@@ -763,10 +763,10 @@
               <tr><th>Endpoint</th><th>Default host</th><th>Owned by</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>/oauth/authorize</code></td><td><code>web.unifiedai.app</code></td><td>base-api</td></tr>
-              <tr><td><code>/oauth/token</code></td><td><code>api.unifiedai.app</code></td><td>unified-api</td></tr>
-              <tr><td><code>/oauth/revoke</code></td><td><code>api.unifiedai.app</code></td><td>unified-api</td></tr>
-              <tr><td><code>/api/v1/*</code> &mdash; models, chat, files, storage, fs, ecosystem</td><td><code>api.unifiedai.app</code></td><td>unified-api</td></tr>
+              <tr><td><code>/oauth/authorize</code></td><td><code>wolu.ai</code></td><td>base-api</td></tr>
+              <tr><td><code>/oauth/token</code></td><td><code>wolu.ai</code></td><td>unified-api</td></tr>
+              <tr><td><code>/oauth/revoke</code></td><td><code>wolu.ai</code></td><td>unified-api</td></tr>
+              <tr><td><code>/api/v1/*</code> &mdash; models, chat, files, storage, fs, ecosystem</td><td><code>api.wolu.ai</code></td><td>unified-api</td></tr>
             </tbody>
           </table>
         </div>
@@ -967,7 +967,7 @@ console.log(stream.usage?.tokens_per_second);</code></pre>
           <pre><code class="lang-ts">import { UnifiedAI } from "@unifiedai/sdk";
 
 const sdk = new UnifiedAI({
-  apiUrl: "https://api.unifiedai.app",
+  apiUrl: "https://api.wolu.ai",
   // TokenProvider = string | (() => string | Promise&lt;string&gt;)
   token: async () => readBearerFromSession(),
 });</code></pre>
@@ -1059,7 +1059,7 @@ unsubscribe();</code></pre>
             <thead><tr><th>Option</th><th>Type</th><th>Notes</th></tr></thead>
             <tbody>
               <tr><td><code>token</code></td><td><code>string | () =&gt; string | Promise&lt;string&gt;</code></td><td>Selects trusted-token mode. Called on every request.</td></tr>
-              <tr><td><code>apiUrl</code></td><td><code>string</code></td><td>Resolution: <code>apiUrl</code> &rarr; <code>UNIFIEDAI_API_URL</code> &rarr; <code>https://api.unifiedai.app</code></td></tr>
+              <tr><td><code>apiUrl</code></td><td><code>string</code></td><td>Resolution: <code>apiUrl</code> &rarr; <code>UNIFIEDAI_API_URL</code> &rarr; <code>https://api.wolu.ai</code></td></tr>
               <tr><td><code>appId</code></td><td><code>string</code></td><td>OAuth client id; also the storage/fs namespace.</td></tr>
               <tr><td><code>fetch</code></td><td><code>typeof fetch</code></td><td>Injected transport. Handoff, token and revoke all route through it.</td></tr>
               <tr><td><code>retry</code></td><td><code>false | Partial&lt;RetryConfig&gt;</code></td><td>See <a href="#advanced">Advanced</a>.</td></tr>

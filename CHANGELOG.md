@@ -178,8 +178,9 @@
   hidden, an accepted edit no longer vanishes when an older poll answer arrives, and
   several failed edits of one row all leave the view. Snapshots hold no edit the server
   has not accepted, and none is written after `stop()`.
-- **The node client signs in at `wolu.ai` by default.** The old default
-  addresses, `web.unifiedai.app` and `api.unifiedai.app`, no longer exist. (a949586)
+- **The node client signs in at `wolu.ai` by default, and `apiUrl` is
+  `https://api.wolu.ai`.** The old default addresses under `unifiedai.app` no
+  longer exist. (a949586)
 - **Security: `web_fetch` blocks disguised private addresses.** A trailing dot
   (`localhost.`) or an IPv6 address carrying a private IPv4 one
   (`[::ffff:127.0.0.1]`, NAT64, 6to4) passed the host check, so an agent could

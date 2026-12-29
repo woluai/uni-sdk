@@ -9505,7 +9505,7 @@ var RESERVED_HEADERS = new Set([
   "x-unified-app",
   "x-unified-caller"
 ]);
-var DEFAULT_API_URL = "https://api.unifiedai.app";
+var DEFAULT_API_URL = "https://api.wolu.ai";
 function envVar(name) {
   if (typeof process === "undefined" || !process.env)
     return;
@@ -10852,5 +10852,5 @@ export {
   webTools
 };
 
-//# debugId=5530679427F2197164756E2164756E21
+//# debugId=BCBC523E549A06D864756E2164756E21
 //# sourceMappingURL=index.js.map

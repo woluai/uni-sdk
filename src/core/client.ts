@@ -58,7 +58,7 @@ const RESERVED_HEADERS = new Set([
   "x-unified-caller",
 ]);
 
-const DEFAULT_API_URL = "https://api.unifiedai.app";
+const DEFAULT_API_URL = "https://api.wolu.ai";
 
 // Browser bundles don't have `process`. Read env vars defensively so importing
 // the SDK in a Vite/Workers/edge runtime doesn't throw at construction time.

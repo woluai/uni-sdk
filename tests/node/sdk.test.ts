@@ -48,7 +48,7 @@ describe("UnifiedAI apiUrl default", () => {
     });
     await sdk.bootstrap();
     await sdk.request("/v1/messages", { method: "POST", body: { model: "auto" } });
-    expect(calls[0]).toBe("https://api.unifiedai.app/v1/messages");
+    expect(calls[0]).toBe("https://api.wolu.ai/v1/messages");
   });
 
   test("UNIFIEDAI_API_URL env var overrides the default", async () => {

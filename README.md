@@ -233,7 +233,7 @@ Runnable examples use the working-tree source directly:
 import { UnifiedAI } from "@unifiedai/sdk";
 
 const sdk = new UnifiedAI({
-  apiUrl: "https://api.unifiedai.app",
+  apiUrl: "https://api.wolu.ai",
   // Static string, or async function called on every request.
   token: async () => readBearerFromSession(),
 });
