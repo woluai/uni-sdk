@@ -41,6 +41,8 @@ import {
  */
 const [POLL_MIN_MS, POLL_MAX_MS] = [2250, 3750];
 const [RENEW_MIN_MS, RENEW_MAX_MS] = [16_000, 20_000];
+/** Once the server refused it: access may be given back, and a page that is shown again asks at once. */
+const [REFUSED_MIN_MS, REFUSED_MAX_MS] = [4 * 60_000, 6 * 60_000];
 const GAP_WAIT_MS = 400;
 const TIMEOUT_MS = 15_000;
 /** For a read that can carry a snapshot: up to 8 MiB on a slow line. */
@@ -575,12 +577,17 @@ export class SyncDoc {
 
   /**
    * Poll while there is no socket, renew while there is one. Neither while the page is
-   * hidden, unless edits are held: only a read shows that their log is back.
+   * hidden, unless edits are held: only a read shows that their log is back. Seldom once refused.
    */
   private scheduleReads(): void {
     clearTimeout(this.readTimer);
     if (!this.loaded || this.closed) return;
-    const [min, max] = this.live ? [RENEW_MIN_MS, RENEW_MAX_MS] : [POLL_MIN_MS, POLL_MAX_MS];
+    const refused = this.noAccess && this.noAccess !== "sign_in_again";
+    const [min, max] = refused
+      ? [REFUSED_MIN_MS, REFUSED_MAX_MS]
+      : this.live
+        ? [RENEW_MIN_MS, RENEW_MAX_MS]
+        : [POLL_MIN_MS, POLL_MAX_MS];
     this.readTimer = setTimeout(
       () => {
         this.scheduleReads();
@@ -840,7 +847,10 @@ export class SyncDoc {
       from = last;
     }
     if (this.isOurs(out.logId)) this.snapshotSeq = Math.max(this.snapshotSeq, compacted);
-    this.noAccess = null;
+    if (this.noAccess) {
+      this.noAccess = null;
+      this.scheduleReads(); // the next one was a long way off
+    }
     this.socket.allow();
     return out;
   }

@@ -21,3 +21,5 @@
   account changes or signs out; `forgetRelayHosts()` says so at once.
 - `Project` has `policy`, which `projects.update()` takes; an account action waiting for
   approval may have a `view`.
+- A document of `sdk.sync` the server refused to read (no longer a member, deleted) is asked
+  for every 4 to 6 minutes, and when its page is shown again, no longer every 3 seconds.

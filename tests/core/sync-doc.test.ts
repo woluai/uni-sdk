@@ -288,22 +288,38 @@ describe("sdk.sync doc: saving", () => {
     jest.useFakeTimers();
     const server = new FakeSyncServer();
     let answer: Response | null = null;
+    let asked = 0;
     const a = client(server, {
-      fetch: async (input, init) => answer?.clone() ?? server.fetch(input, init),
+      fetch: async (input, init) => {
+        asked++;
+        return answer?.clone() ?? server.fetch(input, init);
+      },
     }).doc(DOC);
     await a.load();
     await pass(200);
     expect(a.unsaved).toEqual({ count: 0, reason: null });
     for (const [res, reason] of [
-      [Response.json({ code: "not_a_member" }, { status: 403 }), "not_a_member"],
       [Response.json({}, { status: 401 }), "sign_in_again"],
+      [Response.json({ code: "not_a_member" }, { status: 403 }), "not_a_member"],
       [null, null],
       [Response.json({}, { status: 503 }), null], // passes by itself
     ] as const) {
+      const was = a.unsaved.reason;
       answer = res;
-      await pass(65_000);
+      // Refused, it is asked for seldom: 6 minutes at most.
+      await pass(was === "not_a_member" ? 361_000 : 65_000);
       expect(a.unsaved).toEqual({ count: 0, reason });
     }
+    answer = Response.json({ code: "not_a_member" }, { status: 403 });
+    await pass(65_000);
+    asked = 0;
+    await pass(600_000);
+    expect(asked).toBeLessThan(6);
+    answer = null;
+    await pass(361_000);
+    asked = 0;
+    await pass(60_000);
+    expect(asked).toBeGreaterThan(2); // as before again
     answer = Response.json({ code: "not_a_member" }, { status: 403 });
     await pass(65_000);
     a.close();

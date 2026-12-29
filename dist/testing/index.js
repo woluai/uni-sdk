@@ -4883,6 +4883,7 @@ var MAX_UPDATE_BYTES = 256 * 1024;
 // src/resources/sync/doc.ts
 var [POLL_MIN_MS, POLL_MAX_MS] = [2250, 3750];
 var [RENEW_MIN_MS, RENEW_MAX_MS] = [16000, 20000];
+var [REFUSED_MIN_MS, REFUSED_MAX_MS] = [4 * 60000, 6 * 60000];
 var GAP_WAIT_MS = 400;
 var TIMEOUT_MS = 15000;
 var LONG_READ_TIMEOUT_MS = 60000;
@@ -5224,7 +5225,8 @@ class SyncDoc {
     clearTimeout(this.readTimer);
     if (!this.loaded || this.closed)
       return;
-    const [min, max] = this.live ? [RENEW_MIN_MS, RENEW_MAX_MS] : [POLL_MIN_MS, POLL_MAX_MS];
+    const refused = this.noAccess && this.noAccess !== "sign_in_again";
+    const [min, max] = refused ? [REFUSED_MIN_MS, REFUSED_MAX_MS] : this.live ? [RENEW_MIN_MS, RENEW_MAX_MS] : [POLL_MIN_MS, POLL_MAX_MS];
     this.readTimer = setTimeout(() => {
       this.scheduleReads();
       if (!pageHidden() || this.held)
@@ -5462,7 +5464,10 @@ class SyncDoc {
     }
     if (this.isOurs(out.logId))
       this.snapshotSeq = Math.max(this.snapshotSeq, compacted);
-    this.noAccess = null;
+    if (this.noAccess) {
+      this.noAccess = null;
+      this.scheduleReads();
+    }
     this.socket.allow();
     return out;
   }
@@ -6903,5 +6908,5 @@ export {
   createLocalSharingRuntime
 };
 
-//# debugId=AC1BAE9335C9C60F64756E2164756E21
+//# debugId=5F16BCFAB91BC21164756E2164756E21
 //# sourceMappingURL=index.js.map

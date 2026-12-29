@@ -168,7 +168,7 @@ export declare class SyncDoc {
     private deliver;
     /**
      * Poll while there is no socket, renew while there is one. Neither while the page is
-     * hidden, unless edits are held: only a read shows that their log is back.
+     * hidden, unless edits are held: only a read shows that their log is back. Seldom once refused.
      */
     private scheduleReads;
     private refresh;
