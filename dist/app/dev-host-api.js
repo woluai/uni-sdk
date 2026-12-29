@@ -3391,6 +3391,23 @@ function cpkOf(ns, collection) {
   return JSON.stringify([ns, collection]);
 }
 
+// src/resources/sync/merge.ts
+function stripNulls(value) {
+  if (Array.isArray(value))
+    return value.map(stripNulls);
+  if (!value || typeof value !== "object" || value.constructor !== Object)
+    return value;
+  const out = {};
+  for (const [key, v] of Object.entries(value)) {
+    if (v !== null && v !== undefined)
+      out[key] = stripNulls(v);
+  }
+  return out;
+}
+function nextMetadata(current, replace, patch) {
+  return stripNulls(replace ?? { ...current, ...patch });
+}
+
 // src/resources/storage/predicate.ts
 var SEARCH_TEXT_FIELD = "searchText";
 var MAX_IN = 50;
@@ -3599,15 +3616,6 @@ function clampPage(raw) {
 }
 
 // src/resources/storage/memory.ts
-function stripNulls(value) {
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (v === null || v === undefined)
-      continue;
-    out[k] = v && typeof v === "object" && !Array.isArray(v) && v.constructor === Object ? stripNulls(v) : v;
-  }
-  return out;
-}
 var MAX_SELECT = 32;
 
 class MemoryBackend {
@@ -4214,14 +4222,18 @@ function localAgentsConfig() {
   return config;
 }
 async function unifiedToken() {
+  return signedInToken().catch(() => null);
+}
+async function signedInToken() {
   const client = config.client;
   if (!client)
     return null;
   try {
-    const token = await client.accessToken();
-    return token || null;
-  } catch {
-    return null;
+    return await client.accessToken() || null;
+  } catch (err) {
+    if (client.session?.status === "signed_out")
+      return null;
+    throw err;
   }
 }
 function unifiedApiUrl() {
@@ -5011,23 +5023,6 @@ class SyncDoc {
   }
 }
 
-// src/resources/sync/merge.ts
-function nextMetadata(current, replace, patch) {
-  if (replace !== undefined)
-    return { ...replace };
-  const out = { ...current };
-  if (patch !== undefined) {
-    for (const key of Object.keys(patch)) {
-      const value = patch[key];
-      if (value === null)
-        delete out[key];
-      else
-        out[key] = value;
-    }
-  }
-  return out;
-}
-
 // src/resources/sync/snapshot.ts
 var encoder = new TextEncoder;
 var decoder = new TextDecoder;
@@ -5093,7 +5088,8 @@ function fromWire(rec) {
 function withEdit(rec, { op, at }) {
   if (op.delete)
     return;
-  const blobEncoding = op.blobEncoding ?? rec?.blobEncoding;
+  const blob = op.replace ? undefined : rec;
+  const blobEncoding = op.blobEncoding ?? blob?.blobEncoding;
   return {
     ns: op.ns,
     collection: op.collection,
@@ -5104,12 +5100,12 @@ function withEdit(rec, { op, at }) {
     syncId: rec?.syncId ?? 0,
     createdAt: rec?.createdAt ?? at,
     updatedAt: at,
-    hasBlob: op.blobHash !== undefined || op.bytes !== undefined || (rec?.hasBlob ?? false),
+    hasBlob: op.blobHash !== undefined || (blob?.hasBlob ?? false),
     ...blobEncoding !== undefined ? { blobEncoding } : {}
   };
 }
 function sameRow(a, b) {
-  const [x, y] = [a, b].map((r) => r && stableStringify([r.version, r.hasBlob, r.metadata]));
+  const [x, y] = [a, b].map((r) => r && stableStringify([r.version, r.hasBlob, r.blobEncoding ?? null, r.metadata]));
   return x === y;
 }
 function collectionOf(pk) {
@@ -5117,7 +5113,7 @@ function collectionOf(pk) {
   return cpkOf(ns, collection);
 }
 function cloneRecord(rec) {
-  return { ...rec, metadata: { ...rec.metadata } };
+  return { ...rec, metadata: stripNulls(rec.metadata) };
 }
 function toWireOp(op) {
   const { ns, collection, id, replace, bytes } = op;
@@ -5130,7 +5126,7 @@ function toWireOp(op) {
     delete: op.delete,
     blob_hash: op.blobHash,
     blob_encoding: op.blobEncoding,
-    bytes: bytes === undefined ? undefined : bytesToBase64(bytes)
+    bytes
   };
 }
 
@@ -5235,21 +5231,14 @@ class WorkspaceSync {
     if (ops.length < 1 || ops.length > 200) {
       throw syncError("invalid_input", "apply() expects between 1 and 200 ops");
     }
+    const sent = JSON.parse(JSON.stringify(ops));
     const at = this.timing.now();
     const mine = new Map;
-    for (const op of ops) {
+    for (const op of sent) {
       const pk = pkOf(op.ns, op.collection, op.id);
       const current = this.getRecord(pk);
       const row = this.edited.get(pk) ?? { stored: current, edits: [] };
-      const { patch, replace } = op;
-      const edit = {
-        op: {
-          ...op,
-          ...patch && { patch: { ...patch } },
-          ...replace && { replace: { ...replace } }
-        },
-        at
-      };
+      const edit = { op, at };
       row.edits.push(edit);
       this.edited.set(pk, row);
       this.setRecord(pk, withEdit(current, edit));
@@ -5260,19 +5249,22 @@ class WorkspaceSync {
     try {
       const res = await this.client.request(this.path("/apply"), {
         method: "POST",
-        body: { ops: ops.map(toWireOp) },
+        body: { ops: sent.map(toWireOp) },
         retry: false
       });
-      const syncIds = new Map(res.results.map((r) => [pkOf(r.ns, r.collection, r.id), r.syncId]));
-      for (const [edit, pk] of mine)
-        edit.syncId = syncIds.get(pk) ?? 0;
+      const { results } = res;
+      for (const [i, edit] of [...mine.keys()].entries()) {
+        edit.syncId = results[i]?.syncId ?? 0;
+        if (results.length !== sent.length)
+          edit.stale = true;
+      }
       this.notifyRows([...pks].filter((pk) => this.settle(pk)));
       this.scheduleSnapshotSave();
       if ([...mine.keys()].some((edit) => edit.stale))
         this.pollNow();
       else
         this.stir();
-      return res.results;
+      return results;
     } catch (err) {
       for (const pk of pks) {
         const row = this.edited.get(pk);
@@ -5284,6 +5276,8 @@ class WorkspaceSync {
       const status = err?.status ?? 0;
       if (status >= 400 && status < 500)
         emit(this.refusedListeners, { ops, error: err });
+      else
+        this.stir();
       throw err;
     }
   }
@@ -5295,6 +5289,8 @@ class WorkspaceSync {
     for (let edit = row.edits[0];edit?.syncId !== undefined; edit = row.edits[0]) {
       row.edits.shift();
       const seen = this.seenSyncId.get(pk) ?? -1;
+      if (row.stored?.syncId === edit.syncId)
+        continue;
       if (edit.stale || seen >= edit.syncId && !this.guessed.has(pk)) {
         leftOut = true;
         continue;
@@ -5440,6 +5436,9 @@ class WorkspaceSync {
   async bootstrap(touched) {
     this.setStatus({ state: "bootstrapping" });
     const staleCandidates = new Set([...this.viewKeys(), ...this.edited.keys()]);
+    this.seenSyncId.clear();
+    for (const pk of staleCandidates)
+      this.guessed.add(pk);
     const seenKeys = new Set;
     let res;
     do {
@@ -6098,9 +6097,8 @@ class UnifiedAI extends Core {
     const form = isFormData(options.body) ? options.body : undefined;
     const isBinaryBody = options.body instanceof ArrayBuffer || options.body instanceof Uint8Array || typeof Blob !== "undefined" && options.body instanceof Blob;
     const upload = form ? await prepareUploadProgress(form, options.onUploadProgress) : undefined;
-    const fixedBody = encodeBody(options.body, form !== undefined || isBinaryBody);
+    const bodyInit = encodeBody(options.body, form !== undefined || isBinaryBody);
     const send = (accessToken) => {
-      const bodyInit = options.bodyFor ? encodeBody(options.bodyFor(accessToken), false) : fixedBody;
       upload?.beginAttempt();
       const headers = this.buildHeaders(accessToken, bodyInit !== undefined && !form && !isBinaryBody, options.headers);
       const wrapped = upload?.body();
@@ -6714,16 +6712,14 @@ var BACKOFF_MIN_MS = 500;
 var BACKOFF_MAX_MS = 15000;
 var RENEW_AFTER_MS = 5.5 * 60 * 60000;
 var DECLINED = "That computer declined this device.";
-async function listRelayHosts() {
-  const token = await unifiedToken();
-  if (!token)
-    return [];
+async function relayHostsFor(token) {
   const base = unifiedApiUrl().replace(/\/+$/, "");
   const res = await fetch(`${base}/api/v1/relay/hosts`, {
     headers: { Authorization: `Bearer ${token}` }
   });
-  if (!res.ok)
-    throw new Error(`Relay host listing failed (HTTP ${res.status}).`);
+  if (!res.ok) {
+    throw buildHttpError(`Relay host listing failed (HTTP ${res.status}).`, res.status, await readErrorBody(res), headersToRecord(res.headers));
+  }
   const data = await res.json();
   const rows = Array.isArray(data) ? data : data?.hosts ?? [];
   if (!Array.isArray(rows))
@@ -7301,6 +7297,7 @@ function initialStatus() {
     bridgeDeviceName: null,
     bridgeCapabilities: null,
     relayHosts: [],
+    relayHostsUnknown: false,
     resolving: false,
     lastError: null
   };
@@ -7466,15 +7463,55 @@ async function disconnectDesktop() {
   else
     await refreshLocalAgents();
 }
-async function refreshRelayHosts() {
+var listedFor = null;
+var listing = {};
+var watched = null;
+function forgetRelayHosts() {
+  listedFor = null;
+  listing = {};
+  const { relayHosts, relayHostsUnknown } = status.get();
+  if (relayHosts.length || relayHostsUnknown)
+    patch({ relayHosts: [], relayHostsUnknown: false });
+}
+function accountOf(token) {
+  const known = localAgentsConfig().client?.session?.identity?.user_id;
+  if (known)
+    return known;
   try {
-    const hosts = await listRelayHosts();
-    patch({ relayHosts: hosts });
-    return hosts;
+    const claims = (token.split(".")[1] ?? "").replace(/-/g, "+").replace(/_/g, "/");
+    const { sub } = JSON.parse(atob(claims));
+    if (typeof sub === "string")
+      return sub;
+  } catch {}
+  return token;
+}
+function forgetAtSignOut() {
+  const { client } = localAgentsConfig();
+  if (watched?.client === client)
+    return;
+  watched?.stop();
+  const stop = client?.session?.onChange((e) => e.type === "signedOut" && forgetRelayHosts());
+  watched = { client, stop: stop ?? (() => {}) };
+}
+async function refreshRelayHosts() {
+  forgetAtSignOut();
+  let mine = listing;
+  try {
+    const token = await signedInToken();
+    const account = token && accountOf(token);
+    if (mine === listing && account !== listedFor) {
+      forgetRelayHosts();
+      mine = listing;
+      listedFor = account;
+    }
+    const hosts = token ? await relayHostsFor(token) : [];
+    if (mine === listing)
+      patch({ relayHosts: hosts, relayHostsUnknown: false });
   } catch {
-    patch({ relayHosts: [] });
-    return [];
+    if (mine === listing)
+      patch({ relayHostsUnknown: true });
   }
+  return status.get().relayHosts;
 }
 function listLocalAgentDevices(snapshot) {
   const s = snapshot ?? getLocalAgentStatus();
@@ -8879,5 +8916,5 @@ export {
   runAgent
 };
 
-//# debugId=E7E8417D81B8F39164756E2164756E21
+//# debugId=4B1894CD4967FC1064756E2164756E21
 //# sourceMappingURL=dev-host-api.js.map

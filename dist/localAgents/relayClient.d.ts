@@ -57,8 +57,12 @@ export interface RelayStartArgs {
  * Goes through the ordinary `/api/v1/*` path the rest of the SDK uses (a dev
  * proxy handles it in standalone dev); only the WebSockets below need an
  * absolute base.
+ *
+ * Empty means none, or signed out. Rejects when that could not be found out: a typed
+ * error with the server's `status` and code (503 `hub_unavailable`), or the network's.
  */
 export declare function listRelayHosts(): Promise<RelayHost[]>;
+export declare function relayHostsFor(token: string): Promise<RelayHost[]>;
 export interface RelayHostStatus {
     deviceId: string;
     /** A host socket is up, so connecting needs no knock. */

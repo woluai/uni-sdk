@@ -13,5 +13,11 @@
   several failed edits of one row all leave the view.
 - A snapshot of `sdk.sync` holds no edit the server has not accepted, and none is written
   after `stop()`.
+- What `sdk.sync` shows of an edit is what the server will store: no `null` field at any
+  depth, and no blob left by a `replace`. `SyncOp.bytes` is the blob's size, a number; the
+  bytes it took before were always refused.
+- A failed listing of the account's computers is no longer an empty one: the known ones
+  stay and `getLocalAgentStatus().relayHostsUnknown` is true. The list goes when the
+  account changes or signs out; `forgetRelayHosts()` says so at once.
 - `Project` has `policy`, which `projects.update()` takes; an account action waiting for
   approval may have a `view`.

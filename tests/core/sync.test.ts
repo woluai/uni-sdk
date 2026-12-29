@@ -405,6 +405,13 @@ describe("sdk.sync — a quiet or hidden feed", () => {
     await until(() => waits.length === 10);
     await pass();
     expect(waits.slice(9)).toEqual([5000, 10_000]);
+
+    // So does one with no answer: the server may have it, and the view doesn't.
+    await pass();
+    server.setApplyFailing(true);
+    await expect(ws.apply([{ ...note, patch: { v: 4 } }])).rejects.toMatchObject({ status: 500 });
+    await until(() => waits.length === 13);
+    expect(waits.slice(11)).toEqual([20_000, 5000]);
     await ws.stop();
   });
 
@@ -706,6 +713,127 @@ describe("sdk.sync — edits and polls crossing", () => {
     await edit;
     await new Promise((r) => setTimeout(r, 2100)); // a save comes 2 s after a change
     expect(backend.store.size).toBe(0);
+  });
+
+  // A field is undefined or null at some depth, a blob comes and goes, the caller goes on using
+  // its object: what is shown is what the server has, before and after its answer.
+  for (const [name, ops] of Object.entries({
+    "null fields in objects and lists": [
+      {
+        patch: { a: { x: null, y: { z: null, w: 1 } }, l: [null, { q: null, w: 1 }], title: null },
+      },
+      { replace: { a: { x: null } } },
+    ],
+    "a field that is undefined": [{ patch: { title: undefined, done: true } }],
+    "a blob, and a replace that drops it": [
+      { patch: {}, blobHash: "ab".repeat(32), blobEncoding: "gzip", bytes: 3 },
+      { patch: { done: true } },
+      { replace: { title: "whole" } },
+    ],
+  })) {
+    test(`an edit shows what the server will have: ${name}`, async () => {
+      const server = seeded();
+      const { ws } = device(server);
+      await ws.sync();
+      const here = () => {
+        const { metadata, hasBlob, blobEncoding } = ws.collection(NS, COL).get("a") ?? {};
+        return JSON.stringify({ metadata, hasBlob, blobEncoding });
+      };
+      for (const op of ops) {
+        const edit = ws.apply([{ ...row, ...op }]);
+        const shown = here();
+        await edit;
+        const other = device(server).ws;
+        await other.sync();
+        const { metadata, hasBlob, blobEncoding } = other.collection(NS, COL).get("a") ?? {};
+        expect(shown).toBe(JSON.stringify({ metadata, hasBlob, blobEncoding }));
+        expect(here()).toBe(shown);
+      }
+      await ws.stop();
+    });
+  }
+
+  test("changing a row that was read, or the object that was sent, changes nothing in the view", async () => {
+    const { ws, shown, hold } = device(seeded());
+    await ws.sync();
+    await ws.apply([{ ...row, patch: { tags: ["a"] } }]);
+    const read = ws.collection(NS, COL).get("a")?.metadata as { tags: string[] };
+    read.tags.push("b");
+    const refuse = hold("/apply", "sent", 403);
+    const edit = ws.apply([{ ...row, patch: read }]);
+    read.tags.push("c");
+    expect(shown()).toMatchObject({ tags: ["a", "b"] });
+    refuse();
+    await expect(edit).rejects.toMatchObject({ status: 403 });
+    expect(shown()).toMatchObject({ tags: ["a"] });
+    await ws.stop();
+  });
+
+  test("an edit that changes nothing leaves the version where the server has it", async () => {
+    const { ws } = device(seeded());
+    await ws.sync();
+    const version = () => ws.collection(NS, COL).get("a")?.version;
+    await ws.apply([{ ...row, patch: { done: true } }]);
+    expect(version()).toBe(2);
+    await ws.apply([{ ...row, patch: { done: true } }]);
+    expect(version()).toBe(2);
+    await ws.sync();
+    expect(version()).toBe(2);
+    await ws.stop();
+  });
+
+  /** A server that answers the next requests as told. */
+  function scripted(answers: unknown[]): WorkspaceSync {
+    const request = async () => {
+      const next = answers.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    };
+    return new WorkspaceSync({ request } as unknown as UnifiedAI, "ws");
+  }
+  const listed = (id: string, syncId: number, metadata: object) => ({
+    ...row,
+    id,
+    metadata,
+    version: 1,
+    deleted: false,
+    syncId,
+    createdAt: 1,
+    updatedAt: 1,
+    hasBlob: false,
+  });
+  const nothing = { records: [], cursor: "c", hasMore: false };
+
+  test("a first load that broke off is begun anew, also when the database was restored since", async () => {
+    const ws = scripted([
+      {
+        records: [listed("a", 9, { title: "undone by the restore" })],
+        cursor: "p",
+        complete: false,
+      },
+      new Error("offline"),
+      { records: [listed("a", 4, { title: "restored" })], cursor: "c", complete: true },
+      nothing,
+    ]);
+    await expect(ws.sync()).rejects.toThrow("offline");
+    await ws.sync();
+    expect(ws.collection(NS, COL).get("a")?.metadata).toEqual({ title: "restored" });
+    await ws.stop();
+  });
+
+  test("a batch answered in part: only what the feed then brings is there", async () => {
+    const ws = scripted([
+      { records: [], cursor: "c", complete: true },
+      nothing,
+      { results: [{ ...row, id: "a", syncId: 1, version: 1 }] },
+      { records: [listed("a", 1, { n: 1 })], cursor: "c", hasMore: false },
+    ]);
+    await ws.sync();
+    await ws.apply(["a", "b"].map((id) => ({ ...row, id, patch: { n: 1 } })));
+    await ws.sync();
+    const rows = ws.collection(NS, COL).list();
+    expect(rows.map((r) => [r.id, r.metadata, r.version])).toEqual([["a", { n: 1 }, 1]]);
+    await ws.stop();
   });
 });
 

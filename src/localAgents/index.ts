@@ -103,6 +103,7 @@ export {
   connectDesktop,
   detectAgents,
   disconnectDesktop,
+  forgetRelayHosts,
   getLocalAgentStatus,
   isDesktopConnected,
   listLocalAgentDevices,

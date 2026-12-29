@@ -31,8 +31,10 @@ export interface LocalAgentsConfig {
  */
 export declare function configureLocalAgents(next: LocalAgentsConfig): void;
 export declare function localAgentsConfig(): Readonly<LocalAgentsConfig>;
-/** The bearer unified-api accepts from this surface, or null when signed out. */
+/** The bearer unified-api accepts from this surface; null when signed out, or when there was none to be had. */
 export declare function unifiedToken(): Promise<string | null>;
+/** The same, but it rejects when there is a session and its token could not be had. */
+export declare function signedInToken(): Promise<string | null>;
 /** The base every unified-api HTTP path hangs off (`""` = relative). */
 export declare function unifiedApiUrl(): string;
 //# sourceMappingURL=config.d.ts.map

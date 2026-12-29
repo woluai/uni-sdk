@@ -1006,10 +1006,13 @@ POST /sync/:workspaceId/apply                       Body: { ops: SyncOp[] }   //
   (SDK: `sdk.sync.head(workspaceId)`.)
 - **The cursor is OPAQUE** — clients MUST NOT parse it; they only echo it back.
 - **apply** ops carry exactly one intent: `patch` (shallow-merge over `metadata`;
-  a JSON `null` value REMOVES that key), `replace` (swap `metadata` wholesale),
-  or `delete` (tombstone: sets `deleted`, clears `metadata`). Blob fields
-  (`blob_hash`, `blob_encoding`, `bytes`) are content-addressed and rejected in
-  shared workspaces.
+  a JSON `null` value REMOVES that key), `replace` (swap `metadata` wholesale, and
+  the blob with it), or `delete` (tombstone: sets `deleted`, clears `metadata`).
+  A `null` field is not stored at any depth, objects in lists included; a `null` list
+  item is. Blob fields (`blob_hash`, `blob_encoding`, and `bytes`, the size as an integer)
+  are content-addressed and rejected in shared workspaces. An op that changes nothing
+  writes nothing: its result has the row's own `syncId` and `version`, unless another op
+  of the batch is on the same row.
 - **Epoch reset (409 `cursor_epoch_mismatch`):** the workspace's change log was
   rewound/reset, so an older cursor is no longer valid. From either bootstrap or
   delta, the client MUST **discard ALL local state for that workspace** (and any

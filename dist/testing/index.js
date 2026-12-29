@@ -35,6 +35,97 @@ function base64ToBytes(b64) {
   throw new Error("no base64 decoder available (neither Buffer nor atob)");
 }
 
+// src/core/_internal/cache.ts
+var DEFAULT_CACHE = Object.freeze({
+  maxEntries: 256,
+  ttlMs: 5 * 60000
+});
+function resolveCacheConfig(override) {
+  if (override === false || override === undefined)
+    return;
+  return {
+    maxEntries: override.maxEntries ?? DEFAULT_CACHE.maxEntries,
+    ttlMs: override.ttlMs ?? DEFAULT_CACHE.ttlMs
+  };
+}
+function clone(value) {
+  if (typeof structuredClone === "function") {
+    return structuredClone(value);
+  }
+  return JSON.parse(JSON.stringify(value));
+}
+
+class LruCache {
+  cfg;
+  store = new Map;
+  constructor(cfg) {
+    this.cfg = cfg;
+  }
+  get(key) {
+    const entry = this.store.get(key);
+    if (!entry)
+      return;
+    if (entry.expiresAt <= Date.now()) {
+      this.store.delete(key);
+      return;
+    }
+    this.store.delete(key);
+    this.store.set(key, entry);
+    return clone(entry.value);
+  }
+  set(key, value) {
+    this.store.delete(key);
+    this.store.set(key, { value: clone(value), expiresAt: Date.now() + this.cfg.ttlMs });
+    while (this.store.size > this.cfg.maxEntries) {
+      const oldest = this.store.keys().next().value;
+      if (oldest === undefined)
+        break;
+      this.store.delete(oldest);
+    }
+  }
+  clear() {
+    this.store.clear();
+  }
+  get size() {
+    return this.store.size;
+  }
+}
+function stableStringify(value) {
+  const seen = new WeakSet;
+  const walk = (v) => {
+    if (v === null || typeof v !== "object")
+      return v;
+    if (seen.has(v))
+      return "[circular]";
+    seen.add(v);
+    if (Array.isArray(v))
+      return v.map(walk);
+    const obj = v;
+    const out = {};
+    for (const k of Object.keys(obj).sort()) {
+      out[k] = walk(obj[k]);
+    }
+    return out;
+  };
+  try {
+    return JSON.stringify(walk(value));
+  } catch {
+    return String(value);
+  }
+}
+function fnv1a(input) {
+  let hash = 2166136261;
+  for (let i = 0;i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+function cacheKey(method, path, body, query) {
+  const canonical = `${method.toUpperCase()}|${path}|${stableStringify(query ?? null)}|${stableStringify(body ?? null)}`;
+  return `${fnv1a(canonical)}|${canonical.length}`;
+}
+
 // src/resources/_kv/keys.ts
 function pkOf(ns, collection, id) {
   return JSON.stringify([ns, collection, id]);
@@ -440,20 +531,20 @@ class Usage {
 }
 
 // src/resources/sync/merge.ts
-function nextMetadata(current, replace, patch) {
-  if (replace !== undefined)
-    return { ...replace };
-  const out = { ...current };
-  if (patch !== undefined) {
-    for (const key of Object.keys(patch)) {
-      const value = patch[key];
-      if (value === null)
-        delete out[key];
-      else
-        out[key] = value;
-    }
+function stripNulls(value) {
+  if (Array.isArray(value))
+    return value.map(stripNulls);
+  if (!value || typeof value !== "object" || value.constructor !== Object)
+    return value;
+  const out = {};
+  for (const [key, v] of Object.entries(value)) {
+    if (v !== null && v !== undefined)
+      out[key] = stripNulls(v);
   }
   return out;
+}
+function nextMetadata(current, replace, patch) {
+  return stripNulls(replace ?? { ...current, ...patch });
 }
 
 // src/resources/sync/fake-server.ts
@@ -923,6 +1014,7 @@ class FakeSyncServer {
     }
     const isShared = this.shared.has(workspaceId);
     const results = [];
+    const maySkip = new Set(ops.map((o) => pkOf(o.ns, o.collection, o.id))).size === ops.length;
     for (const op of ops) {
       const ns = String(op.ns ?? "");
       if (!this.nsVisible(caller, ns, "readwrite")) {
@@ -937,20 +1029,22 @@ class FakeSyncServer {
       if (op.replace !== undefined && typeof op.replace !== "boolean") {
         return errorResponse(400, "invalid_op_replace_must_be_boolean");
       }
+      if (op.bytes !== undefined && !Number.isSafeInteger(op.bytes)) {
+        return errorResponse(422, "invalid_request");
+      }
       const normalized = typeof op.replace === "boolean" ? op.replace ? { ...op, replace: op.patch ?? {}, patch: undefined } : { ...op, replace: undefined } : op;
-      results.push(this.applyOne(ws, normalized));
+      results.push(this.applyOne(ws, normalized, maySkip));
     }
     return jsonResponse(200, { results });
   }
-  applyOne(ws, op) {
+  applyOne(ws, op, maySkip = false) {
     const ns = String(op.ns);
     const collection = String(op.collection);
     const id = String(op.id);
     const key = pkOf(ns, collection, id);
     const existing = ws.records.get(key);
     const now = Date.now();
-    ws.seq += 1;
-    const syncId = ws.seq;
+    const syncId = ws.seq + 1;
     const version = (existing?.version ?? 0) + 1;
     const rec = {
       ns,
@@ -966,11 +1060,18 @@ class FakeSyncServer {
     };
     if (!rec.deleted) {
       rec.metadata = nextMetadata(existing?.metadata, op.replace, op.patch);
-      rec.hasBlob = op.blob_hash !== undefined || op.bytes !== undefined ? true : existing?.hasBlob ?? false;
-      const blobEncoding = op.blob_encoding ?? existing?.blobEncoding;
+      const blob = op.replace ? undefined : existing;
+      rec.hasBlob = op.blob_hash !== undefined || (blob?.hasBlob ?? false);
+      const blobEncoding = op.blob_encoding ?? blob?.blobEncoding;
       if (blobEncoding !== undefined)
         rec.blobEncoding = blobEncoding;
     }
+    if (maySkip && existing) {
+      const { syncId: syncId2, version: version2, updatedAt } = existing;
+      if (stableStringify(existing) === stableStringify({ ...rec, syncId: syncId2, version: version2, updatedAt }))
+        return { ns, collection, id, syncId: syncId2, version: version2 };
+    }
+    ws.seq = syncId;
     ws.records.set(key, rec);
     if (rec.deleted)
       ws.docs.delete(key);
@@ -4107,15 +4208,6 @@ function clampPage(raw) {
 }
 
 // src/resources/storage/memory.ts
-function stripNulls(value) {
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (v === null || v === undefined)
-      continue;
-    out[k] = v && typeof v === "object" && !Array.isArray(v) && v.constructor === Object ? stripNulls(v) : v;
-  }
-  return out;
-}
 var MAX_SELECT = 32;
 
 class MemoryBackend {
@@ -4575,97 +4667,6 @@ class Storage {
     return backend instanceof MemoryBackend ? backend.grants : null;
   }
 }
-// src/core/_internal/cache.ts
-var DEFAULT_CACHE = Object.freeze({
-  maxEntries: 256,
-  ttlMs: 5 * 60000
-});
-function resolveCacheConfig(override) {
-  if (override === false || override === undefined)
-    return;
-  return {
-    maxEntries: override.maxEntries ?? DEFAULT_CACHE.maxEntries,
-    ttlMs: override.ttlMs ?? DEFAULT_CACHE.ttlMs
-  };
-}
-function clone(value) {
-  if (typeof structuredClone === "function") {
-    return structuredClone(value);
-  }
-  return JSON.parse(JSON.stringify(value));
-}
-
-class LruCache {
-  cfg;
-  store = new Map;
-  constructor(cfg) {
-    this.cfg = cfg;
-  }
-  get(key) {
-    const entry = this.store.get(key);
-    if (!entry)
-      return;
-    if (entry.expiresAt <= Date.now()) {
-      this.store.delete(key);
-      return;
-    }
-    this.store.delete(key);
-    this.store.set(key, entry);
-    return clone(entry.value);
-  }
-  set(key, value) {
-    this.store.delete(key);
-    this.store.set(key, { value: clone(value), expiresAt: Date.now() + this.cfg.ttlMs });
-    while (this.store.size > this.cfg.maxEntries) {
-      const oldest = this.store.keys().next().value;
-      if (oldest === undefined)
-        break;
-      this.store.delete(oldest);
-    }
-  }
-  clear() {
-    this.store.clear();
-  }
-  get size() {
-    return this.store.size;
-  }
-}
-function stableStringify(value) {
-  const seen = new WeakSet;
-  const walk = (v) => {
-    if (v === null || typeof v !== "object")
-      return v;
-    if (seen.has(v))
-      return "[circular]";
-    seen.add(v);
-    if (Array.isArray(v))
-      return v.map(walk);
-    const obj = v;
-    const out = {};
-    for (const k of Object.keys(obj).sort()) {
-      out[k] = walk(obj[k]);
-    }
-    return out;
-  };
-  try {
-    return JSON.stringify(walk(value));
-  } catch {
-    return String(value);
-  }
-}
-function fnv1a(input) {
-  let hash = 2166136261;
-  for (let i = 0;i < input.length; i += 1) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
-function cacheKey(method, path, body, query) {
-  const canonical = `${method.toUpperCase()}|${path}|${stableStringify(query ?? null)}|${stableStringify(body ?? null)}`;
-  return `${fnv1a(canonical)}|${canonical.length}`;
-}
-
 // src/core/_internal/observable.ts
 class Observable {
   listeners = new Set;
@@ -5567,7 +5568,8 @@ function fromWire(rec) {
 function withEdit(rec, { op, at }) {
   if (op.delete)
     return;
-  const blobEncoding = op.blobEncoding ?? rec?.blobEncoding;
+  const blob = op.replace ? undefined : rec;
+  const blobEncoding = op.blobEncoding ?? blob?.blobEncoding;
   return {
     ns: op.ns,
     collection: op.collection,
@@ -5578,12 +5580,12 @@ function withEdit(rec, { op, at }) {
     syncId: rec?.syncId ?? 0,
     createdAt: rec?.createdAt ?? at,
     updatedAt: at,
-    hasBlob: op.blobHash !== undefined || op.bytes !== undefined || (rec?.hasBlob ?? false),
+    hasBlob: op.blobHash !== undefined || (blob?.hasBlob ?? false),
     ...blobEncoding !== undefined ? { blobEncoding } : {}
   };
 }
 function sameRow(a, b) {
-  const [x, y] = [a, b].map((r) => r && stableStringify([r.version, r.hasBlob, r.metadata]));
+  const [x, y] = [a, b].map((r) => r && stableStringify([r.version, r.hasBlob, r.blobEncoding ?? null, r.metadata]));
   return x === y;
 }
 function collectionOf(pk) {
@@ -5591,7 +5593,7 @@ function collectionOf(pk) {
   return cpkOf(ns, collection);
 }
 function cloneRecord(rec) {
-  return { ...rec, metadata: { ...rec.metadata } };
+  return { ...rec, metadata: stripNulls(rec.metadata) };
 }
 function toWireOp(op) {
   const { ns, collection, id, replace, bytes } = op;
@@ -5604,7 +5606,7 @@ function toWireOp(op) {
     delete: op.delete,
     blob_hash: op.blobHash,
     blob_encoding: op.blobEncoding,
-    bytes: bytes === undefined ? undefined : bytesToBase64(bytes)
+    bytes
   };
 }
 
@@ -5709,21 +5711,14 @@ class WorkspaceSync {
     if (ops.length < 1 || ops.length > 200) {
       throw syncError("invalid_input", "apply() expects between 1 and 200 ops");
     }
+    const sent = JSON.parse(JSON.stringify(ops));
     const at = this.timing.now();
     const mine = new Map;
-    for (const op of ops) {
+    for (const op of sent) {
       const pk = pkOf(op.ns, op.collection, op.id);
       const current = this.getRecord(pk);
       const row = this.edited.get(pk) ?? { stored: current, edits: [] };
-      const { patch, replace } = op;
-      const edit = {
-        op: {
-          ...op,
-          ...patch && { patch: { ...patch } },
-          ...replace && { replace: { ...replace } }
-        },
-        at
-      };
+      const edit = { op, at };
       row.edits.push(edit);
       this.edited.set(pk, row);
       this.setRecord(pk, withEdit(current, edit));
@@ -5734,19 +5729,22 @@ class WorkspaceSync {
     try {
       const res = await this.client.request(this.path("/apply"), {
         method: "POST",
-        body: { ops: ops.map(toWireOp) },
+        body: { ops: sent.map(toWireOp) },
         retry: false
       });
-      const syncIds = new Map(res.results.map((r) => [pkOf(r.ns, r.collection, r.id), r.syncId]));
-      for (const [edit, pk] of mine)
-        edit.syncId = syncIds.get(pk) ?? 0;
+      const { results } = res;
+      for (const [i, edit] of [...mine.keys()].entries()) {
+        edit.syncId = results[i]?.syncId ?? 0;
+        if (results.length !== sent.length)
+          edit.stale = true;
+      }
       this.notifyRows([...pks].filter((pk) => this.settle(pk)));
       this.scheduleSnapshotSave();
       if ([...mine.keys()].some((edit) => edit.stale))
         this.pollNow();
       else
         this.stir();
-      return res.results;
+      return results;
     } catch (err) {
       for (const pk of pks) {
         const row = this.edited.get(pk);
@@ -5758,6 +5756,8 @@ class WorkspaceSync {
       const status = err?.status ?? 0;
       if (status >= 400 && status < 500)
         emit(this.refusedListeners, { ops, error: err });
+      else
+        this.stir();
       throw err;
     }
   }
@@ -5769,6 +5769,8 @@ class WorkspaceSync {
     for (let edit = row.edits[0];edit?.syncId !== undefined; edit = row.edits[0]) {
       row.edits.shift();
       const seen = this.seenSyncId.get(pk) ?? -1;
+      if (row.stored?.syncId === edit.syncId)
+        continue;
       if (edit.stale || seen >= edit.syncId && !this.guessed.has(pk)) {
         leftOut = true;
         continue;
@@ -5914,6 +5916,9 @@ class WorkspaceSync {
   async bootstrap(touched) {
     this.setStatus({ state: "bootstrapping" });
     const staleCandidates = new Set([...this.viewKeys(), ...this.edited.keys()]);
+    this.seenSyncId.clear();
+    for (const pk of staleCandidates)
+      this.guessed.add(pk);
     const seenKeys = new Set;
     let res;
     do {
@@ -6629,9 +6634,8 @@ class UnifiedAI extends Core {
     const form = isFormData(options.body) ? options.body : undefined;
     const isBinaryBody = options.body instanceof ArrayBuffer || options.body instanceof Uint8Array || typeof Blob !== "undefined" && options.body instanceof Blob;
     const upload = form ? await prepareUploadProgress(form, options.onUploadProgress) : undefined;
-    const fixedBody = encodeBody(options.body, form !== undefined || isBinaryBody);
+    const bodyInit = encodeBody(options.body, form !== undefined || isBinaryBody);
     const send = (accessToken) => {
-      const bodyInit = options.bodyFor ? encodeBody(options.bodyFor(accessToken), false) : fixedBody;
       upload?.beginAttempt();
       const headers = this.buildHeaders(accessToken, bodyInit !== undefined && !form && !isBinaryBody, options.headers);
       const wrapped = upload?.body();
@@ -6899,5 +6903,5 @@ export {
   createLocalSharingRuntime
 };
 
-//# debugId=09C34D6B365F4E9064756E2164756E21
+//# debugId=AC1BAE9335C9C60F64756E2164756E21
 //# sourceMappingURL=index.js.map

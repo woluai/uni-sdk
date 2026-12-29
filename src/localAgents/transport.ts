@@ -46,14 +46,14 @@ import {
   openRunEvents,
   pairBridge,
 } from "./bridgeClient";
-import { unifiedToken } from "./config";
+import { localAgentsConfig, signedInToken, unifiedToken } from "./config";
 import type { LocalAgentDirListing } from "./dirListing";
 import {
   type RelayCapabilities,
   type RelayHost,
   closeAllRelayHosts,
   connectRelayHost,
-  listRelayHosts,
+  relayHostsFor,
 } from "./relayClient";
 
 export type Lane = "claude-code" | "cursor";
@@ -121,6 +121,8 @@ export interface LocalAgentStatus {
   bridgeDeviceName: string | null;
   bridgeCapabilities: { claudeCode: boolean; cursor: boolean } | null;
   relayHosts: RelayHost[];
+  /** The last listing failed: `relayHosts` is what the one before it said, which may be nothing. */
+  relayHostsUnknown: boolean;
   resolving: boolean;
   lastError: string | null;
 }
@@ -140,6 +142,7 @@ function initialStatus(): LocalAgentStatus {
     bridgeDeviceName: null,
     bridgeCapabilities: null,
     relayHosts: [],
+    relayHostsUnknown: false,
     resolving: false,
     lastError: null,
   };
@@ -417,18 +420,67 @@ export async function disconnectDesktop(): Promise<void> {
   else await refreshLocalAgents();
 }
 
-/** List the account's online relay hosts. A plain GET — not a connection. */
-export async function refreshRelayHosts(): Promise<RelayHost[]> {
+/** Whose computers `relayHosts` are; null for nobody's. */
+let listedFor: string | null = null;
+/** Told apart from the one before: an answer for an account that has left is dropped. */
+let listing = {};
+let watched: { client: unknown; stop: () => void } | null = null;
+
+/**
+ * The account has left: its computers are not the next one's. A host in trusted-token
+ * mode calls this the moment that happens. By itself the SDK notices at `signOut()`, and
+ * at the next listing when the token is another account's or there is none.
+ */
+export function forgetRelayHosts(): void {
+  listedFor = null;
+  listing = {};
+  const { relayHosts, relayHostsUnknown } = status.get();
+  if (relayHosts.length || relayHostsUnknown) patch({ relayHosts: [], relayHostsUnknown: false });
+}
+
+/** Who `token` is for. One that doesn't say is an account of its own. */
+function accountOf(token: string): string {
+  const known = localAgentsConfig().client?.session?.identity?.user_id;
+  if (known) return known;
   try {
-    const hosts = await listRelayHosts();
-    patch({ relayHosts: hosts });
-    return hosts;
+    const claims = (token.split(".")[1] ?? "").replace(/-/g, "+").replace(/_/g, "/");
+    const { sub } = JSON.parse(atob(claims)) as { sub?: unknown };
+    if (typeof sub === "string") return sub;
   } catch {
-    // Signed out, offline, or relay module absent — all "no hosts" as far as
-    // source selection is concerned.
-    patch({ relayHosts: [] });
-    return [];
+    // Not a JWT.
   }
+  return token;
+}
+
+function forgetAtSignOut(): void {
+  const { client } = localAgentsConfig();
+  if (watched?.client === client) return;
+  watched?.stop();
+  const stop = client?.session?.onChange((e) => e.type === "signedOut" && forgetRelayHosts());
+  watched = { client, stop: stop ?? (() => {}) };
+}
+
+/**
+ * List the account's online relay hosts. A plain GET — not a connection. When that
+ * fails, the ones known stay and `relayHostsUnknown` is set.
+ */
+export async function refreshRelayHosts(): Promise<RelayHost[]> {
+  forgetAtSignOut();
+  let mine = listing;
+  try {
+    const token = await signedInToken();
+    const account = token && accountOf(token);
+    if (mine === listing && account !== listedFor) {
+      forgetRelayHosts();
+      mine = listing;
+      listedFor = account;
+    }
+    const hosts = token ? await relayHostsFor(token) : [];
+    if (mine === listing) patch({ relayHosts: hosts, relayHostsUnknown: false });
+  } catch {
+    if (mine === listing) patch({ relayHostsUnknown: true });
+  }
+  return status.get().relayHosts;
 }
 
 // ── Device listing ──────────────────────────────────────────────────────────
@@ -492,7 +544,8 @@ export function listLocalAgentDevices(snapshot?: LocalAgentStatus): LocalAgentDe
       id: host.deviceId,
       kind: "relay",
       name: host.deviceName || host.deviceId,
-      // The listing only ever returns hosts that are currently connected.
+      // The listing only ever returns hosts that are currently connected. When it failed
+      // (`relayHostsUnknown`) they were at the one before.
       online: true,
       capabilities: capsOf(host.capabilities),
       pref: { kind: "relay", deviceId: host.deviceId },
@@ -792,5 +845,6 @@ export function _resetLocalAgentState(): void {
   adoptRefused = "no";
   invalidateBridgePort();
   closeAllRelayHosts();
+  forgetRelayHosts();
   status.set(initialStatus());
 }

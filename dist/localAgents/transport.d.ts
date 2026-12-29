@@ -77,6 +77,8 @@ export interface LocalAgentStatus {
         cursor: boolean;
     } | null;
     relayHosts: RelayHost[];
+    /** The last listing failed: `relayHosts` is what the one before it said, which may be nothing. */
+    relayHostsUnknown: boolean;
     resolving: boolean;
     lastError: string | null;
 }
@@ -140,7 +142,16 @@ export declare function checkDesktopAvailable(): Promise<boolean>;
 export declare function connectDesktop(name?: string): Promise<LocalAgentSource | null>;
 /** Forget the pairing token. The desktop keeps its origin approval. */
 export declare function disconnectDesktop(): Promise<void>;
-/** List the account's online relay hosts. A plain GET — not a connection. */
+/**
+ * The account has left: its computers are not the next one's. A host in trusted-token
+ * mode calls this the moment that happens. By itself the SDK notices at `signOut()`, and
+ * at the next listing when the token is another account's or there is none.
+ */
+export declare function forgetRelayHosts(): void;
+/**
+ * List the account's online relay hosts. A plain GET — not a connection. When that
+ * fails, the ones known stay and `relayHostsUnknown` is set.
+ */
 export declare function refreshRelayHosts(): Promise<RelayHost[]>;
 /**
  * The devices a caller may pick from, derived from a status snapshot. Pure and

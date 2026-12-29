@@ -8,6 +8,7 @@
 // against it lie about production.
 import { cpkOf, pkOf } from "../_kv/keys";
 import { MemoryGrantStore } from "../_kv/sharing";
+import { stripNulls } from "../sync/merge";
 import { storageError, throwIfAborted } from "./errors";
 import { clampPage, compareValues, cursorForRow, decodeCursor, matchesWhere } from "./predicate";
 import type {
@@ -20,25 +21,6 @@ import type {
   StorageCallOptions,
   StoredRef,
 } from "./types";
-
-/**
- * Mirror of Postgres `jsonb_strip_nulls`, which the server's write RPC applies
- * to every metadata patch. Without it "stored null" and "absent key" would be
- * distinguishable here but not in the cloud, and `{ exists: false }` /
- * `where: { x: null }` would disagree between the two backends.
- * Like Postgres, it strips null OBJECT members and does not touch arrays.
- */
-function stripNulls(value: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (v === null || v === undefined) continue;
-    out[k] =
-      v && typeof v === "object" && !Array.isArray(v) && v.constructor === Object
-        ? stripNulls(v as Record<string, unknown>)
-        : v;
-  }
-  return out;
-}
 
 /** unified-api's cap on `select`. */
 const MAX_SELECT = 32;

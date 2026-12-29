@@ -381,6 +381,13 @@ for (const [label, make] of [
       expect(await c.query({ select: ["id"], orderBy: "rank", after })).toEqual([{ id: "t2" }]);
     });
 
+    test("a null field is not stored at any depth, a null list item is", async () => {
+      const c = await seeded(make);
+      const searchText = [null, { q: null, w: 1 }, { x: { y: null } }];
+      await c.patch("t1", { searchText } as never);
+      expect((await c.get("t1"))?.searchText as unknown).toEqual([null, { w: 1 }, { x: {} }]);
+    });
+
     test("patch changes the given fields, null removes one, and a missing record stays missing", async () => {
       const c = await seeded(make);
       await c.patch("t1", { status: "done", owner: null });

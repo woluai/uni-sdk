@@ -9,6 +9,7 @@
 // the next bootstrap/delta with an older cursor return 409), and the SAME
 // merge/replace/null-strips-key logic as the real server (shared `nextMetadata`).
 import { bytesToBase64 } from "../../core/_internal/base64";
+import { stableStringify } from "../../core/_internal/cache";
 import { pkOf } from "../_kv/keys";
 import type { SyncedRecordFields } from "../_kv/records";
 import {
@@ -686,6 +687,8 @@ export class FakeSyncServer {
     }
     const isShared = this.shared.has(workspaceId);
     const results: SyncApplyResult[] = [];
+    // As the real server: an op that changes nothing writes nothing, unless a row has two in the batch.
+    const maySkip = new Set(ops.map((o) => pkOf(o.ns, o.collection, o.id))).size === ops.length;
     for (const op of ops as Array<Record<string, unknown>>) {
       const ns = String(op.ns ?? "");
       if (!this.nsVisible(caller, ns, "readwrite")) {
@@ -705,28 +708,34 @@ export class FakeSyncServer {
       if (op.replace !== undefined && typeof op.replace !== "boolean") {
         return errorResponse(400, "invalid_op_replace_must_be_boolean");
       }
+      if (op.bytes !== undefined && !Number.isSafeInteger(op.bytes)) {
+        return errorResponse(422, "invalid_request");
+      }
       const normalized =
         typeof op.replace === "boolean"
           ? op.replace
             ? { ...op, replace: (op.patch ?? {}) as Record<string, unknown>, patch: undefined }
             : { ...op, replace: undefined }
           : op;
-      results.push(this.applyOne(ws, normalized));
+      results.push(this.applyOne(ws, normalized, maySkip));
     }
     return jsonResponse(200, { results });
   }
 
   // ─── Mutation ────────────────────────────────────────────────────────────────
 
-  private applyOne(ws: WorkspaceState, op: Record<string, unknown>): SyncApplyResult {
+  private applyOne(
+    ws: WorkspaceState,
+    op: Record<string, unknown>,
+    maySkip = false,
+  ): SyncApplyResult {
     const ns = String(op.ns);
     const collection = String(op.collection);
     const id = String(op.id);
     const key = pkOf(ns, collection, id);
     const existing = ws.records.get(key);
     const now = Date.now();
-    ws.seq += 1;
-    const syncId = ws.seq;
+    const syncId = ws.seq + 1;
     const version = (existing?.version ?? 0) + 1;
 
     // Starts as the tombstone; a live write fills it in.
@@ -748,11 +757,17 @@ export class FakeSyncServer {
         op.replace as Record<string, unknown> | undefined,
         op.patch as Record<string, unknown> | undefined,
       );
-      rec.hasBlob =
-        op.blob_hash !== undefined || op.bytes !== undefined ? true : (existing?.hasBlob ?? false);
-      const blobEncoding = (op.blob_encoding as string | undefined) ?? existing?.blobEncoding;
+      const blob = op.replace ? undefined : existing;
+      rec.hasBlob = op.blob_hash !== undefined || (blob?.hasBlob ?? false);
+      const blobEncoding = (op.blob_encoding as string | undefined) ?? blob?.blobEncoding;
       if (blobEncoding !== undefined) rec.blobEncoding = blobEncoding;
     }
+    if (maySkip && existing) {
+      const { syncId, version, updatedAt } = existing;
+      if (stableStringify(existing) === stableStringify({ ...rec, syncId, version, updatedAt }))
+        return { ns, collection, id, syncId, version };
+    }
+    ws.seq = syncId;
     ws.records.set(key, rec);
     // Tombstoning the record drops its document log (app_doc_drop_on_tombstone).
     if (rec.deleted) ws.docs.delete(key);

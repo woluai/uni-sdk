@@ -36,8 +36,8 @@ export interface SyncRecord {
  * One mutation in an `apply()` batch. Exactly one of `patch` / `replace` /
  * `delete` is the intent:
  * - `patch` — shallow-merge over the record's `metadata`; a `null` value removes
- *   that key.
- * - `replace` — swap `metadata` wholesale.
+ *   that key. Neither `patch` nor `replace` stores a `null` field at any depth.
+ * - `replace` — swap `metadata` wholesale; the blob goes too, unless the op names one.
  * - `delete` — tombstone (clears metadata, removes the local record).
  * Blob fields are pass-through metadata for the server's content-addressed store
  * and are rejected in shared workspaces.
@@ -51,7 +51,8 @@ export interface SyncOp {
     delete?: boolean;
     blobHash?: string;
     blobEncoding?: string;
-    bytes?: Uint8Array;
+    /** The blob's size. */
+    bytes?: number;
 }
 /** Per-op result of an `apply()` — the server-stamped `syncId` and `version`. */
 export interface SyncApplyResult {

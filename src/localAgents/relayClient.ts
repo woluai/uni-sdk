@@ -15,9 +15,11 @@
 //
 // Nothing here connects on import: `listRelayHosts()` is a GET, and
 // `connectRelayHost()` is only called once a source has actually been chosen.
+import { readErrorBody } from "../core/_internal/http-errors";
 import { Observable } from "../core/_internal/observable";
+import { buildHttpError, headersToRecord } from "../core/errors";
 import { dispatchRunEvent } from "./_internal/runEvents";
-import { localAgentsConfig, unifiedApiUrl, unifiedToken } from "./config";
+import { localAgentsConfig, signedInToken, unifiedApiUrl, unifiedToken } from "./config";
 import { type LocalAgentDirListing, normalizeDirListing } from "./dirListing";
 
 export interface RelayCapabilities {
@@ -90,15 +92,28 @@ const DECLINED = "That computer declined this device.";
  * Goes through the ordinary `/api/v1/*` path the rest of the SDK uses (a dev
  * proxy handles it in standalone dev); only the WebSockets below need an
  * absolute base.
+ *
+ * Empty means none, or signed out. Rejects when that could not be found out: a typed
+ * error with the server's `status` and code (503 `hub_unavailable`), or the network's.
  */
 export async function listRelayHosts(): Promise<RelayHost[]> {
-  const token = await unifiedToken();
-  if (!token) return [];
+  const token = await signedInToken();
+  return token ? relayHostsFor(token) : [];
+}
+
+export async function relayHostsFor(token: string): Promise<RelayHost[]> {
   const base = unifiedApiUrl().replace(/\/+$/, "");
   const res = await fetch(`${base}/api/v1/relay/hosts`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (!res.ok) throw new Error(`Relay host listing failed (HTTP ${res.status}).`);
+  if (!res.ok) {
+    throw buildHttpError(
+      `Relay host listing failed (HTTP ${res.status}).`,
+      res.status,
+      await readErrorBody(res),
+      headersToRecord(res.headers),
+    );
+  }
   const data = (await res.json()) as unknown;
   const rows = Array.isArray(data) ? data : ((data as { hosts?: unknown })?.hosts ?? []);
   if (!Array.isArray(rows)) return [];

@@ -54,17 +54,20 @@ export function localAgentsConfig(): Readonly<LocalAgentsConfig> {
   return config;
 }
 
-/** The bearer unified-api accepts from this surface, or null when signed out. */
+/** The bearer unified-api accepts from this surface; null when signed out, or when there was none to be had. */
 export async function unifiedToken(): Promise<string | null> {
+  return signedInToken().catch(() => null);
+}
+
+/** The same, but it rejects when there is a session and its token could not be had. */
+export async function signedInToken(): Promise<string | null> {
   const client = config.client;
   if (!client) return null;
   try {
-    const token = await client.accessToken();
-    return token || null;
-  } catch {
-    // No token configured / OAuth unavailable — "no relay", not an error the
-    // caller has to handle: source selection simply finds no hosts.
-    return null;
+    return (await client.accessToken()) || null;
+  } catch (err) {
+    if (client.session?.status === "signed_out") return null;
+    throw err;
   }
 }
 

@@ -52,9 +52,11 @@ const {
   _resetLocalAgentState,
   checkDesktopAvailable,
   detectAgents,
+  forgetRelayHosts,
   getLocalAgentStatus,
   listLocalAgentDevices,
   refreshLocalAgentDevices,
+  refreshRelayHosts,
   resolveLocalAgentSource,
   resolveSourceFor,
   startAgentRun,
@@ -75,6 +77,8 @@ class FakeWorld {
   claudeCode = { found: true, path: "/usr/local/bin/claude" };
   cursor = { found: false, path: null as string | null };
   hosts: Array<Record<string, unknown>> = [];
+  /** Answers the listing in place of `hosts`. */
+  listing: (() => Promise<Response>) | null = null;
   /** What the AUTHENTICATED `/detect` says this machine is. Null = an older desktop. */
   deviceId: string | null = null;
   deviceName: string | null = null;
@@ -83,7 +87,7 @@ class FakeWorld {
     const url = String(input);
     this.calls.push({ url, method: init?.method ?? "GET" });
 
-    if (url.includes("/relay/hosts")) return this.json(this.hosts);
+    if (url.includes("/relay/hosts")) return this.listing?.() ?? this.json(this.hosts);
     if (url.endsWith("/relay/ticket")) {
       return this.json({ url: "wss://hub.test/connect", ticket: "e30.sig" });
     }
@@ -419,5 +423,87 @@ describe("per-call source overrides", () => {
     await flush();
     expect(FakeSocket.last?.url).toStartWith("wss://hub.test/connect?ticket=");
     expect(world.calls.filter((c) => c.url.endsWith("/runs"))).toHaveLength(1);
+  });
+});
+
+// ── Whose list it is, and what a failed listing says ───────────────────────
+
+describe("relayHosts after a failure, a sign-out and another account", () => {
+  /** An app token's shape: the account is its `sub`. */
+  const tokenOf = (user: string, n = 0) => `h.${btoa(JSON.stringify({ sub: user, n }))}.sig`;
+  let token: () => Promise<string>;
+  let client: InstanceType<typeof UnifiedAI>;
+  const known = () => {
+    const { relayHosts, relayHostsUnknown } = getLocalAgentStatus();
+    return [relayHosts.map((h) => h.deviceId), relayHostsUnknown];
+  };
+  const unavailable = async () =>
+    Response.json({ code: "hub_unavailable", message: "no hub" }, { status: 503 });
+
+  beforeEach(async () => {
+    token = async () => tokenOf("ann");
+    client = new UnifiedAI({ token: () => token(), apiUrl: "http://api.test" });
+    configureLocalAgents({ client });
+    world.hosts = [host("ann-mac", "Studio")];
+    await refreshRelayHosts();
+    expect(getLocalAgentStatus().relayHosts.map((h) => h.deviceId)).toEqual(["ann-mac"]);
+  });
+
+  test("the server can't say who is online: the known ones stay, and it says so", async () => {
+    world.listing = unavailable;
+    expect((await refreshRelayHosts()).map((h) => h.deviceId)).toEqual(["ann-mac"]);
+    expect(known()).toEqual([["ann-mac"], true]);
+    const { listRelayHosts } = await import("../../src/localAgents/relayClient");
+    expect(await listRelayHosts().catch((e) => [e.status, e.body.code])).toEqual([
+      503,
+      "hub_unavailable",
+    ]);
+    world.listing = null;
+    world.hosts = [];
+    expect(await refreshRelayHosts()).toEqual([]);
+    expect(known()).toEqual([[], false]);
+  });
+
+  test("nor when the session's token can't be had, or the network is gone", async () => {
+    token = () => Promise.reject(new Error("mint failed"));
+    await refreshRelayHosts();
+    expect(known()).toEqual([["ann-mac"], true]);
+    token = async () => tokenOf("ann", 2); // renewed: the same person
+    world.listing = () => Promise.reject(new TypeError("Failed to fetch"));
+    await refreshRelayHosts();
+    expect(known()).toEqual([["ann-mac"], true]);
+  });
+
+  test("another account never sees the last one's, whatever its own listing says", async () => {
+    token = async () => tokenOf("ben");
+    world.listing = unavailable;
+    expect(await refreshRelayHosts()).toEqual([]);
+    expect(known()).toEqual([[], true]);
+  });
+
+  test("signed out there are none", async () => {
+    token = async () => "";
+    await refreshRelayHosts();
+    expect(known()).toEqual([[], false]);
+    token = async () => tokenOf("ann");
+    await refreshRelayHosts();
+    expect(known()).toEqual([["ann-mac"], false]);
+    await client.signOut();
+    expect(known()).toEqual([[], false]);
+  });
+
+  test("an answer still out when the account leaves is dropped", async () => {
+    let land = () => {};
+    world.listing = () =>
+      new Promise((resolve) => {
+        land = () => resolve(Response.json([host("ann-mac", "Studio")]));
+      });
+    const late = refreshRelayHosts();
+    await flush();
+    forgetRelayHosts();
+    expect(known()).toEqual([[], false]);
+    land();
+    expect(await late).toEqual([]);
+    expect(known()).toEqual([[], false]);
   });
 });

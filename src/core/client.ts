@@ -395,11 +395,8 @@ export class UnifiedAI extends Core {
     // was supplied (or the body isn't FormData) — the request then sends the
     // FormData untouched.
     const upload = form ? await prepareUploadProgress(form, options.onUploadProgress) : undefined;
-    const fixedBody = encodeBody(options.body, form !== undefined || isBinaryBody);
+    const bodyInit = encodeBody(options.body, form !== undefined || isBinaryBody);
     const send = (accessToken: string) => {
-      const bodyInit = options.bodyFor
-        ? encodeBody(options.bodyFor(accessToken), false)
-        : fixedBody;
       // 0/total bookend, once per send attempt (see UploadProgress.beginAttempt
       // for why per-attempt matters on the 401-retry path).
       upload?.beginAttempt();

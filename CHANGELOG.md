@@ -161,6 +161,19 @@
 - A sync edit that fails no longer puts back an older row over a newer one that came
   from the server in the meantime. An edit the server refuses is handed back with its
   ops through `workspace.onRefused()`.
+- `sdk.sync` shows an edit as the server will store it: without `null` fields inside
+  objects and lists, without the old blob after a `replace`, and with the version left
+  alone when nothing changed. A row that was read can be changed at any depth without
+  changing the view. An edit whose answer was lost comes back within seconds if it was
+  stored. A first load that broke off is complete even when the database was restored
+  before it went on.
+- `SyncOp.bytes` is the blob's size, a number. It took the bytes themselves, which the
+  server always refused.
+- A listing of the account's computers that fails no longer empties the list: the known
+  ones stay and `getLocalAgentStatus().relayHostsUnknown` says so. `listRelayHosts()`
+  rejects with the server's status and code. One account's computers are never listed for
+  the next: the list goes at a sign-out or when the account changes, and a host in
+  trusted-token mode says it at once with `forgetRelayHosts()`.
 - `sdk.sync`: another device's change to a row edited here just after no longer stays
   hidden, an accepted edit no longer vanishes when an older poll answer arrives, and
   several failed edits of one row all leave the view. Snapshots hold no edit the server

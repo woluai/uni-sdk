@@ -11,7 +11,6 @@
 // free — the engine never re-implements transport. Transport-level retry is
 // disabled per request (`retry: false`) because the engine owns its own poll
 // backoff.
-import { bytesToBase64 } from "../../core/_internal/base64";
 import { stableStringify } from "../../core/_internal/cache";
 import { Observable } from "../../core/_internal/observable";
 import type { Core } from "../../core/core";
@@ -21,7 +20,7 @@ import { SyncDoc } from "./doc";
 import { emit } from "./emit";
 import { isEpochMismatch, syncError } from "./errors";
 import { type LiveSocketOptions, pageHidden } from "./live";
-import { nextMetadata } from "./merge";
+import { nextMetadata, stripNulls } from "./merge";
 import { type SyncSnapshot, decodeSnapshot, encodeSnapshot } from "./snapshot";
 import type {
   DocRef,
@@ -104,12 +103,11 @@ function fromWire(rec: WireRecord): SyncRecord {
 
 /** One op of an `apply()`, until the server's row has it or it failed. */
 interface Edit {
-  /** Its own copy: the caller may go on changing the object it passed. */
   op: SyncOp;
   at: number;
   /** The `syncId` of the answer. */
   syncId?: number;
-  /** The view was loaded anew since it was sent: its answer can't be placed against the rows now here. */
+  /** Its answer can't be placed against the row here, which was loaded anew since it was sent. */
   stale?: boolean;
 }
 
@@ -123,7 +121,9 @@ interface EditedRow {
 /** `rec` as `edit` leaves it (mirrors the server merge in JS). */
 function withEdit(rec: SyncRecord | undefined, { op, at }: Edit): SyncRecord | undefined {
   if (op.delete) return undefined;
-  const blobEncoding = op.blobEncoding ?? rec?.blobEncoding;
+  // `replace` leaves nothing of the row, its blob included.
+  const blob = op.replace ? undefined : rec;
+  const blobEncoding = op.blobEncoding ?? blob?.blobEncoding;
   return {
     ns: op.ns,
     collection: op.collection,
@@ -134,13 +134,15 @@ function withEdit(rec: SyncRecord | undefined, { op, at }: Edit): SyncRecord | u
     syncId: rec?.syncId ?? 0,
     createdAt: rec?.createdAt ?? at,
     updatedAt: at,
-    hasBlob: op.blobHash !== undefined || op.bytes !== undefined || (rec?.hasBlob ?? false),
+    hasBlob: op.blobHash !== undefined || (blob?.hasBlob ?? false),
     ...(blobEncoding !== undefined ? { blobEncoding } : {}),
   };
 }
 
 function sameRow(a: SyncRecord | undefined, b: SyncRecord | undefined): boolean {
-  const [x, y] = [a, b].map((r) => r && stableStringify([r.version, r.hasBlob, r.metadata]));
+  const [x, y] = [a, b].map(
+    (r) => r && stableStringify([r.version, r.hasBlob, r.blobEncoding ?? null, r.metadata]),
+  );
   return x === y;
 }
 
@@ -151,7 +153,7 @@ function collectionOf(pk: string): string {
 }
 
 function cloneRecord(rec: SyncRecord): SyncRecord {
-  return { ...rec, metadata: { ...rec.metadata } };
+  return { ...rec, metadata: stripNulls(rec.metadata) }; // it has none: this is the copy
 }
 
 function toWireOp(op: SyncOp): Record<string, unknown> {
@@ -171,7 +173,7 @@ function toWireOp(op: SyncOp): Record<string, unknown> {
     delete: op.delete,
     blob_hash: op.blobHash,
     blob_encoding: op.blobEncoding,
-    bytes: bytes === undefined ? undefined : bytesToBase64(bytes),
+    bytes,
   };
 }
 
@@ -344,21 +346,15 @@ export class WorkspaceSync {
     if (ops.length < 1 || ops.length > 200) {
       throw syncError("invalid_input", "apply() expects between 1 and 200 ops");
     }
+    // As the server gets them, and the caller may go on changing what it passed.
+    const sent = JSON.parse(JSON.stringify(ops)) as SyncOp[];
     const at = this.timing.now();
     const mine = new Map<Edit, string>();
-    for (const op of ops) {
+    for (const op of sent) {
       const pk = pkOf(op.ns, op.collection, op.id);
       const current = this.getRecord(pk);
       const row = this.edited.get(pk) ?? { stored: current, edits: [] };
-      const { patch, replace } = op;
-      const edit: Edit = {
-        op: {
-          ...op,
-          ...(patch && { patch: { ...patch } }),
-          ...(replace && { replace: { ...replace } }),
-        },
-        at,
-      };
+      const edit: Edit = { op, at };
       row.edits.push(edit);
       this.edited.set(pk, row);
       this.setRecord(pk, withEdit(current, edit));
@@ -369,16 +365,20 @@ export class WorkspaceSync {
     try {
       const res = await this.client.request<ApplyResponse>(this.path("/apply"), {
         method: "POST",
-        body: { ops: ops.map(toWireOp) },
+        body: { ops: sent.map(toWireOp) },
         retry: false,
       });
-      const syncIds = new Map(res.results.map((r) => [pkOf(r.ns, r.collection, r.id), r.syncId]));
-      for (const [edit, pk] of mine) edit.syncId = syncIds.get(pk) ?? 0;
+      const { results } = res;
+      for (const [i, edit] of [...mine.keys()].entries()) {
+        edit.syncId = results[i]?.syncId ?? 0;
+        // One result per op, in order: with any other number there is no telling whose they are.
+        if (results.length !== sent.length) edit.stale = true;
+      }
       this.notifyRows([...pks].filter((pk) => this.settle(pk)));
       this.scheduleSnapshotSave();
       if ([...mine.keys()].some((edit) => edit.stale)) this.pollNow();
       else this.stir();
-      return res.results;
+      return results;
     } catch (err) {
       for (const pk of pks) {
         const row = this.edited.get(pk);
@@ -388,6 +388,8 @@ export class WorkspaceSync {
       this.notifyRows(pks);
       const status = (err as { status?: number } | null)?.status ?? 0;
       if (status >= 400 && status < 500) emit(this.refusedListeners, { ops, error: err });
+      // It may be stored all the same: the next poll says.
+      else this.stir();
       throw err;
     }
   }
@@ -404,6 +406,8 @@ export class WorkspaceSync {
     for (let edit = row.edits[0]; edit?.syncId !== undefined; edit = row.edits[0]) {
       row.edits.shift();
       const seen = this.seenSyncId.get(pk) ?? -1;
+      // It changed nothing: the server answers with the row's own syncId, and its version stays.
+      if (row.stored?.syncId === edit.syncId) continue;
       // The feed's row has it already, and maybe what came after.
       if (edit.stale || (seen >= edit.syncId && !this.guessed.has(pk))) {
         leftOut = true;
@@ -599,6 +603,10 @@ export class WorkspaceSync {
     // Rows created locally DURING the bootstrap (e.g. an optimistic apply, whose
     // syncId is above the snapshot ceiling) are NOT candidates and are kept.
     const staleCandidates = new Set([...this.viewKeys(), ...this.edited.keys()]);
+    // Whatever a full read lists is taken. It has no epoch to go by, and syncIds from before
+    // a restored database say nothing about the ones it has now.
+    this.seenSyncId.clear();
+    for (const pk of staleCandidates) this.guessed.add(pk);
     const seenKeys = new Set<string>();
     let res: BootstrapResponse | undefined;
     do {
@@ -607,9 +615,7 @@ export class WorkspaceSync {
         query: { cursor: res?.cursor, limit: PAGE_LIMIT },
         retry: false,
       });
-      // Track every key the snapshot lists, independent of dedupe (a hydrated
-      // row re-listed at its known syncId is a no-op in ingest but must still
-      // count as "seen" so reconcile does not drop it).
+      // Every key the snapshot lists, so that reconcile does not drop it.
       for (const rec of res.records) seenKeys.add(pkOf(rec.ns, rec.collection, rec.id));
       this.ingest(res.records, touched);
     } while (!res.complete);
