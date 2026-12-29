@@ -104,17 +104,31 @@ export declare class Actions {
         approvalId?: string;
         signal?: AbortSignal;
     }): Promise<AccountActionResult>;
-    /** Register (or update) an app you develop: metadata + declared scopes. */
+    /**
+     * Register (or update) an app you develop: metadata + declared scopes. For the
+     * person or their API key, not for an app. An `appId` that is an OAuth client's
+     * id is that client's alone: 403 `oauth_client_taken`.
+     */
     registerApp(input: RegisterAppInput): Promise<RegisteredApp>;
     /** List the apps you've registered. */
     listApps(): Promise<RegisteredApp[]>;
     /** Declare this app's ActionSpecs (idempotent upsert). */
     register(actions: ActionSpec[]): Promise<RegisteredAction[]>;
-    /** List registered actions (optionally one app), each with liveness. */
+    /**
+     * List registered actions (optionally one app), each with liveness. An app or an
+     * agent sees its own and those of apps whose namespace the person lets it read.
+     */
     list(appId?: string): Promise<RegisteredAction[]>;
-    /** Enqueue an invocation for a (possibly other) app. `offline` if it has no channel. */
+    /**
+     * Enqueue an invocation for a (possibly other) app. `offline` if it has no channel.
+     * An app or an agent needs the person's grant to write to the other app's namespace:
+     * 403 `storage_not_granted` without it.
+     */
     invoke(appId: string, actionId: string, args?: unknown): Promise<InvokeResult>;
-    /** Poll a single invocation's result. */
+    /**
+     * Poll a single invocation's result. Only the app that asked and the person read it
+     * (another app: 404), and only once: the server drops a finished result as it hands it over.
+     */
     result(id: string): Promise<InvocationResult>;
     /** Poll until the invocation completes or the deadline passes. */
     awaitResult(id: string, options?: {

@@ -331,7 +331,8 @@ Body: {
   "client_id": "<string>"
 }
 
-200 → {} (always, per RFC 7009 §2.2 — even for unknown tokens)
+200 → {}   (also for unknown tokens, per RFC 7009 §2.2)
+503 → { "error": "server_error" }   // nothing was revoked; the tokens still work
 ```
 
 Per RFC 7009 the server revokes the entire token family (the supplied token
@@ -413,9 +414,10 @@ is a **contract, not a place** — it has two hostings that MUST expose identica
 routes, shapes, and policy order:
 
 - **Cloud hosting** — unified-api under `UNIFIEDAI_API_URL` at `/api/v1/*`,
-  authenticated by any credential unified-api accepts (`uapi_` key, internal
-  ES256 JWT, or OAuth access token). The caller's app identity is the resolved
-  `oauth_clients.id` for OAuth callers; first-party callers have none.
+  authenticated by a `uapi_` key, an internal ES256 JWT, or an OAuth access token.
+  Who asks, and what it may reach, is under *What a program may reach* below. It
+  serves **projects, references and actions**. `/artifacts` and `/memory/*` are
+  not served there any more: every call is a 404.
 - **Local hosting** — a loopback listener in the running desktop app serving the
   SAME routes from the data already on the machine (local memory ledger,
   `sdk.storage`, the project cache, artifact snapshots). See *Local ecosystem
@@ -443,11 +445,57 @@ A client authenticated with an app token therefore **cannot** upload a
 `host`-origin event; the server re-stamps origin on ingest. This is the wire
 form of the memory-system taint rule.
 
+### What a program may reach
+
+In the cloud, the server reads who asks from the **credential alone**; no header
+or body field changes it.
+
+| Credential | Asks as |
+| --- | --- |
+| Internal ES256 JWT of Wolu's own clients | the person |
+| Internal ES256 JWT with another `app` claim | that app |
+| OAuth access token | the app, by its `client_id` |
+| `uapi_` key | the person's key |
+| `uagt_` key, or an agent's token | that agent |
+
+An app and an agent are **programs**. An app reaches its own namespace (an OAuth
+client's is set at registration) and those the person granted it, an agent only
+those granted to it. Everything else is
+**403 `storage_not_granted`**. A key reaches every namespace except `chat`. The
+namespaces `chat`, `projects`, `files`, `drive` and `images` belong to no app, so
+every program needs a grant for them:
+
+| To | A program needs |
+| --- | --- |
+| read or write records or files under another namespace | a grant on that namespace |
+| use any project, link or reference route | a grant on **`projects`**: read to look, write to change |
+| list, read or delete the person's uploads (`/files`) | a grant on **`files`**, except to read or delete one the program uploaded itself |
+| name a `file_id` in a model call | a grant on `files`, except for what the program uploaded itself |
+| upload a file | nothing; an agent needs write on `files` |
+| see another app's actions | read on that app's namespace |
+| invoke another app's action | write on that app's namespace |
+
+- Only the **person** gives access: `POST /capabilities` on their own signed-in
+  session, body `{ ns, grantee_kind?, grantee_id? | grantee_app?, workspace_id?,
+  can_read?, can_write? }`. No app or key can, so an app that gets
+  `storage_not_granted` MUST ask the person to allow it in Wolu.
+- A grant without `workspace_id` is for all the person's workspaces; with one, for
+  that workspace only. In a team, records go by the grants of the team's owner, and
+  projects by the person's own, of which only those without `workspace_id` count there.
+- The apps `planner`, `notes` and `design` start with a grant on `projects`, which the person
+  can take back.
+- Records and files of `peak` are written only by that app, signed in with OAuth. Anyone else,
+  the person included, gets 403 `use_app_actions` and uses its account actions (below).
+- A `file_id` the caller may not read is answered as one that doesn't exist.
+- `uagt_` keys (`Authorization: Bearer`) work on `/storage/*` and `/sync/*` alone; elsewhere they get 403
+  `agent_key_not_allowed`.
+
 ### Project policy
 
-Every project carries a server-enforced policy that gates who may contribute
-memory/artifacts to it and whether external agents may read it. It is part of
-the `Project` object and patchable like other project fields.
+Every project carries a policy: who may contribute memory/artifacts to it, and
+whether external agents may read it. It is part of the `Project` object. Only the
+**person** may change it (a program or key: 403 `storage_not_granted`). The cloud
+hosting stores it; what it gates, artifacts and memory, only the local hosting serves.
 
 ```json
 {
@@ -465,24 +513,53 @@ the `Project` object and patchable like other project fields.
 - `perApp` overrides the coarse toggles for a specific app id.
 
 ```
-GET    /projects                       → { projects }   // list; each project.policy included
-GET    /projects/:id                   → { project }    // project.policy included
-PATCH  /projects/:id                   Body: { policy?, name?, metadata?, archived? }
-GET    /projects/:id/members           → { members: [{ userId, role }] }   // owner or member may read
-POST   /projects/:id/members           Body: { userId, role? }   // owner-only → { projectId, userId, role }
-DELETE /projects/:id/members/:userId   → { removed }              // owner; anyone else only themselves
+GET    /projects?archived=1            → { projects }   // the person's own and those shared with them; without it, active ones only
+POST   /projects                       Body: { id?, workspaceId?, name, metadata? }  → Project
+GET    /projects/:id                   → { project }    // null: no such project, or not theirs to see
+PATCH  /projects/:id                   Body: { policy?, name?, metadata?, archived? }  → Project
+DELETE /projects/:id                   → { deleted }    // false: not the owner, or no such project
+
+GET    /projects/:id/links             → { links: ProjectLink[] }
+POST   /projects/:id/links             Body: { linkId?, targetApp, targetKind, collection?, id?, path?, fragment?,
+                                               artifactType, label?, role?, addedByApp?, snapshotB64?,
+                                               snapshotEncoding?, snapshotPreview? }  → ProjectLink
+DELETE /projects/:id/links/:linkId     → { deleted }
+
+GET    /references/:linkId/resolve     → { reference }
+POST   /references/:linkId/resync      Body: { snapshotB64, snapshotEncoding?, snapshotPreview? }  → { reference }
+
+GET    /projects/:id/members           → { members: [{ userId, role }] }
+POST   /projects/:id/members           Body: { userId, role? }   → { projectId, userId, role }
+DELETE /projects/:id/members/:userId   → { removed }
 ```
 
-Omitting `policy` on PATCH leaves it unchanged; policy fields are merged
-shallowly (a partial `policy` patches only the named keys).
-
-The list has the caller's own projects **and those shared with them**; each says in
-`myRole` what the caller may do: `owner`, `editor` or `viewer`. A member is an `editor`
-or a `viewer`, who may only read. Without a `role` they become a `viewer`, and so does
-one named `member`, the word of older servers. An app may read the members with read
-access to `projects`; adding and removing people takes the person's own session.
+- A `Project` is `{ id, name, myRole, metadata, archived, policy, createdAt,
+  updatedAt }`. `myRole` is what the person asking may do: a `viewer` reads, an `editor`
+  also adds and removes links, the `owner` also changes, shares and deletes the project.
+  Too low a role is 403 `project_forbidden`; a change to a project the person can't see is
+  404 `project_not_found`. Reading the links or members of one gives an empty list.
+- **Every one of these routes needs the `projects` grant from an app or agent** (see *What
+  a program may reach*). Adding a link also needs read on `targetApp`. For an agent, and an
+  app that signed in with OAuth, `links` leaves out what is in namespaces it may not read,
+  and `resolve` refuses that with 403 `storage_not_granted`.
+- **Members.** Whoever sees the project may read them, a program or key as well. Adding and
+  removing is the person's alone: 403 `storage_not_granted` for a program or key. `role` is
+  `editor`, or anything else for `viewer`, also when it is left out; the answer has the role
+  that was given. The owner shares and removes; anyone may remove themselves.
+- `id`, `linkId`: a UUID the client chose, so that the same request sent twice makes
+  one. An `id` that is taken by something else is 409 `id_conflict`.
+- Omitting `policy` on PATCH leaves it unchanged; policy fields are merged
+  shallowly (a partial `policy` patches only the named keys).
+- `resolve` answers a part from the snapshot taken when it was linked (`stale: true`
+  once the original changed) and a whole artifact as it is now (`found: false` when it
+  is gone, or whoever linked it has left the project). A linked chat is shown only to who
+  may read that chat. Only whoever added a link may `resync` it, while they may edit the
+  project (else 403 `project_forbidden`).
 
 ### Artifacts
+
+> Local hosting only. The cloud no longer serves these routes; use project links and
+> `/references/:linkId/resolve`.
 
 An **Artifact** is a canonical, self-contained export of an app's work
 (a design, doc, sheet) — independent of app-internal state and of whether the
@@ -537,6 +614,9 @@ GET  /artifacts/:id/preview?v=             → { url, mime }                 // 
 A chat reference is `artifact://<id>@<version>`, resolved through these routes.
 
 ### Memory
+
+> Local hosting only. The cloud no longer serves these routes; memory lives in
+> app-namespaced storage.
 
 The memory ledger is **append-only events**. A write is a batch append; the
 server stamps `id`, `createdAt`, and (per the taint rule above) `taintOrigin`.
@@ -601,27 +681,53 @@ GET  /registry/whoami               → { appId, scopes }             // resolve
 
 # Action declaration + discovery
 POST /registry/actions              Body: { actions: ActionSpec[] }   // appId is SERVER-derived from the credential
-GET  /registry/actions?appId=       → { actions: RegisteredAction[] } // each with a `live` flag; discovery for the chat agent loop
+GET  /registry/actions?appId=       → { actions: RegisteredAction[] } // those the caller may see, each with a `live` flag
 
 # Pull-based invocation transport
 POST /registry/invocations              Body: { appId, actionId, args }  → { id } | { status: "offline" }   // invoker enqueues
-GET  /registry/invocations/pending      → { invocations: [{ id, actionId, args }] }   // the app pulls (and clears) its work; marks it live
+GET  /registry/invocations/pending      → { invocations: [{ id, appId, actionId, args, createdAt }] }   // the app pulls (and clears) its work; marks it live
 POST /registry/invocations/:id/respond  Body: { result } | { error }   // only the TARGET app may respond
-GET  /registry/invocations/:id          → { status: "pending" } | { status: "done", result?, error? }   // invoker polls the result
+GET  /registry/invocations/:id          → { status: "pending" } | { status: "done", result?, error? }   // whoever asked polls the result
 POST /registry/webhook                  Body: { url }   // optional: push invocations here instead of pull (https + public host)
 ```
 
-- An app cannot name its own OAuth client (403 `oauth_client_taken`). An operator links
-  the two in the database, once it is known that both belong to the same developer:
-  `update registered_apps set oauth_client_id = '<client id>' where app_id = '<app id>'`.
+- **Registering apps** is for the person or their key; a program gets 403
+  `storage_not_granted`. An `appId` that is an OAuth client's id is that client's
+  alone, and only an operator links the two: 403 **`oauth_client_taken`** for such an
+  `appId`, and for any `oauthClientId` in the body. Another developer's `appId` is
+  409. `RegisteredApp.oauthClientId` is there to read.
+- **Whose actions a caller registers, pulls and answers** is the app its credential
+  proves, or the name of the person's key. An agent serves none (403).
+- **A program needs a grant.** The person and their keys see and invoke every action.
+  A program sees its own and those of apps whose namespace it may read; the others are
+  left out of the list, not refused. To invoke another app's action it needs **write**
+  on that app's namespace, else 403 `storage_not_granted`.
+- **Who reads a result.** The program that asked, and the person or their key. For another
+  program the invocation is a 404. A finished result is dropped as it is handed over, so it
+  can be read **once**.
 - Wire action names remain `<appId>__<actionId>` — identical to the in-shell
   path, so the (embedded)/(standalone) surfaces cannot drift. `ActionSpec` is the
   exact shape from the shell (`src/apps/types.ts`); it is not redefined here.
-- **Liveness is explicit:** an app is *live* if it pulled its inbox recently or
+- **Liveness is explicit:** an app is *live* if it pulled its inbox in the last 30 seconds or
   registered a webhook. The chat agent loop treats actions of a non-live app as
   unavailable and falls back to that app's artifacts.
 - A registered webhook makes delivery **push-only** (not also enqueued), so an app
   that both handles the push and polls can't execute one invocation twice.
+
+**Account actions** are run by the server itself, on an app's data in the account, with the app
+not installed. (SDK: `sdk.actions.accountApps()` and `runAccount()`.)
+
+```
+GET  /apps/actions                   → { apps: [{ id, name, actions: [{ id, description, effect, params }] }] }
+POST /apps/:app/actions/:action      Body: { args? } | { approvalId }
+                                     → { status: "done", result }
+                                     | { status: "needs_approval", approval: { id, summary, preview, expiresAt } }
+                                     | { status: "changed" }
+```
+
+`needs_approval`: it is a big change and nothing is written. Once the person allowed it from their
+own sign-in, the same call with `approvalId` makes it. `changed`: the data is not what the change was
+worked out from any more, and nothing was written.
 
 ### Embedded apps
 
@@ -856,9 +962,10 @@ is under `/api/v1`: the copies at the root are gone.
 
 ```
 GET  /sync/workspaces                              → { workspaces: [{ id, name, kind, role }] }
-GET  /sync/:workspaceId/bootstrap?cursor=&limit=   → { records: SyncRecord[], cursor, complete }
+GET  /sync/:workspaceId/bootstrap?cursor=&limit=&ns=&thin=   → { records: SyncRecord[], cursor, complete }
 GET  /sync/:workspaceId/head                        → { cursor }
-GET  /sync/:workspaceId/delta?cursor=&limit=&ns=&thin= → { records: SyncRecord[], cursor, hasMore }
+GET  /sync/:workspaceId/delta?cursor=&limit=&ns=&collections=&thin=&inline=
+                                                    → { records: SyncRecord[], cursor, hasMore, inline? }
 POST /sync/:workspaceId/apply                       Body: { ops: SyncOp[] }   // 1..200
                                                     → { results: [{ ns, collection, id, syncId, version }] }
 ```
@@ -866,8 +973,15 @@ POST /sync/:workspaceId/apply                       Body: { ops: SyncOp[] }   //
 - **workspaces** lists the memberships of the authenticated caller — `id`,
   `name`, `kind` (`personal` | `team`), `role` (`owner` | `member`). It lets an
   app discover its personal workspace id without a round-trip to base-api.
+  A program is told only of those where it may read something.
   (SDK: `sdk.sync.listWorkspaces()`.)
-- **bootstrap** pages the LIVE rows (no tombstones). Follow `cursor` while
+- **What a program gets.** `bootstrap` and `delta` hold only the namespaces it may read
+  (see *What a program may reach*), without an error; `head` is 403
+  `storage_not_granted` when there are none; an `apply` with an op on any other
+  namespace is refused whole, 403 `storage_not_granted`.
+- `limit` is 1 to 999, 500 when absent.
+- **bootstrap** pages the LIVE rows (no tombstones). `ns` narrows to up to 16
+  comma-separated namespaces; send the same list with every page. Follow `cursor` while
   `complete` is false; when `complete` is true the returned `cursor` **becomes a
   delta cursor** (resume point for the change stream).
 - **delta** returns every change after `cursor` — including **tombstones**
@@ -875,7 +989,14 @@ POST /sync/:workspaceId/apply                       Body: { ops: SyncOp[] }   //
   `ns` narrows to one namespace. `thin=1` drops the payload: each row has only
   its identity fields and `metadata.conversationId` when it has one, so a follower
   can read ids cheaply and fetch only the rows it shows. Tombstones never have a
-  `conversationId`. (SDK: `sdk.sync.delta(workspaceId, { cursor, ns, thin, limit })`.)
+  `conversationId`. `collections` narrows to 1 to 16 comma-separated names.
+  `inline=1` (it wins over `thin`) sends rows of up to 32 KB whole, up to 1 MB a page,
+  and the others thin with `omitted: true`; the answer then says `inline: true`.
+  (SDK: `sdk.sync.delta(workspaceId, { cursor, ns, thin, limit })`.)
+- **How often to ask.** An SDK that polls SHOULD ask every 5 seconds while things
+  change, double the wait up to 60 seconds while answers bring nothing, and go back to 5
+  after a change or a local write. It SHOULD NOT ask while the page is hidden, and ask
+  at once when it is shown again.
 - **head** returns a delta cursor at the newest committed write. Reading it before
   a first full read means nothing written after that read is missed, with no
   bootstrap. A 409 from delta means reading head again and reloading.
@@ -893,7 +1014,12 @@ POST /sync/:workspaceId/apply                       Body: { ops: SyncOp[] }   //
 - **Offline is read-only** (platform decision). A failed `apply` is rolled back
   locally and rethrown; the client does **NOT** queue a local write log for
   later replay. Reads continue to serve the last-known view (optionally from a
-  host-provided snapshot) while offline.
+  host-provided snapshot) while offline. The rollback MUST NOT undo a newer row the
+  server sent in the meantime.
+- **A refused edit is handed back.** On a 4xx the server will not take the edit as it
+  is. An SDK MUST give its ops back to the app with the error, never drop them in
+  silence. (SDK: `apply()` rejects, and `workspace.onRefused(({ ops, error }) => …)`
+  is told of every one.)
 
 ### Sync documents
 
@@ -1102,6 +1228,65 @@ server → client
   growing to 20 s, with jitter, starting over at 3 s only once a renewal has worked on the
   connection; after 4403 not until a read succeeds. Unknown frame types are ignored.
 
+## Storage
+
+Records in `(ns, collection, id)`, in the person's own workspace. All routes are
+`POST /api/v1/storage/<verb>` with a JSON body, and a program reaches only the
+namespaces under *What a program may reach*. Reads need no plan; writes do.
+
+| Verb | Body beside `ns`, `collection` | Answer |
+| --- | --- | --- |
+| `put-v2` | `id, metadata, versioned, expectVersion?, blobText? \| blobB64?, blobEncoding?`; MAY be gzipped (`content-encoding: gzip`) | `{ id, version, updatedAt }` |
+| `patch` | `id, patch` (a `null` removes the field) | the same; 404 `record_not_found` |
+| `get` | `id, includeBlob?, ifVersionNot?` | `{ record, blobText? \| blobB64? }`, or `{ record: null, unchanged: true, version }` |
+| `query-v2` | `query?, held?` | `{ records, nextCursor? }`, or as below |
+| `count-v2` | `query?` without `limit` and `after` | `{ count }` |
+| `delete` | `id` | `{ deleted }` |
+| `read-blob`, `list-versions`, `get-version`, `read-version-blob`, `revert` | `id`, and `version` for the last three | |
+
+`expectVersion` saves only if the record is still at that version (0: there is
+none), else 409 `version_conflict`. The chats' own records are not here: `chat` with
+`conversations`, `messages`, `messagePieces` or `media` is 409 `chat_rows_moved`.
+
+`query` is `{ where?: [{ field, op, value?, type? }], orderBy?: { field, type?, dir? },
+limit?, after?, select? }`. A page has 100 rows unless `limit` asks for up to 999.
+
+### A query that is repeated
+
+A list that is read again and again is mostly unchanged, so a client MAY say which
+rows it still has from its last answer to the **same** query, and gets only the rest:
+
+```
+1. { ns, collection, query, held: { syncIds: [] } }
+   → { epoch, syncIds: [12, 9, 15], records: [ …each with its syncId… ], nextCursor? }
+2. { ns, collection, query, held: { epoch, syncIds: [12, 9, 15] } }
+   → { epoch, same: true, nextCursor? }                             // nothing changed
+   → { epoch, syncIds: [12, 16], records: [ …16… ], nextCursor? }   // 9 and 15 are gone, 16 is new
+```
+
+- A `syncId` is one row as it was at one write. `syncIds` is the whole page as it is now, in
+  order; `records` only those rows that were not named. An id that is missing has left the
+  page: changed, deleted, or no longer matching. Keep to the list; never compare the highest id.
+- `nextCursor` is always the one in this answer. The same query means the same `ns`,
+  `collection` and every field of `query`, `after` and `select` included.
+- **`epoch` is opaque text**, at most 64 characters, to be sent back as it came. It names the
+  workspace, and changes when that is restored. Every workspace counts its `syncId`s from 1, so
+  they mean something only together with it: `held` with another `epoch`, or without one, counts
+  as nothing held, and the answer has every row. A client that gets an `epoch` other than the
+  one it holds MUST drop the rows it holds under the old one: they are of another account, or
+  of before a restore.
+- An answer is about the rows that its own question named. A client that asked twice at once MUST
+  NOT complete one answer with what the other left behind.
+- More than 1,000 ids count as none.
+- Without `held` the answer is `{ records, nextCursor? }`. An answer to `held` without an
+  `epoch` comes from a server that does not know it, or from something in between, such as the
+  desktop's proxy, which puts rows kept on the computer into the page. If the question named
+  rows, some may be missing: ask once more without `held`.
+
+`sdk.storage` does all of this by itself, in memory, for pages of 64 KB and more, at most about
+8 MB of text together. It goes for every credential. A device that keeps a list between starts can
+send `held` itself through `sdk.request`; it MUST delete that copy at sign-out.
+
 ## Namespace sharing
 
 A generic, domain-agnostic grant layer so **any** marketplace app can expose a
@@ -1118,13 +1303,19 @@ those grants through the same SDK methods.
 
 - **Isolation by default.** `sdk.storage.namespace()` and sync records whose
   `ns` equals the caller's `appId` are always readable/writable by that app.
-- **Identity is host-stamped.** The SDK sends `x-unified-app: <appId>` on every
-  request. A client constructed with `callerKind: "agent"` also sends
-  `x-unified-caller: agent`. The server MUST re-derive caller class from the
-  credential (OAuth client, MCP, …) and MUST ignore a spoofed header.
-- An **unscoped** caller (no `appId`, first-party host / `uapi_` key) is not
-  grant-filtered — it sees every namespace. Marketplace apps always have an
-  `appId`.
+- **Identity comes from the credential.** The SDK sends `x-unified-app: <appId>` on
+  every request, and `x-unified-caller: agent` from a client constructed with
+  `callerKind: "agent"`. unified-api gives access by neither: see *What a program
+  may reach*, which also says what the person's keys reach. Only an in-process host
+  goes by `appId` and `callerKind`.
+
+### Grants in the cloud
+
+unified-api has **no** `/storage/grants` or `/sync/grants`: against it,
+`sdk.storage.grants` and `sdk.sync.grants` fail with 404. There the person decides,
+not the owning app (`POST /capabilities`, see *What a program may reach*), and the
+grant covers storage, files and sync alike. What follows is the in-process table of a
+host or a test.
 
 ### Grant shape
 
@@ -1148,55 +1339,23 @@ those grants through the same SDK methods.
 - Only the **owning app** (`ns === caller.appId`) may list/create/revoke grants
   for that namespace. Re-granting the same grantee upserts `mode`.
 
-```
-GET    /storage/grants?ns=                 → { grants: NamespaceGrant[] }
-POST   /storage/grants                     Body: { ns?, grantee, mode? }  → NamespaceGrant
-DELETE /storage/grants/:id                 → { revoked: boolean }
-
-GET    /sync/grants?ns=                    → { grants: NamespaceGrant[] }
-POST   /sync/grants                        Body: { ns?, grantee, mode? }  → NamespaceGrant
-DELETE /sync/grants/:id                    → { revoked: boolean }
-```
-
-`ns` defaults to the caller's `appId`. Grants are **namespace-scoped**, not
+`ns` defaults to the caller's `appId`. These grants are **namespace-scoped**, not
 workspace-scoped: a sync grant on `"planner"` applies to that `ns` in every
-workspace the caller can access. unified-api MUST filter `bootstrap`/`delta`
-to granted namespaces and reject `apply` ops against an ungranted `ns` with
-`403 sync_not_granted`. Storage collection ops against an ungranted `ns`
-return `403 storage_not_granted`.
-
-### A big query that is repeated
-
-`POST /api/v1/storage/query-v2` takes `held` beside `{ ns, collection, query }`: what the
-client still has of its last answer to the same query.
-
-```
-held: { epoch?: string, syncIds: number[] }      (nothing held: { syncIds: [] })
-→ { epoch, same: true, nextCursor? }             exactly the held rows, in that order
-→ { epoch, syncIds, records, nextCursor? }       syncIds: the whole page now, in order;
-                                                 records (each with its syncId): only those not held
-```
-
-A `syncId` is one row as it was at one write. `epoch` is opaque and names the workspace: when
-it is not the one that was held, everything held is void. Without `held`, and from a server that
-does not know it, the answer is `{ records, nextCursor? }`.
+workspace the caller can access. The host filters `bootstrap`/`delta` to granted
+namespaces and refuses `apply` ops against an ungranted `ns` with
+`403 sync_not_granted`, storage calls with `403 storage_not_granted`. unified-api
+answers `storage_not_granted` for both.
 
 ### Agent access
 
 In-process agents (`sdk.agent.run`) are the calling app: bind
 `storageTools(sdk.storage.namespace())` / `syncTools(ws, ns)` (optionally with
 a collection allowlist and `write: true`). External/authenticated agents need
-a `{ type: "agent" }` grant, then use the same tools or the same
+a grant (in the cloud the person's, for that one agent; in process
+`{ type: "agent" }`), then use the same tools or the same
 `namespace("other-app")` / `workspace().collection(ns, name)` reads.
 
-An agent's own key (`uagt_…`, `Authorization: Bearer`) opens `/api/v1/storage/*` and
-`/api/v1/sync/*` and nothing else: any other route is a 403 `agent_key_not_allowed`.
-
 ### Local-dev wiring (no production API)
-
-This change is **local-first**. Production unified-api / unified-db deploy is
-out of scope. The cloud Pro-gate and grant HTTP paths stay in the contract so
-base-api can match them later; UnifiedApp desktop must work **in-process**.
 
 The host constructs one grant table and injects it into every per-app SDK:
 
@@ -1221,7 +1380,7 @@ Equivalent wiring by hand:
 - `callerKind: "agent"` on the Grok Bot client.
 
 Grant CRUD then stays in-process (`sdk.storage.grants` / `sdk.sync.grants`
-do not hit `/storage/grants` or `/sync/grants` HTTP). `FakeSyncServer`
+send no HTTP). `FakeSyncServer`
 filters bootstrap/delta/apply against the same table. Set
 `cloudPlanId: 0` to exercise `plan_required` locally — do not call
 production billing.
@@ -1232,21 +1391,22 @@ honor `cloudPlanId`.
 
 ### Cloud persistence is Pro-gated
 
-Cloud paths — `POST /storage/*` (except grant CRUD MAY be gated the same way),
-`POST /fs/*`, and `GET|POST /sync/:workspaceId/{bootstrap,delta,apply}` — require
-a paid plan. **Free is `plans.id = 0`** (the same numbering as
+**Writes** to the cloud (`/storage/*`, `/fs/*`, `/sync/:workspaceId/apply`, a
+document's updates and snapshots) require that the **owner of the workspace** is on a
+paid plan: a Pro member of a Free person's team can't write there. Reads need no plan,
+so that nobody is locked out of what they saved. **Free is `plans.id = 0`** (the same numbering as
 `users.me().account_type`). Pro is a higher id in the `plans` table; this
 client treats `plan.id > 0` as entitled and does **not** hard-code a Pro id.
 The server is authoritative.
 
-A Free caller hitting a gated cloud path MUST receive HTTP **403** with body:
+A refused write MUST receive HTTP **403** with body:
 
 ```json
 {
   "code": "plan_required",
   "required_plan": "Pro",
   "current_plan_id": 0,
-  "message": "Cloud sync and persistence require a Pro plan."
+  "message": "Cloud sync is a Pro feature"
 }
 ```
 
@@ -1254,9 +1414,9 @@ SDKs MUST key off `code: "plan_required"` (not the 403 status alone) and
 surface a typed upgrade error (`PlanRequiredError` in the TS SDK) — never a
 500, never a silent no-op. Injected local backends (MemoryBackend, a host
 SQLite/snapshot store) are **not** gated: offline/local behavior that already
-works keeps working. `GET /sync/workspaces` is not gated (discovery).
+works keeps working.
 
-Entitlement source of truth is unified-db + base-api (`plans` joined from
+Entitlement source of truth is unified-db (`plans` joined from
 `account_type`). This repo is the client: it maps the wire error and exposes
 `isCloudPlan(plan)` / `PLAN_FREE_ID` for UX preflight via `sdk.usage.get()`.
 
@@ -1301,6 +1461,9 @@ in parallel, so callers batch a round of questions rather than looping calls.
 POST /api/v1/decisions   Body: { state, questions: { [key]: Question }, model? }
                          → { model, answers: { [key]: Answer }, usage: { input_tokens, output_tokens } }
 ```
+
+One call takes 1 to 128 questions, a `choice` at most 255 criteria, and `state` and
+questions together at most 150,000 characters.
 
 ## Error codes
 
@@ -1349,16 +1512,36 @@ Sync API (HTTP status in parentheses):
 - `workspace_not_found` (404) — no workspace for the id.
 - `blobs_not_supported_in_shared_workspaces` (400) — an `apply` op carried a blob
   field against a shared workspace.
-- `plan_required` (403) — Free caller hit a Pro-gated cloud persistence path
-  (`/storage/*`, `/fs/*`, `/sync/:id/{bootstrap,delta,apply}`). Body includes
+- `record_not_found` (404), `version_conflict` (409) — a `patch` of no record; a save
+  with `expectVersion` that came too late.
+- `chat_rows_moved` (409) — chats, messages and their files are not generic records.
+- `too_many_namespaces`, `invalid_collections` (400) — see `ns` and `collections` above.
+- `plan_required` (403) — a cloud write into a workspace whose owner is on Free
+  (`/storage/*`, `/fs/*`, `/sync/:id/apply`). Body includes
   `required_plan: "Pro"` and `current_plan_id`. SDKs MUST key off the body
   `code` (403 alone is `forbidden` / grant-denial). Upgrade-shaped, not a 500.
-- `storage_not_granted` (403) — cross-app `sdk.storage` access without a grant.
-- `sync_not_granted` (403) — `apply` (or a filtered read that the client still
-  attempted as a write) against a namespace the caller has no grant for.
-- `fs_not_granted` (403) — reserved; same shape for `sdk.fs` if/when fs grants
-  ship.
-Ecosystem API (returned by both hostings; HTTP status in parentheses):
+- `storage_not_granted` (403) — a program asked for something the person did not let
+  it reach. unified-api's one code for this on every route: storage, fs, sync, files,
+  projects, references and actions.
+- `sync_not_granted`, `fs_not_granted` (403) — the same from an in-process host only.
+- `device_removed` (403) — the device this sign-in is on was removed from the account.
+- `agent_key_not_allowed` (403) — a `uagt_` key outside `/storage/*` and `/sync/*`.
+- `storage_quota_exceeded`, `body_too_large` (413) — the save does not fit; nothing was
+  kept.
+- `use_app_actions` (403) — see *What a program may reach*.
+- `write_rate_limited` (429) — one record saved more than 120 times in a minute.
+- `database_unavailable`, `db_unavailable`, `auth_unavailable`, `plan_unavailable`,
+  `membership_unavailable`, `storage_busy`, `query_timeout` (503) — the server could not find
+  out. Not a refusal: ask again, and keep what was to be saved.
+
+Projects and actions (HTTP status in parentheses):
+
+- `oauth_client_taken` (403) — the `appId` is an OAuth client's id, or the body named an
+  `oauthClientId`. Only an operator links an app to an OAuth client.
+- `project_forbidden` (403), `project_not_found` (404) — see *Project policy*.
+- `id_conflict` (409) — the `id` a client chose is taken.
+
+Ecosystem API, local hosting only (HTTP status in parentheses):
 
 - `ecosystem_unreachable` — the local ecosystem hosting probe failed and no cloud
   fallback is configured or reachable (internal fall-through analogue of
@@ -1385,9 +1568,11 @@ Ecosystem API (returned by both hostings; HTTP status in parentheses):
 
 Decisions API (HTTP status in parentheses):
 
-- `decision_unavailable` (503) — `TYPESAFE_API_KEY` is not configured server-side.
-- `decision_invalid_request` (400) — question count outside `1..64`, a `choice`
+- `decision_unavailable` (503) — the server has no credential for the model gateway.
+- `decision_invalid_request` (400) — question count outside `1..128`, a `choice`
   question with more than 255 criteria keys, or Jev rejected the request body.
+- `decision_model_unsupported` (400) — `model` names one the server does not offer here.
+- `decision_payload_too_large` (413) — `state` and questions are over the shared budget.
 - `decision_rate_limited` (429) — Jev rate-limited the upstream call.
 - `decision_timeout` (504) — the upstream call did not complete within the
   server's deadline.

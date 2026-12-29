@@ -20,6 +20,8 @@ export declare class WorkspaceSync {
     private readonly pollIntervalMs;
     private readonly store;
     private readonly seenSyncId;
+    /** One per `apply()` still out: how each row it touched goes back if it fails. */
+    private readonly undos;
     private readonly collectionListeners;
     private readonly statusObs;
     private cursor;
@@ -30,7 +32,13 @@ export declare class WorkspaceSync {
     private syncInflight;
     private loopPromise;
     private saveTimer;
-    private abort;
+    /** Ends the poll loop's current wait. */
+    private nap;
+    /** The next wait after a poll: doubles while polls bring nothing. */
+    private quietMs;
+    /** Something changed during the wait, so it is a short one after all. */
+    private stirred;
+    private readonly refusedListeners;
     private readonly socketOpts;
     private readonly docs;
     constructor(client: Core, workspaceId: string, backend?: SnapshotBackend | null, opts?: WorkspaceSyncOptions, timing?: SyncTiming);
@@ -66,11 +74,36 @@ export declare class WorkspaceSync {
      * the local view (and notify subscribers) BEFORE the network round-trip, POST
      * to `/apply`, then stamp the server `syncId`/`version`. On any failure —
      * including offline — every touched record is rolled back to its captured
-     * pre-image and the typed error is rethrown (no retry queue).
+     * pre-image and the typed error is rethrown (no retry queue). A batch the
+     * server refused (4xx) also goes to `onRefused`.
      */
     apply(ops: SyncOp[]): Promise<SyncApplyResult[]>;
+    /**
+     * Told of every `apply()` batch the server refused (4xx), with its ops and the
+     * error: the local view no longer has them, so whoever listens is the one to
+     * keep, show or resend the edit. `apply()` rejects as well. Returns an
+     * unsubscribe function.
+     */
+    onRefused(listener: (refused: {
+        ops: SyncOp[];
+        error: unknown;
+    }) => void): () => void;
     private doStart;
+    /**
+     * Poll, wait, repeat. The wait after a poll starts at `pollIntervalMs` and
+     * doubles to 60 s while nothing changes; a change or a local write starts it
+     * over, counted from that poll: writes in a row bring the next poll nearer, and
+     * never put it off. No polls while the page is hidden, and one as soon as it is
+     * shown.
+     */
     private pollLoop;
+    private doubled;
+    private nextQuiet;
+    /** Wait `ms`, then for as long as the page is hidden. */
+    private rest;
+    /** Something changed, here or on the server: more may follow, so polls come at the base interval again. */
+    private stir;
+    private readonly onVisibility;
     private recordFailure;
     private runCatchUp;
     private bootstrap;

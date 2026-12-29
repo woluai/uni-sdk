@@ -17,7 +17,7 @@ type HeldRecord = BackendRecord & { syncId: number };
 export type HeldAnswer = { nextCursor?: string } & (
   | { epoch: string; same: true }
   | { epoch: string; syncIds: number[]; records: HeldRecord[] }
-  /** A server that does not know `held`. */
+  /** A server that does not know `held`, or something in between that made its own answer. */
   | { epoch?: undefined; records: BackendRecord[] }
 );
 
@@ -51,10 +51,16 @@ export class HeldPages {
 
   /**
    * The page, from what `ask` gave (`held`), its answer and the rows here. Null when they do not
-   * make it whole (another answer came in between): then it has to be asked for without `held`.
+   * make it whole (another answer came in between, or it does not say which rows it left out):
+   * then it has to be asked for without `held`.
    */
   take(key: string, held: Held, answer: HeldAnswer): BackendPage | null {
-    if (answer.epoch === undefined) return answer;
+    if (answer.epoch === undefined) {
+      // Named rows may be missing without a word: the desktop's proxy puts rows of its own into
+      // the server's answer and passes on the records alone. Nothing is named the next time.
+      this.drop(key);
+      return held.syncIds.length ? null : answer;
+    }
     const { epoch, nextCursor } = answer;
     // Another account, or a restored workspace: nothing of the one before stays.
     for (const [k, page] of this.pages) if (page.epoch !== epoch) this.drop(k);

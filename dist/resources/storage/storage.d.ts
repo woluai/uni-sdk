@@ -6,9 +6,9 @@ import type { Namespace, NamespaceOptions } from "./types.js";
  *
  * `namespace()` opens the calling app's own (read-write) namespace; the
  * namespace id is derived from the client's `appId` (host-stamped per app).
- * `namespace("other-app")` opens another app's data and requires a grant
- * (`sdk.storage.grants.grant`). Local backends enforce grants here;
- * cloud backends let unified-api enforce and map `storage_not_granted`.
+ * `namespace("other-app")` opens another app's data and requires a grant: in the
+ * cloud the person's, which unified-api enforces (`storage_not_granted`), with a
+ * local backend one from `sdk.storage.grants`, enforced here.
  */
 export declare class Storage {
     #private;
@@ -20,7 +20,8 @@ export declare class Storage {
     /**
      * Grant CRUD for this app's storage namespace. Any marketplace app can
      * expose its collections to other apps or authenticated agents without
-     * baking domain types into the SDK.
+     * baking domain types into the SDK. For a local backend: unified-api has no
+     * such routes (404).
      */
     get grants(): NamespaceSharing;
     /** Open a namespace handle (defaults to the calling app's own namespace). */

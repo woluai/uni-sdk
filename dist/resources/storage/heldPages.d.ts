@@ -17,7 +17,7 @@ export type HeldAnswer = {
     syncIds: number[];
     records: HeldRecord[];
 }
-/** A server that does not know `held`. */
+/** A server that does not know `held`, or something in between that made its own answer. */
  | {
     epoch?: undefined;
     records: BackendRecord[];
@@ -32,7 +32,8 @@ export declare class HeldPages {
     ask(key: string): Held;
     /**
      * The page, from what `ask` gave (`held`), its answer and the rows here. Null when they do not
-     * make it whole (another answer came in between): then it has to be asked for without `held`.
+     * make it whole (another answer came in between, or it does not say which rows it left out):
+     * then it has to be asked for without `held`.
      */
     take(key: string, held: Held, answer: HeldAnswer): BackendPage | null;
     private hold;

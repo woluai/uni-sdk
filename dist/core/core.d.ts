@@ -139,6 +139,12 @@ export interface CoreOptions {
 export interface RequestOptions {
     method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
     body?: unknown;
+    /**
+     * Makes the JSON body for the token it goes out with, in place of `body`: for one
+     * that is only right for one account. Asked again when a retry sends another token.
+     * @internal
+     */
+    bodyFor?: (accessToken: string) => unknown;
     query?: Record<string, string | number | boolean | undefined>;
     signal?: AbortSignal;
     /**

@@ -15,7 +15,7 @@ interface Row {
 }
 interface Ask {
   collection: string;
-  query: { after?: string; limit?: number };
+  query: { after?: string; limit?: number; where?: { value: string }[] };
   held?: { epoch?: string; syncIds: number[] };
 }
 
@@ -30,6 +30,10 @@ function server() {
   const state = {
     token: "ann",
     old: false,
+    /** Something in between that passes on the rows of an answer and nothing else. */
+    bare: false,
+    /** This token is refused, once the server is asked. */
+    refused: null as string | null,
     asks: [] as Ask[],
     /** Records sent by each answer. */
     sent: [] as number[],
@@ -56,7 +60,15 @@ function server() {
     const ask = JSON.parse(text) as Ask;
     state.asks.push(ask);
     const token = new Headers(init?.headers).get("authorization")?.replace("Bearer ", "") ?? "";
-    const { rows, epoch } = space(token);
+    if (token === state.refused) {
+      const signIn = state.before;
+      state.before = undefined;
+      await signIn?.();
+      return new Response("{}", { status: 401 });
+    }
+    const { rows: all, epoch } = space(token);
+    const one = ask.query.where?.[0]?.value;
+    const rows = one === undefined ? all : all.filter((r) => r.id === one);
     const from = ask.query.after ? rows.findIndex((r) => r.id === ask.query.after) + 1 : 0;
     const page = rows.slice(from, from + 100);
     const next = rows.length > from + 100 ? { nextCursor: page[page.length - 1]?.id } : {};
@@ -71,11 +83,12 @@ function server() {
         : same
           ? { epoch, same: true, ...next }
           : { epoch, syncIds, records: fresh, ...next };
+    const between = "records" in answer ? { records: answer.records, ...next } : { records: [] };
     state.sent.push("records" in answer ? (answer.records?.length ?? 0) : 0);
     const now = state.before;
     state.before = undefined;
     await now?.();
-    return Response.json(answer);
+    return Response.json(state.bare ? between : answer);
   }) as unknown as typeof globalThis.fetch;
   const sdk = new UnifiedAI({
     apiUrl: "https://example.test",
@@ -158,6 +171,96 @@ describe("a big query that is repeated", () => {
     expect(await s.notes.query()).toEqual(s.has());
     expect(await s.notes.query()).toEqual(s.has());
     expect([s.sent, s.asks[1]?.held]).toEqual([[80, 80], { syncIds: [] }]);
+  });
+
+  test("another query starts with nothing held", async () => {
+    const s = filled();
+    await s.notes.query();
+    expect(await s.notes.query({ where: { id: id(3) } })).toEqual(s.has().slice(3, 4));
+    expect(s.asks[1]?.held).toEqual({ syncIds: [] });
+    await s.notes.query();
+    expect(s.sent).toEqual([80, 1, 0]);
+  });
+
+  test("holds nothing of before a restore, though the numbers are the same", async () => {
+    const s = filled();
+    await s.notes.query();
+    const space = s.space("ann");
+    space.rows = space.rows.map((r) => ({ ...r, metadata: { id: r.id, text: `then ${BIG}` } }));
+    space.epoch = "ann:2";
+    expect(await s.notes.query()).toEqual(s.has());
+    expect(await s.notes.query()).toEqual(s.has());
+    expect(s.sent).toEqual([80, 80, 0]);
+  });
+
+  test("is asked for whole when an answer does not say which rows it left out", async () => {
+    const s = filled();
+    await s.notes.query();
+    s.bare = true; // as the desktop's proxy does once a row is kept on the computer
+    s.put(id(2), "changed");
+    expect(await s.notes.query()).toEqual(s.has());
+    // From then on nothing is named, so one request is enough again.
+    expect(await s.notes.query()).toEqual(s.has());
+    expect(s.asks.map((a) => a.held?.syncIds.length)).toEqual([0, 80, undefined, 0]);
+  });
+});
+
+describe("a big query while the sign-in changes", () => {
+  function two() {
+    const s = filled();
+    for (let n = 0; n < 80; n++) s.put(id(n), `bob's ${n} ${BIG}`, "bob");
+    return s;
+  }
+
+  test("someone else signs in between a 401 and the retry", async () => {
+    const s = two();
+    await s.notes.query();
+    s.refused = "ann";
+    s.before = () => {
+      s.token = "bob";
+    };
+    expect(await s.notes.query()).toEqual(s.has("bob"));
+    expect(await s.notes.query()).toEqual(s.has("bob"));
+    expect(s.sent).toEqual([80, 80, 0]);
+  });
+
+  test("someone else signs in while an answer is on its way", async () => {
+    const s = two();
+    s.before = async () => {
+      s.token = "bob";
+      expect(await s.notes.query()).toEqual(s.has("bob"));
+    };
+    expect(await s.notes.query()).toEqual(s.has("ann"));
+    expect(await s.notes.query()).toEqual(s.has("bob"));
+  });
+
+  test("an answer that needs rows no longer held is asked for again, by whoever is signed in", async () => {
+    const s = two();
+    await s.notes.query();
+    s.before = async () => {
+      s.token = "bob";
+      await s.notes.query();
+    };
+    expect(await s.notes.query()).toEqual(s.has("bob"));
+  });
+
+  test("a new token of the same person still uses what is held", async () => {
+    const s = two();
+    await s.notes.query();
+    const { rows, last, epoch } = s.space("ann");
+    Object.assign(s.space("ann, later"), { rows, last, epoch });
+    s.token = "ann, later";
+    expect(await s.notes.query()).toEqual(s.has("ann"));
+    expect(s.sent).toEqual([80, 0]);
+  });
+
+  test("the person behind one and the same token changes", async () => {
+    const s = two();
+    await s.notes.query();
+    const bobs = s.has("bob");
+    Object.assign(s.space("ann"), s.space("bob"));
+    expect(await s.notes.query()).toEqual(bobs);
+    expect(s.sent).toEqual([80, 80]);
   });
 });
 

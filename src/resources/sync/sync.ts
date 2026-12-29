@@ -31,7 +31,7 @@ export class Sync {
    * Grant CRUD for this app's sync namespace. Grants are namespace-scoped
    * (not workspace-scoped): the owning app publishes access to its `ns`.
    * With `grantStore` injected (local UnifiedApp), CRUD stays in-process.
-   * Otherwise HTTP to unified-api / FakeSyncServer.
+   * Otherwise HTTP to FakeSyncServer; unified-api has no such routes (404).
    */
   get grants(): NamespaceSharing {
     if (!this.#sharing) {

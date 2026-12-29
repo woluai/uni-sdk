@@ -3638,8 +3638,10 @@ class HeldPages {
     return { epoch: page.epoch, syncIds: page.syncIds };
   }
   take(key, held, answer) {
-    if (answer.epoch === undefined)
-      return answer;
+    if (answer.epoch === undefined) {
+      this.drop(key);
+      return held.syncIds.length ? null : answer;
+    }
     const { epoch, nextCursor } = answer;
     for (const [k, page2] of this.pages)
       if (page2.epoch !== epoch)
@@ -5495,6 +5497,7 @@ class WorkspaceSync {
   pollIntervalMs;
   store = new Map;
   seenSyncId = new Map;
+  undos = new Set;
   collectionListeners = new Map;
   statusObs = new Observable({ state: "idle" });
   cursor = null;
@@ -5505,7 +5508,10 @@ class WorkspaceSync {
   syncInflight = null;
   loopPromise = null;
   saveTimer = null;
-  abort = new AbortController;
+  nap = new AbortController;
+  quietMs;
+  stirred = false;
+  refusedListeners = new Set;
   socketOpts;
   docs = new Set;
   constructor(client, workspaceId, backend = null, opts = {}, timing = defaultTiming) {
@@ -5514,6 +5520,7 @@ class WorkspaceSync {
     this.backend = backend;
     this.timing = timing;
     this.pollIntervalMs = Math.max(MIN_POLL_MS, opts.pollIntervalMs ?? DEFAULT_POLL_MS);
+    this.quietMs = this.pollIntervalMs;
     this.socketOpts = {
       ...opts.wsBaseUrl !== undefined ? { wsBaseUrl: opts.wsBaseUrl } : {},
       ...opts.webSocket !== undefined ? { webSocket: opts.webSocket } : {}
@@ -5526,7 +5533,10 @@ class WorkspaceSync {
   }
   async stop() {
     this.running = false;
-    this.abort.abort();
+    this.nap.abort();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.onVisibility);
+    }
     for (const d of [...this.docs])
       d.close();
     if (this.saveTimer) {
@@ -5599,6 +5609,7 @@ class WorkspaceSync {
       this.applyOpLocally(op);
       touched.add(cpkOf(ns, collection));
     }
+    this.undos.add(undo);
     this.notifyCollections(touched);
     try {
       const res = await this.client.request(this.path("/apply"), {
@@ -5615,13 +5626,25 @@ class WorkspaceSync {
         this.seenSyncId.set(pkOf(r.ns, r.collection, r.id), r.syncId);
       }
       this.scheduleSnapshotSave();
+      this.stir();
       return res.results;
     } catch (err) {
       for (const restore of undo.values())
         restore();
       this.notifyCollections(touched);
+      const status = err?.status ?? 0;
+      if (status >= 400 && status < 500)
+        emit(this.refusedListeners, { ops, error: err });
       throw err;
+    } finally {
+      this.undos.delete(undo);
     }
+  }
+  onRefused(listener) {
+    this.refusedListeners.add(listener);
+    return () => {
+      this.refusedListeners.delete(listener);
+    };
   }
   async doStart() {
     this.running = true;
@@ -5635,6 +5658,11 @@ class WorkspaceSync {
             this.applySnapshot(snap);
         }
       } catch {}
+    }
+    if (!this.running)
+      return;
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.onVisibility);
     }
     this.loopPromise = this.pollLoop();
   }
@@ -5655,14 +5683,50 @@ class WorkspaceSync {
         this.failures = 0;
         this.setStatus({ state: "live", lastSyncAt: this.timing.now() });
         backoff = this.pollIntervalMs;
-        await this.timing.sleep(wasOffline ? 0 : this.pollIntervalMs, this.abort.signal);
+        await this.rest(wasOffline ? 0 : this.nextQuiet());
       } else {
         const delay2 = backoff;
-        backoff = Math.min(backoff * 2, BACKOFF_CAP_MS);
-        await this.timing.sleep(delay2, this.abort.signal);
+        backoff = this.doubled(backoff);
+        await this.rest(delay2);
       }
     }
   }
+  doubled(ms) {
+    return Math.min(ms * 2, Math.max(BACKOFF_CAP_MS, this.pollIntervalMs));
+  }
+  nextQuiet() {
+    const ms = this.quietMs;
+    this.quietMs = this.doubled(ms);
+    return ms;
+  }
+  async rest(ms) {
+    const from = this.timing.now();
+    let wait = ms;
+    this.stirred = false;
+    do {
+      if (this.stirred)
+        wait = Math.min(wait, this.nextQuiet());
+      this.stirred = false;
+      const { signal } = this.nap = new AbortController;
+      if (pageHidden()) {
+        await new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      } else {
+        const left = from + wait - this.timing.now();
+        await this.timing.sleep(Math.min(wait, Math.max(0, left)), signal);
+      }
+    } while (this.running && (this.stirred || pageHidden()));
+  }
+  stir() {
+    this.quietMs = this.pollIntervalMs;
+    this.stirred = true;
+    this.nap.abort();
+  }
+  onVisibility = () => {
+    if (pageHidden())
+      return;
+    this.quietMs = this.pollIntervalMs;
+    this.nap.abort();
+  };
   recordFailure(err) {
     this.failures += 1;
     if (this.failures >= OFFLINE_AFTER_FAILURES) {
@@ -5738,12 +5802,15 @@ class WorkspaceSync {
     } while (res.hasMore);
   }
   ingest(records, touched) {
+    let changed = false;
     for (const rec of records) {
       const pk = pkOf(rec.ns, rec.collection, rec.id);
       const seen = this.seenSyncId.get(pk);
       if (seen !== undefined && seen >= rec.syncId)
         continue;
       this.seenSyncId.set(pk, rec.syncId);
+      for (const undo of this.undos)
+        undo.delete(pk);
       const cpk = cpkOf(rec.ns, rec.collection);
       if (rec.deleted) {
         if (this.removeRecord(rec.ns, rec.collection, rec.id))
@@ -5752,7 +5819,10 @@ class WorkspaceSync {
         this.setRecord(fromWire(rec));
         touched.add(cpk);
       }
+      changed = true;
     }
+    if (changed)
+      this.stir();
   }
   applyOpLocally(op) {
     if (op.delete) {
@@ -5841,6 +5911,8 @@ class WorkspaceSync {
   clearStore() {
     this.store.clear();
     this.seenSyncId.clear();
+    for (const undo of this.undos)
+      undo.clear();
   }
   notifyCollections(touched) {
     for (const cpk of touched)
@@ -6511,8 +6583,9 @@ class UnifiedAI extends Core {
     const form = isFormData(options.body) ? options.body : undefined;
     const isBinaryBody = options.body instanceof ArrayBuffer || options.body instanceof Uint8Array || typeof Blob !== "undefined" && options.body instanceof Blob;
     const upload = form ? await prepareUploadProgress(form, options.onUploadProgress) : undefined;
-    const bodyInit = encodeBody(options.body, form !== undefined || isBinaryBody);
+    const fixedBody = encodeBody(options.body, form !== undefined || isBinaryBody);
     const send = (accessToken) => {
+      const bodyInit = options.bodyFor ? encodeBody(options.bodyFor(accessToken), false) : fixedBody;
       upload?.beginAttempt();
       const headers = this.buildHeaders(accessToken, bodyInit !== undefined && !form && !isBinaryBody, options.headers);
       const wrapped = upload?.body();
@@ -6780,5 +6853,5 @@ export {
   createLocalSharingRuntime
 };
 
-//# debugId=BC92294A492B5B8864756E2164756E21
+//# debugId=97338BBBAEF7ADF164756E2164756E21
 //# sourceMappingURL=index.js.map

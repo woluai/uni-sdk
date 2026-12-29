@@ -312,9 +312,17 @@ includes your module-load time in production).
 
 ## Sharing a namespace (other apps + agents)
 
-Any marketplace app — planner, docs, yours — exposes its `sdk.storage` /
-`sdk.sync` namespace through **grants**, not a planner-specific SDK resource.
-Records stay opaque JSON; you own the collection schema.
+Any marketplace app — planner, docs, yours — can have its `sdk.storage` /
+`sdk.sync` namespace read by others through **grants**. Records stay opaque JSON;
+you own the collection schema.
+
+Against Wolu's servers **the person** decides, in Wolu, which app or agent may reach
+which namespace. Your code can't grant anything there: `sdk.storage.grants` and
+`sdk.sync.grants` fail with 404. Without a grant a call fails with
+`storage_not_granted`, so tell the person what to allow and why. That goes for
+`projects` (`sdk.projects`, `sdk.references`) and `files` (their uploads) too.
+
+In a host that keeps the data in its own process, and in tests, the app does it:
 
 ```ts
 const sdk = getSdk();
@@ -326,10 +334,8 @@ Consumers then `sdk.storage.namespace("your-app-id")` or read that `ns` from
 `WorkspaceSync`. In-process agents bind `storageTools(ns)` / `syncTools(ws, ns)`
 with **your** collection allowlist. See PROTOCOL.md §Namespace sharing.
 
-Local UnifiedApp/desktop injects a shared `grantStore` + `MemoryBackend` (or
-`createLocalSharingRuntime()` from `@unifiedai/sdk/testing`) so this works
-without production unified-api. Cloud Pro-gating (`plan_required`) stays in
-the contract; deploy comes later.
+Such a host injects a shared `grantStore` + `MemoryBackend` (or
+`createLocalSharingRuntime()` from `@unifiedai/sdk/testing`).
 
 ## Live documents and presence
 
@@ -353,15 +359,14 @@ binding.unbind();
 doc.close();
 ```
 
-Edits from other people arrive in under a second over the workspace's live
-socket; without one, the doc polls. Remote updates carry `REMOTE_ORIGIN`, so a
-`Y.UndoManager` that tracks only local origins undoes only your own edits.
+Edits from other people arrive in under a second over the document's live
+socket; without one, the doc reads every few seconds. Remote updates carry
+`REMOTE_ORIGIN`, so a `Y.UndoManager` that tracks only local origins undoes only
+your own edits.
 
-For a list-style app on records only, `sdk.sync.workspace(id, { live: true })`
-fetches changes as soon as anyone writes, instead of on the next 5 s poll.
-
-The socket opens with the first open document (or `live: true`) and closes 60 s
-after the page is hidden. See PROTOCOL.md §Sync documents / §Sync live socket.
+Each open document has its own socket. A hidden page neither renews it nor opens
+one, and catches up as soon as it is shown. Records have no socket: `sdk.sync`
+polls for them. See PROTOCOL.md §Sync documents / §Sync live socket.
 
 ## Standalone dev
 
