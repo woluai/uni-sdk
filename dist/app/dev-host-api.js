@@ -8205,10 +8205,9 @@ async function devToken() {
 var sdk = null;
 function getSdk() {
   if (!sdk) {
-    const devApiKey = env.VITE_DEV_API_KEY;
     sdk = new UnifiedAI({
       apiUrl: "",
-      token: devApiKey ? () => devApiKey : devToken,
+      token: devToken,
       appId: env.VITE_UNIFIED_APP_ID || "dev-app",
       fetch: (input, init) => fetch(input, { ...init, credentials: "include" })
     });
@@ -8417,5 +8416,5 @@ export {
   runAgent
 };
 
-//# debugId=3869A2630AD68D1564756E2164756E21
+//# debugId=869759B766B57DD164756E2164756E21
 //# sourceMappingURL=dev-host-api.js.map

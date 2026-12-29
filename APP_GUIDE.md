@@ -368,11 +368,11 @@ after the page is hidden. See PROTOCOL.md §Sync documents / §Sync live socket.
 `vite dev` runs your app outside the shell. The `unifiedApp()` plugin aliases
 `@unified/host-api` to the SDK's dev shim (`@unifiedai/sdk/app/dev-host-api`),
 which stands up a **real** `UnifiedAI` against relative `/api/v1/*` URLs —
-point a Vite dev proxy at unified-api and set, in `.env`:
-
-```
-VITE_DEV_API_KEY=uapi_...   # your dev API key
-```
+point a Vite dev proxy at unified-api. The first request sends you to the
+browser sign-in (OAuth with PKCE) and back to `<origin>/callback`. The authorize
+page defaults to `http://localhost:9000/oauth/authorize`
+(`VITE_OAUTH_AUTHORIZE_URL`) and the client id to `demo-app`
+(`VITE_OAUTH_CLIENT_ID`). The plugin proxies `/oauth` for the token exchange.
 
 (`VITE_UNIFIED_APP_ID` is injected by the plugin from its `appId` option.) In
 the shim, `registerActions` is a no-op, theme follows the OS preference, and

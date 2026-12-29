@@ -58,8 +58,8 @@ export interface CoreOptions {
    * puts the client in trusted-token mode and `appId` is not used for auth.
    * It still serves two mode-independent roles — namespacing the
    * app-scoped resources (`sdk.storage`, `sdk.fs`), and stamping
-   * `X-Unified-App` on every request so a shared `uapi_` testing key can
-   * still attribute `user_activity.app_name` per app. In OAuth mode with no
+   * `X-Unified-App` on every request (unified-api honors it only on a local
+   * gateway running with auth bypass). In OAuth mode with no
    * `appId`, the node client falls back to the UNIFIEDAI_CLIENT_ID environment
    * variable and throws `not_bootstrapped` with guidance when neither is
    * present.

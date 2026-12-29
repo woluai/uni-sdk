@@ -80,9 +80,8 @@ export interface GetUsageOptions {
   /**
    * Aggregation scope. `"app"` (default) returns usage for the calling token's
    * app only. `"account"` returns the user's total across all of their apps —
-   * honored only for first-party / own-credential callers (a direct trusted
-   * token or `uapi_` key); a third-party OAuth client always stays app-scoped
-   * regardless of this value.
+   * honored only for first-party callers (a direct trusted token); a
+   * third-party OAuth client always stays app-scoped regardless of this value.
    */
   scope?: "app" | "account";
 }

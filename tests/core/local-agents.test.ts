@@ -524,7 +524,7 @@ describe("runLocalAgent", () => {
 
 describe("relay listing", () => {
   test("authenticates with the configured client's own credential and base URL", async () => {
-    const client = new UnifiedAI({ apiUrl: "http://api.test", token: "uapi_dev" });
+    const client = new UnifiedAI({ apiUrl: "http://api.test", token: "test-token" });
     configureLocalAgents({ client });
     await listRelayHosts();
     const call = desktop.calls.find((c) => c.url.includes("/relay/hosts"));

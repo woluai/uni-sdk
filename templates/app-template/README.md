@@ -27,14 +27,16 @@ tests/                 contract + budget tests (bun:test; testkit is framework-a
 
 ```bash
 bun install
-cp .env.example .env 2>/dev/null; echo "VITE_DEV_API_KEY=uapi_..." >> .env  # your dev key
 bun run dev
 ```
 
 Standalone dev runs outside the shell: the `unifiedApp()` Vite plugin aliases
 `@unified/host-api` to the SDK's dev shim, which builds a real `UnifiedAI`
-against the `/api/v1` dev proxy (see `vite.config.ts`). `registerActions` is a
-no-op there — actions and search fan-out only exist inside the host.
+against the `/api/v1` dev proxy (see `vite.config.ts`). You sign in through the
+browser (OAuth with PKCE); the authorize page defaults to
+`http://localhost:9000/oauth/authorize` (`VITE_OAUTH_AUTHORIZE_URL`).
+`registerActions` is a no-op there —
+actions and search fan-out only exist inside the host.
 
 ## Build
 

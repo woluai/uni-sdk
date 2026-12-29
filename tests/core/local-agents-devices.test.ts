@@ -161,7 +161,7 @@ beforeEach(() => {
   _resetLocalAgentState();
   invalidateCursorModels();
   configureLocalAgents({
-    client: new UnifiedAI({ apiUrl: "http://api.test", token: "uapi_dev" }),
+    client: new UnifiedAI({ apiUrl: "http://api.test", token: "test-token" }),
     wsBaseUrl: "http://api.test/api/v1",
   });
 });
