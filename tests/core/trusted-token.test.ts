@@ -76,7 +76,7 @@ describe("browser UnifiedAI (trusted-token mode)", () => {
     const sdk = new UnifiedAI({
       apiUrl: "https://example.test",
       fetch: fakeFetch,
-      token: "uapi_test",
+      token: "test-token",
       appId: "notes",
     });
 
@@ -94,7 +94,7 @@ describe("browser UnifiedAI (trusted-token mode)", () => {
     const sdk = new UnifiedAI({
       apiUrl: "https://example.test",
       fetch: fakeFetch,
-      token: "uapi_test",
+      token: "test-token",
     });
 
     await sdk.usage.get();

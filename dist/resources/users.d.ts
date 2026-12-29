@@ -9,7 +9,7 @@ export interface MeUser {
     readonly account_type: number;
 }
 export interface MeClient {
-    /** OAuth client id, or `null` when the caller authenticated with a non-OAuth credential (e.g. a `uapi_` key). */
+    /** OAuth client id, or `null` when the caller authenticated with a non-OAuth credential (e.g. an app token). */
     readonly id: string | null;
     readonly app_name: string;
 }
@@ -40,8 +40,8 @@ export declare class Users {
     constructor(client: Core);
     /**
      * Resolve the authenticated user's profile from the gateway. Works with any
-     * accepted credential type (OAuth access token, app token, or `uapi_` key) —
-     * the response's `client` describes which app/credential made the call.
+     * accepted credential type (OAuth access token or app token) — the
+     * response's `client` describes which app/credential made the call.
      * `email` may be `null` when the provider didn't supply one.
      */
     me(options?: GetMeOptions): Promise<MeResponse>;

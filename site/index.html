@@ -706,7 +706,7 @@
             </div>
             <div class="row">
               <dt>Auth</dt>
-              <dd>The <code>token</code> option is the whole switch. There is <strong>no <code>apiKey</code> option</strong> &mdash; a <code>uapi_</code> key is just a bearer token.</dd>
+              <dd>The <code>token</code> option is the whole switch. There is <strong>no <code>apiKey</code> option</strong> &mdash; pass a bearer token, such as a host-provided app token.</dd>
             </div>
           </dl>
         </div>
@@ -922,7 +922,7 @@ console.log(stream.usage?.tokens_per_second);</code></pre>
         <h2>Auth</h2>
         <p>
           There are exactly <strong>two modes</strong>, and the <code>token</code> option decides which one you
-          get. Everything else &mdash; API keys, OAuth tokens, host-supplied bearers &mdash; is a variation on
+          get. Everything else &mdash; app tokens, OAuth tokens, host-supplied bearers &mdash; is a variation on
           these two.
         </p>
 
@@ -934,7 +934,7 @@ console.log(stream.usage?.tokens_per_second);</code></pre>
                 <td><strong>Trusted-token</strong></td>
                 <td>Set <code>token</code></td>
                 <td>Both entries</td>
-                <td>Hosts that already have a bearer: web/desktop shells, servers, <code>uapi_</code> keys</td>
+                <td>Hosts that already have a bearer: web/desktop shells, servers</td>
               </tr>
               <tr>
                 <td><strong>OAuth (PKCE)</strong></td>
@@ -951,8 +951,8 @@ console.log(stream.usage?.tokens_per_second);</code></pre>
           <p>
             <code>UnifiedAIOptions</code> has no <code>apiKey</code> and no <code>baseURL</code>. Passing
             either in an object literal is a <strong>compile error</strong> (TypeScript&rsquo;s excess-property
-            check), not a silent misconfiguration. A <code>uapi_</code> API key is simply a bearer credential
-            &mdash; pass it as <code>token</code>.
+            check), not a silent misconfiguration. Pass a bearer token, such as a host-provided app token
+            or an OAuth access token, as <code>token</code>.
           </p>
         </div>
 
@@ -1335,8 +1335,7 @@ if (view.daily.isMetered && view.daily.isNearLimit) {
               <p>
                 A third-party OAuth client stays app-scoped regardless &mdash; you get a normal
                 <code>200</code> with smaller numbers, <em>not</em> an error. Only present an account-scoped
-                read as authoritative when the client holds a first-party trusted token or a
-                <code>uapi_</code> key. Guard on <code>isMetered</code>: <code>limitLabel</code> and
+                read as authoritative when the client holds a first-party trusted token. Guard on <code>isMetered</code>: <code>limitLabel</code> and
                 <code>percent</code> are <code>null</code> on uncapped plans.
               </p>
             </div>

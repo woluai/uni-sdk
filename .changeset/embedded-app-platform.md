@@ -20,8 +20,7 @@ entries, docs, and a starter template:
   validator) and `benchmark`/`formatBench`, framework-agnostic so they run
   under bun:test and vitest alike.
 - **`@unifiedai/sdk/app/dev-host-api`** — the standalone-dev shim for the
-  `@unified/host-api` bridge (env: `VITE_DEV_API_KEY`,
-  `VITE_UNIFIED_APP_ID`).
+  `@unified/host-api` bridge (browser sign-in; env: `VITE_UNIFIED_APP_ID`).
 - **`@unifiedai/sdk/app/vite`** — `unifiedApp({ appId })`, the Vite plugin
   that externalizes `@unified/host-api` to `/host-api.js` in build and
   aliases it to the dev shim in serve.

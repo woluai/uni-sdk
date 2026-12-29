@@ -9,10 +9,9 @@
 // app exercises a REAL uni-sdk instance against unified-api through the app's
 // dev proxy, not a mock:
 //  - `getSdk()` builds a `UnifiedAI` with relative URLs (`/api/v1/*`),
-//    authenticated by the dev `uapi_` key from VITE_DEV_API_KEY when set, else
-//    by an OAuth PKCE sign-in (see `devToken`). The app id comes
-//    from VITE_UNIFIED_APP_ID, which the `unifiedApp` plugin defines from its
-//    `appId` option.
+//    authenticated by an OAuth PKCE sign-in (see `devToken`). The app id
+//    comes from VITE_UNIFIED_APP_ID, which the `unifiedApp` plugin defines
+//    from its `appId` option.
 //  - Theme resolves from the OS preference (there is no host shell setting
 //    <html data-theme> — though data-theme is still honored if a dev tool sets
 //    it).
@@ -62,7 +61,7 @@ const env: Record<string, string | undefined> =
 
 // ── Standalone-dev sign-in (OAuth PKCE, full-page redirect) ────────────────
 //
-// Without VITE_DEV_API_KEY the shim signs the user in like a marketplace app:
+// The shim signs the user in like a marketplace app:
 // redirect to the web client's authorize page, come back to `<origin>/callback`,
 // exchange the code at unified-api's `/oauth/token`. The app's dev proxy must
 // forward `/oauth` to unified-api (that endpoint is root-mounted, not under
@@ -171,12 +170,11 @@ let sdk: UnifiedAI | null = null;
 
 export function getSdk(): UnifiedAI {
   if (!sdk) {
-    const devApiKey = env.VITE_DEV_API_KEY;
     sdk = new UnifiedAI({
       // Empty apiUrl keeps requests relative (`/api/v1/*`) so the Vite dev
       // proxy routes them to unified-api.
       apiUrl: "",
-      token: devApiKey ? () => devApiKey : devToken,
+      token: devToken,
       appId: env.VITE_UNIFIED_APP_ID || "dev-app",
       fetch: ((input, init) => fetch(input, { ...init, credentials: "include" })) as typeof fetch,
     });

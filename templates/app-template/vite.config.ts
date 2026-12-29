@@ -6,7 +6,7 @@ import vue from "@vitejs/plugin-vue";
 //  - build: externalized and rewritten to /host-api.js (the host serves the
 //    real bridge onto window.__UNIFIED_HOST__);
 //  - serve (standalone dev): aliased to the SDK's dev shim, which stands up a
-//    real UnifiedAI against the dev proxy below (set VITE_DEV_API_KEY in .env).
+//    real UnifiedAI against the dev proxy below (you sign in in the browser).
 //
 // Lib mode emits the two entries the manifest names, side by side:
 //  - app.js    — the mounted UI (manifest `module`)

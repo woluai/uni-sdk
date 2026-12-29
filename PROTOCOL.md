@@ -30,7 +30,7 @@ All token endpoints return and all SDKs persist the same JSON object:
 
 `GET /api/v1/me` resolves the authenticated user's profile from the gateway.
 Accepts any credential type unified-api honors on the Authorization header —
-an OAuth access token, an app token, or a `uapi_` key — so any SDK caller can
+an OAuth access token or an app token — so any SDK caller can
 hit it without first knowing which kind of token it holds.
 
 ```json
@@ -52,7 +52,7 @@ hit it without first knowing which kind of token it holds.
 ```
 
 `client.id` is the OAuth `client_id` for an OAuth-authenticated call, and
-`null` for non-OAuth credentials (app token, `uapi_` key). `user.email` is
+`null` for non-OAuth credentials (e.g. an app token). `user.email` is
 `null` when the identity provider didn't supply one.
 
 `GET /api/v1/users/:id` resolves any user id to their public display info —
@@ -116,21 +116,17 @@ truncating or round-tripping to the gateway's `400`.
 |---|---|
 | Internal app-token JWT | JWT `app` claim |
 | OAuth access token | `sessions.client_id` |
-| `uapi_` API key | `api_keys.app_name`, unless overridden below |
 
-A `uapi_` key is pinned to one `app_name` at create time, which collapses
-attribution when one testing key is shared across apps. SDKs that know
-their `appId` MUST send it as:
+SDKs that know their `appId` MUST send it as:
 
 ```
 X-Unified-App: <slug>
 ```
 
 `<slug>` matches `^[a-z0-9][a-z0-9-]{0,63}$` (same as `/auth/app-token`).
-unified-api honors the header **only** on own-credential `uapi_` keys (and
-auth bypass). Internal JWTs and OAuth tokens ignore it — a client cannot
-relabel a server-issued app identity. Malformed values are ignored and the
-key's stored `app_name` is kept.
+unified-api honors the header **only** on a local gateway running with auth
+bypass. Internal JWTs and OAuth tokens ignore it — a client cannot relabel a
+server-issued app identity. Malformed values are ignored.
 
 The TypeScript SDK sends this header automatically when `appId` is set on
 the client (`new UnifiedAI({ token, appId })`).
@@ -413,8 +409,8 @@ is a **contract, not a place** — it has two hostings that MUST expose identica
 routes, shapes, and policy order:
 
 - **Cloud hosting** — unified-api under `UNIFIEDAI_API_URL` at `/api/v1/*`,
-  authenticated by any credential unified-api accepts (`uapi_` key, internal
-  ES256 JWT, or OAuth access token). The caller's app identity is the resolved
+  authenticated by any credential unified-api accepts (internal ES256 JWT or
+  OAuth access token). The caller's app identity is the resolved
   `oauth_clients.id` for OAuth callers; first-party callers have none.
 - **Local hosting** — a loopback listener in the running desktop app serving the
   SAME routes from the data already on the machine (local memory ledger,
@@ -969,7 +965,7 @@ those grants through the same SDK methods.
   request. A client constructed with `callerKind: "agent"` also sends
   `x-unified-caller: agent`. The server MUST re-derive caller class from the
   credential (OAuth client, MCP, …) and MUST ignore a spoofed header.
-- An **unscoped** caller (no `appId`, first-party host / `uapi_` key) is not
+- An **unscoped** caller (no `appId`, first-party host) is not
   grant-filtered — it sees every namespace. Marketplace apps always have an
   `appId`.
 
