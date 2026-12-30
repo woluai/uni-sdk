@@ -156,49 +156,6 @@ async function postTokenGrant(args) {
   return parsed;
 }
 
-// src/resources/_internal/poll.ts
-function defaultAbortError() {
-  const err = new Error("Aborted");
-  err.name = "AbortError";
-  return err;
-}
-function sleep(ms, signal, abortError) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject((abortError ?? defaultAbortError)());
-      return;
-    }
-    if (ms <= 0)
-      return resolve();
-    const t = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(t);
-      reject((abortError ?? defaultAbortError)());
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-async function pollUntil(opts) {
-  const deadline = Date.now() + opts.timeoutMs;
-  let last;
-  for (;; ) {
-    if (opts.signal?.aborted)
-      throw (opts.abortError ?? defaultAbortError)();
-    if (opts.eagerDeadline && Date.now() >= deadline)
-      return opts.onTimeout(last);
-    last = await opts.poll();
-    if (opts.isDone(last))
-      return last;
-    const remaining = deadline - Date.now();
-    if (opts.eagerDeadline ? remaining <= 0 : remaining < 0)
-      return opts.onTimeout(last);
-    await sleep(opts.eagerDeadline ? Math.min(opts.intervalMs, remaining) : opts.intervalMs, opts.signal, opts.abortError);
-  }
-}
-
 // src/resources/actions.ts
 class Actions {
   client;
@@ -231,96 +188,6 @@ class Actions {
       method: "GET"
     });
     return res.apps;
-  }
-  async register(actions) {
-    const res = await this.client.request("/api/v1/registry/actions", {
-      method: "POST",
-      body: { actions }
-    });
-    return res.actions;
-  }
-  async list(appId) {
-    const res = await this.client.request("/api/v1/registry/actions", appId ? { method: "GET", query: { appId } } : { method: "GET" });
-    return res.actions;
-  }
-  invoke(appId, actionId, args) {
-    const body = { appId, actionId };
-    if (args !== undefined)
-      body.args = args;
-    return this.client.request("/api/v1/registry/invocations", {
-      method: "POST",
-      body
-    });
-  }
-  result(id) {
-    return this.client.request(`/api/v1/registry/invocations/${encodeURIComponent(id)}`, { method: "GET" });
-  }
-  async awaitResult(id, options = {}) {
-    return pollUntil({
-      timeoutMs: options.timeoutMs ?? 30000,
-      intervalMs: options.intervalMs ?? 400,
-      poll: () => this.result(id),
-      isDone: (r) => r.status === "done",
-      onTimeout: (last) => last
-    });
-  }
-  setWebhook(url) {
-    return this.client.request("/api/v1/registry/webhook", {
-      method: "POST",
-      body: { url }
-    });
-  }
-  async pull() {
-    const res = await this.client.request("/api/v1/registry/invocations/pending", { method: "GET" });
-    return res.invocations;
-  }
-  respond(id, payload) {
-    return this.client.request(`/api/v1/registry/invocations/${encodeURIComponent(id)}/respond`, { method: "POST", body: payload });
-  }
-  serve(handlers, options = {}) {
-    const intervalMs = options.intervalMs ?? 500;
-    let stopped = false;
-    const runJob = async (job) => {
-      try {
-        const handler = handlers[job.actionId];
-        if (!handler) {
-          await this.respond(job.id, { error: { code: "unknown_action", message: job.actionId } });
-          return;
-        }
-        try {
-          const result = await handler(job.args);
-          await this.respond(job.id, { result });
-        } catch (err) {
-          await this.respond(job.id, {
-            error: {
-              code: "handler_error",
-              message: err instanceof Error ? err.message : "handler failed"
-            }
-          });
-        }
-      } catch {}
-    };
-    const loop = async () => {
-      let backoff = intervalMs;
-      while (!stopped) {
-        try {
-          const jobs = await this.pull();
-          for (const job of jobs) {
-            if (stopped)
-              return;
-            await runJob(job);
-          }
-          backoff = intervalMs;
-        } catch {
-          backoff = Math.min(backoff * 2, 30000);
-        }
-        await new Promise((res) => setTimeout(res, backoff));
-      }
-    };
-    loop();
-    return () => {
-      stopped = true;
-    };
   }
 }
 
@@ -474,6 +341,15 @@ class ForbiddenError extends UnifiedAIError {
   }
 }
 
+class AccessNeededError extends ForbiddenError {
+  scope;
+  constructor(message, status, body, headers) {
+    super(message, status, body, headers, "access_needed");
+    this.name = "AccessNeededError";
+    this.scope = fields(body).scope;
+  }
+}
+
 class NotFoundError extends UnifiedAIError {
   constructor(message, status, body, headers) {
     super("not_found", message, status, body, headers);
@@ -585,6 +461,9 @@ function buildHttpError(message, status, body, headers) {
   }
   if (isPlanRequiredBody(body)) {
     return new PlanRequiredError(message, status, body, headers);
+  }
+  if (status === 403 && code === "access_needed" && typeof fields(body).scope === "string") {
+    return new AccessNeededError(message, status, body, headers);
   }
   if (typeof code === "string" && NOT_GRANTED_CODES.has(code)) {
     return new ForbiddenError(message, status, body, headers, code);
@@ -1379,114 +1258,24 @@ function fsTools(ns) {
     }))
   ];
 }
-// src/resources/_internal/encode.ts
-function encodeContent(content) {
-  if (typeof content === "string") {
-    return { b64: bytesToBase64(new TextEncoder().encode(content)), encoding: "utf8" };
-  }
-  if (content instanceof Uint8Array)
-    return { b64: bytesToBase64(content), encoding: "binary" };
-  return { b64: bytesToBase64(new Uint8Array(content)), encoding: "arraybuffer" };
-}
-function encodeSnapshot(snapshot) {
-  const { b64, encoding } = encodeContent(snapshot.content);
-  return {
-    snapshotB64: b64,
-    snapshotEncoding: encoding,
-    ...snapshot.preview !== undefined ? { snapshotPreview: snapshot.preview } : {}
-  };
-}
-
-// src/resources/artifacts.ts
-function encodePreview(p) {
-  return {
-    previewB64: encodeContent(p.content).b64,
-    ...p.mime !== undefined ? { previewMime: p.mime } : {}
-  };
-}
-async function nullIfNotFound(work) {
-  try {
-    return await work();
-  } catch (err) {
-    if (err instanceof NotFoundError)
-      return null;
-    throw err;
-  }
-}
-
-class Artifacts {
+// src/resources/appAccess.ts
+class AppAccess {
   client;
   constructor(client) {
     this.client = client;
   }
-  create(input) {
-    const body = {
-      kind: input.kind,
-      title: input.title,
-      content: input.content,
-      text: input.text
-    };
-    if (input.projectId !== undefined)
-      body.projectId = input.projectId;
-    if (input.preview)
-      Object.assign(body, encodePreview(input.preview));
-    return this.client.request("/api/v1/artifacts", { method: "POST", body });
+  list() {
+    return this.client.request("/api/v1/app-access");
   }
-  async list(options = {}) {
-    const req = { method: "GET" };
-    const query = {};
-    if (options.projectId)
-      query.projectId = options.projectId;
-    if (options.kind)
-      query.kind = options.kind;
-    if (Object.keys(query).length)
-      req.query = query;
-    const { artifacts } = await this.client.request("/api/v1/artifacts", withSignal(req, options.signal));
-    return artifacts;
-  }
-  get(id) {
-    return this.client.request(`/api/v1/artifacts/${encodeURIComponent(id)}`, { method: "GET" });
-  }
-  addVersion(id, input) {
-    const body = { content: input.content, text: input.text };
-    if (input.preview)
-      Object.assign(body, encodePreview(input.preview));
-    return this.client.request(`/api/v1/artifacts/${encodeURIComponent(id)}/versions`, { method: "POST", body });
-  }
-  async getVersion(id, version) {
-    return nullIfNotFound(async () => {
-      const res = await this.client.request(`/api/v1/artifacts/${encodeURIComponent(id)}/versions/${version}`, { method: "GET" });
-      return res.version;
+  approve(app, scopes, options = {}) {
+    return this.client.request(`/api/v1/app-access/${encodeURIComponent(app)}`, {
+      method: "PUT",
+      body: { scopes, ...options }
     });
   }
-  async previewUrl(id, version) {
-    return nullIfNotFound(() => {
-      const req = { method: "GET" };
-      if (version !== undefined)
-        req.query = { v: String(version) };
-      return this.client.request(`/api/v1/artifacts/${encodeURIComponent(id)}/preview`, req);
-    });
-  }
-  async resolveRef(ref) {
-    const m = /^artifact:\/\/([^@/]+)(?:@(\d+))?$/.exec(ref.trim());
-    if (!m || !m[1])
-      return null;
-    let id;
-    try {
-      id = decodeURIComponent(m[1]);
-    } catch {
-      return null;
-    }
-    return nullIfNotFound(async () => {
-      if (m[2]) {
-        const version = await this.getVersion(id, Number(m[2]));
-        if (!version)
-          return null;
-        const { artifact: artifact2 } = await this.get(id);
-        return { artifact: artifact2, version };
-      }
-      const { artifact, latest } = await this.get(id);
-      return latest ? { artifact, version: latest } : null;
+  async turnOff(app) {
+    await this.client.request(`/api/v1/app-access/${encodeURIComponent(app)}`, {
+      method: "DELETE"
     });
   }
 }
@@ -1592,6 +1381,49 @@ function safeEmit(listener, loaded, total) {
       percent: total > 0 ? Math.floor(loaded / total * 100) : 0
     });
   } catch {}
+}
+
+// src/resources/_internal/poll.ts
+function defaultAbortError() {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+function sleep(ms, signal, abortError) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject((abortError ?? defaultAbortError)());
+      return;
+    }
+    if (ms <= 0)
+      return resolve();
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject((abortError ?? defaultAbortError)());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+async function pollUntil(opts) {
+  const deadline = Date.now() + opts.timeoutMs;
+  let last;
+  for (;; ) {
+    if (opts.signal?.aborted)
+      throw (opts.abortError ?? defaultAbortError)();
+    if (opts.eagerDeadline && Date.now() >= deadline)
+      return opts.onTimeout(last);
+    last = await opts.poll();
+    if (opts.isDone(last))
+      return last;
+    const remaining = deadline - Date.now();
+    if (opts.eagerDeadline ? remaining <= 0 : remaining < 0)
+      return opts.onTimeout(last);
+    await sleep(opts.eagerDeadline ? Math.min(opts.intervalMs, remaining) : opts.intervalMs, opts.signal, opts.abortError);
+  }
 }
 
 // src/resources/_internal/chunkedUpload.ts
@@ -2525,46 +2357,102 @@ class Images {
   }
 }
 
-// src/resources/memory.ts
-class Memory {
+// src/resources/items.ts
+var itemPath = (ref, tail = "") => `/api/v1/items/${[ref.workspaceId, ref.app, ref.type, ref.id].map(encodeURIComponent).join("/")}${tail}`;
+
+class ItemAccess {
   client;
   constructor(client) {
     this.client = client;
   }
-  async append(events, projectId) {
-    const body = { events };
-    if (projectId !== undefined)
-      body.projectId = projectId;
-    const res = await this.client.request("/api/v1/memory/events", {
-      method: "POST",
-      body
-    });
-    return res.events;
+  async list(ref) {
+    const res = await this.client.request(itemPath(ref, "/access"));
+    return res.people;
   }
-  sync(options = {}) {
-    const req = { method: "GET" };
-    const query = {};
-    if (options.since !== undefined)
-      query.since = String(options.since);
-    if (options.projectId)
-      query.projectId = options.projectId;
-    if (Object.keys(query).length)
-      req.query = query;
-    return this.client.request("/api/v1/memory/events", withSignal(req, options.signal));
+  search(ref, q) {
+    return this.client.request(itemPath(ref, "/access/people"), { query: { q } });
   }
-  async query(query, options = {}) {
-    const body = { query };
-    if (options.k !== undefined)
-      body.k = options.k;
-    if (options.projectId)
-      body.projectId = options.projectId;
-    if (options.hybrid)
-      body.hybrid = true;
-    const res = await this.client.request("/api/v1/memory/query", {
-      method: "POST",
-      body
+  async set(ref, userId, role) {
+    await this.client.request(itemPath(ref, `/access/${encodeURIComponent(userId)}`), {
+      method: "PUT",
+      body: { role }
     });
-    return res.results;
+  }
+  async remove(ref, userId) {
+    await this.client.request(itemPath(ref, `/access/${encodeURIComponent(userId)}`), {
+      method: "DELETE"
+    });
+  }
+}
+
+class Items {
+  client;
+  access;
+  constructor(client) {
+    this.client = client;
+    this.access = new ItemAccess(client);
+  }
+  list(params = {}) {
+    return this.client.request("/api/v1/items", {
+      query: params
+    });
+  }
+  get(ref) {
+    return this.client.request(itemPath(ref));
+  }
+  text(ref) {
+    return this.client.request(itemPath(ref, "/text"));
+  }
+  async rename(ref, title) {
+    await this.client.request(itemPath(ref), { method: "PATCH", body: { title } });
+  }
+  async remove(ref) {
+    await this.client.request(itemPath(ref), { method: "DELETE" });
+  }
+  async edit(ref, edits, options = {}) {
+    await this.client.request(itemPath(ref, "/edits"), {
+      method: "POST",
+      body: { edits, ...options }
+    });
+  }
+  async thumb(ref) {
+    return this.blob(itemPath(ref, "/thumb"));
+  }
+  async addPicture(ref, picture) {
+    const res = await this.client.request(itemPath(ref, "/pictures"), {
+      method: "POST",
+      body: picture,
+      ...picture instanceof Uint8Array || !picture.type ? {} : { contentType: picture.type }
+    });
+    return res.picture;
+  }
+  async picture(ref, picture) {
+    return this.blob(itemPath(ref, `/pictures/${encodeURIComponent(picture)}`));
+  }
+  async blob(path) {
+    const { bytes, contentType } = await this.client.requestBinary(path, {
+      acceptedContentTypes: ["image/"]
+    });
+    return new Blob([bytes], { type: contentType });
+  }
+}
+
+// src/resources/memories.ts
+class Memories {
+  client;
+  constructor(client) {
+    this.client = client;
+  }
+  async search(query, options = {}) {
+    const res = await this.client.request("/api/v1/memories/search", {
+      method: "POST",
+      body: { query, ...options },
+      idempotent: true
+    });
+    return res.memories;
+  }
+  suggest(input) {
+    return this.client.request("/api/v1/memories/suggest", { method: "POST", body: input });
   }
 }
 
@@ -2717,6 +2605,24 @@ class Models {
   }
 }
 
+// src/resources/_internal/encode.ts
+function encodeContent(content) {
+  if (typeof content === "string") {
+    return { b64: bytesToBase64(new TextEncoder().encode(content)), encoding: "utf8" };
+  }
+  if (content instanceof Uint8Array)
+    return { b64: bytesToBase64(content), encoding: "binary" };
+  return { b64: bytesToBase64(new Uint8Array(content)), encoding: "arraybuffer" };
+}
+function encodeSnapshot(snapshot) {
+  const { b64, encoding } = encodeContent(snapshot.content);
+  return {
+    snapshotB64: b64,
+    snapshotEncoding: encoding,
+    ...snapshot.preview !== undefined ? { snapshotPreview: snapshot.preview } : {}
+  };
+}
+
 // src/resources/projects.ts
 function projectPath(id) {
   return `/api/v1/projects/${encodeURIComponent(id)}`;
@@ -2769,6 +2675,19 @@ class Projects {
     return links;
   }
   addLink(projectId, input) {
+    const path = `${projectPath(projectId)}/links`;
+    if (input.item) {
+      const { app, type, id, workspaceId } = input.item;
+      const { label, role } = input;
+      return this.client.request(path, {
+        method: "POST",
+        body: {
+          item: { app, type, id, workspaceId },
+          ...label !== undefined && { label },
+          ...role !== undefined && { role }
+        }
+      });
+    }
     const body = {
       targetApp: input.targetApp,
       targetKind: input.targetKind,
@@ -2789,10 +2708,7 @@ class Projects {
     }
     if (input.snapshot)
       Object.assign(body, encodeSnapshot(input.snapshot));
-    return this.client.request(`${projectPath(projectId)}/links`, {
-      method: "POST",
-      body
-    });
+    return this.client.request(path, { method: "POST", body });
   }
   async removeLink(projectId, linkId) {
     const { deleted } = await this.client.request(`${projectPath(projectId)}/links/${encodeURIComponent(linkId)}`, { method: "DELETE" });
@@ -3012,83 +2928,6 @@ function granteeMatches(grantee, caller) {
 }
 function notGrantedError(subsystem, ns) {
   return subsystemError(`${subsystem}_not_granted`, `no grant to access namespace "${ns}"`);
-}
-
-// src/resources/_kv/grants.ts
-class NamespaceSharing {
-  opts;
-  constructor(opts) {
-    this.opts = opts;
-  }
-  caller() {
-    return { appId: this.opts.ownNs(), kind: this.opts.client.callerKind };
-  }
-  own() {
-    const ns = this.opts.ownNs().trim();
-    if (!ns) {
-      throw new UnifiedError("invalid_input", `cannot manage ${this.opts.resource} grants without an appId`);
-    }
-    return ns;
-  }
-  resolveNs(ns) {
-    const trimmed = ns?.trim();
-    return trimmed || this.own();
-  }
-  async list(opts = {}) {
-    const ns = this.resolveNs(opts.ns);
-    this.assertOwner(ns);
-    if (this.opts.local)
-      return this.opts.local.list(ns);
-    const res = await this.opts.client.request(this.collectionPath(), {
-      method: "GET",
-      query: { ns }
-    });
-    return res.grants;
-  }
-  async grant(input) {
-    const ns = this.resolveNs(input.ns);
-    this.assertOwner(ns);
-    const mode = input.mode ?? "read";
-    if (this.opts.local)
-      return this.opts.local.upsert(ns, input.grantee, mode);
-    return this.opts.client.request(this.collectionPath(), {
-      method: "POST",
-      body: { ns, grantee: input.grantee, mode }
-    });
-  }
-  async revoke(id) {
-    if (!id.trim())
-      throw new UnifiedError("invalid_input", "grant id is required");
-    if (this.opts.local) {
-      const g = this.opts.local.get(id);
-      if (g)
-        this.assertOwner(g.ns);
-      return this.opts.local.delete(id);
-    }
-    const res = await this.opts.client.request(this.itemPath(id), {
-      method: "DELETE"
-    });
-    return res.revoked;
-  }
-  assertLocalAccess(targetNs, mode) {
-    const local = this.opts.local;
-    if (!local)
-      return;
-    if (namespaceAccess(local, this.caller(), targetNs, mode))
-      return;
-    throw notGrantedError(this.opts.resource, targetNs);
-  }
-  assertOwner(ns) {
-    if (ns !== this.own()) {
-      throw new UnifiedError("invalid_input", `only the owning app can manage grants for namespace "${ns}"`);
-    }
-  }
-  collectionPath() {
-    return `/api/v1/${this.opts.resource}/grants`;
-  }
-  itemPath(id) {
-    return `${this.collectionPath()}/${encodeURIComponent(id)}`;
-  }
 }
 
 // src/resources/storage/errors.ts
@@ -3713,17 +3552,17 @@ class CollectionImpl {
   name;
   schema;
   mode;
-  sharing;
+  assertAccess;
   blobField;
   versioned;
   ensurePromise = null;
-  constructor(backend, ns, name, schema, mode, sharing) {
+  constructor(backend, ns, name, schema, mode, assertAccess) {
     this.backend = backend;
     this.ns = ns;
     this.name = name;
     this.schema = schema;
     this.mode = mode;
-    this.sharing = sharing;
+    this.assertAccess = assertAccess;
     this.blobField = schema.blob;
     this.versioned = schema.versioned === true;
   }
@@ -3731,11 +3570,11 @@ class CollectionImpl {
     return requireAvailableBackend(this.backend, "storage");
   }
   assertReadable() {
-    this.sharing.assertLocalAccess(this.ns, "read");
+    this.assertAccess(this.ns, "read");
   }
   assertWritable() {
     assertWritableNamespace(this.mode, this.ns, "storage");
-    this.sharing.assertLocalAccess(this.ns, "readwrite");
+    this.assertAccess(this.ns, "readwrite");
   }
   ensure(backend) {
     if (!this.ensurePromise) {
@@ -3953,22 +3792,21 @@ class NamespaceImpl {
   backend;
   id;
   mode;
-  sharing;
-  constructor(backend, id, mode, sharing) {
+  assertAccess;
+  constructor(backend, id, mode, assertAccess) {
     this.backend = backend;
     this.id = id;
     this.mode = mode;
-    this.sharing = sharing;
+    this.assertAccess = assertAccess;
   }
   collection(name, schema) {
-    return new CollectionImpl(this.backend, this.id, name, schema, this.mode, this.sharing);
+    return new CollectionImpl(this.backend, this.id, name, schema, this.mode, this.assertAccess);
   }
 }
 
 class Storage {
   client;
   resolver;
-  #sharing;
   constructor(client) {
     this.client = client;
     this.resolver = new BackendResolver(() => client.storageBackend, () => client.serverCapable, () => new CloudStorageBackend(client));
@@ -3976,54 +3814,20 @@ class Storage {
   available() {
     return this.resolver.available();
   }
-  get grants() {
-    this.#sharing ??= new NamespaceSharing({
-      resource: "storage",
-      client: this.client,
-      local: this.localGrantStore(),
-      ownNs: () => this.client.appId
-    });
-    return this.#sharing;
-  }
   namespace(appId, opts = {}) {
     const { id, mode } = deriveNamespace(this.client.appId, appId, opts.mode);
-    const sharing = this.grants;
-    sharing.assertLocalAccess(id, mode);
-    return new NamespaceImpl(this.resolver.resolve(), id, mode, sharing);
+    this.assertAccess(id, mode);
+    return new NamespaceImpl(this.resolver.resolve(), id, mode, this.assertAccess);
   }
-  localGrantStore() {
-    if (this.client.grantStore)
-      return this.client.grantStore;
+  assertAccess = (ns, mode) => {
     const backend = this.client.storageBackend;
-    return backend instanceof MemoryBackend ? backend.grants : null;
-  }
+    if (!(backend instanceof MemoryBackend))
+      return;
+    const caller = { appId: this.client.appId, kind: this.client.callerKind };
+    if (!namespaceAccess(backend.grants, caller, ns, mode))
+      throw notGrantedError("storage", ns);
+  };
 }
-// src/core/_internal/observable.ts
-class Observable {
-  listeners = new Set;
-  value;
-  constructor(initial) {
-    this.value = initial;
-  }
-  get() {
-    return this.value;
-  }
-  set(value) {
-    this.value = value;
-    for (const listener of this.listeners) {
-      try {
-        listener(value);
-      } catch {}
-    }
-  }
-  subscribe(listener) {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-}
-
 // src/resources/sync/emit.ts
 function emit(listeners, ...args) {
   for (const listener of listeners) {
@@ -4036,6 +3840,10 @@ function emit(listeners, ...args) {
 // src/resources/sync/doc.ts
 var POLL_MS = 3000;
 var GAP_WAIT_MS = 400;
+function refused(err) {
+  const e = err;
+  return [403, 404, 410].includes(e?.status ?? 0) && e?.body?.code !== "plan_required";
+}
 var refCounter = 0;
 function decodeRead(res) {
   return {
@@ -4051,8 +3859,12 @@ class SyncDoc {
   ref;
   socket;
   onClose;
+  item;
   seq = 0;
   snapshotSeq = 0;
+  role;
+  ended = false;
+  accessListeners = new Set;
   loaded = false;
   closed = false;
   ahead = new Map;
@@ -4064,17 +3876,20 @@ class SyncDoc {
   gapTimer = null;
   pollTimer = null;
   catchingUp = null;
+  unreachable = false;
   unsubs = [];
   release = null;
   joined = false;
   key;
   frameListener = (f) => this.onFrame(f);
-  constructor(client, workspaceId, ref, socket, onClose) {
+  constructor(client, workspaceId, ref, socket, onClose, item) {
     this.client = client;
     this.workspaceId = workspaceId;
     this.ref = ref;
     this.socket = socket;
     this.onClose = onClose;
+    this.item = item;
+    this.role = item?.role;
     this.key = JSON.stringify([ref.ns, ref.collection, ref.id]);
   }
   async load() {
@@ -4085,7 +3900,14 @@ class SyncDoc {
     this.release = this.socket.retain();
     this.socket.join(this.key, this.ref);
     this.joined = true;
-    const res = await this.read(0);
+    let res;
+    try {
+      res = await this.read(0);
+    } catch (err) {
+      if (this.item)
+        this.close();
+      throw err;
+    }
     this.seq = res.seq;
     this.snapshotSeq = res.snapshotSeq;
     this.loaded = true;
@@ -4104,6 +3926,9 @@ class SyncDoc {
     return () => this.updateListeners.delete(listener);
   }
   append(data, opts = {}) {
+    const refusal = this.writeRefusal();
+    if (refusal)
+      return Promise.reject(refusal);
     if (this.closed)
       return Promise.reject(new Error("SyncDoc is closed"));
     return new Promise((resolve, reject) => {
@@ -4120,12 +3945,22 @@ class SyncDoc {
     });
   }
   async snapshot(state, seq) {
+    const refusal = this.writeRefusal();
+    if (refusal)
+      throw refusal;
     const res = await this.client.request(this.path("/snapshot"), {
       method: "POST",
       body: { data: bytesToBase64(state), seq },
       retry: false
     });
     this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
+  }
+  get readOnly() {
+    return this.ended || this.role === "viewer";
+  }
+  onAccess(listener) {
+    this.accessListeners.add(listener);
+    return () => this.accessListeners.delete(listener);
   }
   setPresence(state) {
     this.myPresence = state ?? null;
@@ -4141,7 +3976,7 @@ class SyncDoc {
   get live() {
     return this.socket.connected;
   }
-  close() {
+  close(reason = new Error("SyncDoc closed")) {
     if (this.closed)
       return;
     this.closed = true;
@@ -4155,8 +3990,43 @@ class SyncDoc {
       clearInterval(this.pollTimer);
     this.release?.();
     for (const p of this.pending.splice(0))
-      p.reject(new Error("SyncDoc closed"));
+      p.reject(reason);
     this.onClose();
+  }
+  end() {
+    if (this.closed)
+      return;
+    this.ended = true;
+    if (this.peers.size) {
+      this.peers.clear();
+      this.emitPresence();
+    }
+    this.close(new UnifiedError("access_ended", "access to this item ended"));
+    emit(this.accessListeners, "ended");
+  }
+  writeRefusal() {
+    if (this.ended)
+      return new UnifiedError("access_ended", "access to this item ended");
+    if (this.role === "viewer") {
+      return new UnifiedError("read_only", "you can view this item, not change it");
+    }
+    return null;
+  }
+  setRole(role) {
+    if (this.closed || role === this.role)
+      return;
+    this.role = role;
+    emit(this.accessListeners, role);
+  }
+  async recheck() {
+    if (!this.item || this.closed)
+      return;
+    try {
+      this.setRole(await this.item.refresh());
+    } catch (err) {
+      if (refused(err))
+        this.end();
+    }
   }
   sameDoc(doc) {
     const d = doc;
@@ -4177,14 +4047,26 @@ class SyncDoc {
       const p = this.pending.splice(i, 1)[0];
       if (frame.type === "ack")
         this.ownSeq(p, Number(frame.seq));
-      else
+      else {
         p.reject(Object.assign(new Error(String(frame.message ?? frame.code)), { code: frame.code }));
+        if (this.item && frame.code === "read_only")
+          this.setRole("viewer");
+        else
+          this.recheck();
+      }
     } else if (frame.type === "presence") {
       const clientId = String(frame.clientId);
       if (frame.state === null || frame.state === undefined)
         this.peers.delete(clientId);
-      else
-        this.peers.set(clientId, { clientId, userId: String(frame.userId), state: frame.state });
+      else {
+        const user = frame.user;
+        this.peers.set(clientId, {
+          clientId,
+          userId: String(frame.userId),
+          state: frame.state,
+          ...user ? { user } : {}
+        });
+      }
       this.emitPresence();
     }
   }
@@ -4197,8 +4079,10 @@ class SyncDoc {
       for (const p of this.pending)
         p.sent = false;
       this.flushPending();
-      if (this.loaded)
+      if (this.loaded) {
         this.catchUp();
+        this.recheck();
+      }
     } else {
       if (this.peers.size) {
         this.peers.clear();
@@ -4254,8 +4138,15 @@ class SyncDoc {
     let res;
     try {
       res = await this.read(this.seq);
-    } catch {
+    } catch (err) {
+      this.unreachable = true;
+      if (this.item && refused(err))
+        this.recheck();
       return;
+    }
+    if (this.unreachable) {
+      this.unreachable = false;
+      this.socket.wake();
     }
     if (this.closed)
       return;
@@ -4323,6 +4214,8 @@ class SyncDoc {
               status,
               cause: err
             }));
+            if (this.item && refused(err))
+              this.recheck();
             continue;
           }
           p.sent = false;
@@ -4366,18 +4259,6 @@ class SyncDoc {
   }
 }
 
-// src/resources/sync/errors.ts
-var syncError = subsystemError;
-function isEpochMismatch(err) {
-  if (!err || typeof err !== "object")
-    return false;
-  const e = err;
-  if (e.status !== 409)
-    return false;
-  const body = e.body;
-  return !!body && typeof body === "object" && body.code === "cursor_epoch_mismatch";
-}
-
 // src/localAgents/config.ts
 var config = {};
 function configureLocalAgents(next) {
@@ -4405,16 +4286,19 @@ function unifiedApiUrl() {
 var HIDDEN_CLOSE_MS = 60000;
 var BACKOFF_MIN_MS = 1000;
 var BACKOFF_MAX_MS = 30000;
+var CLOSE_FORBIDDEN = 4403;
 function withApiPrefix(base) {
   const trimmed = base.replace(/\/+$/, "");
   return /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
 }
-function liveSocketUrl(client, workspaceId, explicit) {
+function liveSocketUrl(client, workspaceId, explicit, item) {
   const api = client.apiUrl.trim();
   const configured = localAgentsConfig().wsBaseUrl?.trim();
   const base = explicit?.trim() && withApiPrefix(explicit.trim()) || configured && withApiPrefix(configured) || /^https?:\/\//i.test(api) && withApiPrefix(api) || `${typeof location !== "undefined" ? location.origin : "http://localhost"}/api/v1`;
   const url = new URL(`${base}/sync/${encodeURIComponent(workspaceId)}/live`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  if (item)
+    url.searchParams.set("item", item);
   return url.toString();
 }
 
@@ -4424,6 +4308,7 @@ class LiveSocket {
   opts;
   clientId = null;
   ws = null;
+  refused = false;
   holders = 0;
   listeners = new Set;
   connectListeners = new Set;
@@ -4504,6 +4389,11 @@ class LiveSocket {
       return false;
     }
   }
+  wake() {
+    this.backoff = BACKOFF_MIN_MS;
+    if (this.retryTimer)
+      this.connect();
+  }
   hidden() {
     return typeof document !== "undefined" && document.visibilityState === "hidden";
   }
@@ -4525,7 +4415,7 @@ class LiveSocket {
     }, HIDDEN_CLOSE_MS);
   }
   async connect() {
-    if (!this.WS || this.ws || this.holders === 0 || this.hidden())
+    if (!this.WS || this.ws || this.refused || this.holders === 0 || this.hidden())
       return;
     if (this.retryTimer)
       clearTimeout(this.retryTimer);
@@ -4533,7 +4423,7 @@ class LiveSocket {
     const token = await this.client.accessToken?.().catch(() => "");
     if (this.ws || this.holders === 0)
       return;
-    const url = liveSocketUrl(this.client, this.workspaceId, this.opts.wsBaseUrl);
+    const url = liveSocketUrl(this.client, this.workspaceId, this.opts.wsBaseUrl, this.opts.item);
     let ws;
     try {
       ws = token ? new this.WS(url, [`unified-bearer.${token}`]) : new this.WS(url);
@@ -4558,12 +4448,16 @@ class LiveSocket {
       }
       emit(this.listeners, frame);
     };
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       if (this.ws !== ws)
         return;
       this.ws = null;
       const was = this.connected;
       this.clientId = null;
+      if (this.opts.item && e?.code === CLOSE_FORBIDDEN) {
+        this.refused = true;
+        return this.opts.onAccessEnded?.();
+      }
       if (was)
         emit(this.connectListeners, false);
       this.scheduleRetry();
@@ -4595,6 +4489,44 @@ class LiveSocket {
     if (was)
       emit(this.connectListeners, false);
   }
+}
+
+// src/core/_internal/observable.ts
+class Observable {
+  listeners = new Set;
+  value;
+  constructor(initial) {
+    this.value = initial;
+  }
+  get() {
+    return this.value;
+  }
+  set(value) {
+    this.value = value;
+    for (const listener of this.listeners) {
+      try {
+        listener(value);
+      } catch {}
+    }
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+}
+
+// src/resources/sync/errors.ts
+var syncError = subsystemError;
+function isEpochMismatch(err) {
+  if (!err || typeof err !== "object")
+    return false;
+  const e = err;
+  if (e.status !== 409)
+    return false;
+  const body = e.body;
+  return !!body && typeof body === "object" && body.code === "cursor_epoch_mismatch";
 }
 
 // src/resources/sync/merge.ts
@@ -4711,7 +4643,6 @@ class WorkspaceSync {
   failures = 0;
   startPromise = null;
   syncInflight = null;
-  loopPromise = null;
   saveTimer = null;
   abort = new AbortController;
   live;
@@ -4759,8 +4690,8 @@ class WorkspaceSync {
     });
     return this.syncInflight;
   }
-  doc(ref) {
-    const d = new SyncDoc(this.client, this.workspaceId, { ...ref }, this.socket(), () => this.docs.delete(d));
+  doc(ref, item) {
+    const d = new SyncDoc(this.client, this.workspaceId, { ...ref }, this.socket(), () => this.docs.delete(d), item);
     this.docs.add(d);
     return d;
   }
@@ -4864,7 +4795,7 @@ class WorkspaceSync {
         }
       } catch {}
     }
-    this.loopPromise = this.pollLoop();
+    this.pollLoop();
   }
   async pollLoop() {
     let backoff = this.pollIntervalMs;
@@ -5090,20 +5021,8 @@ class WorkspaceSync {
 class Sync {
   client;
   workspaces = new Map;
-  #sharing;
   constructor(client) {
     this.client = client;
-  }
-  get grants() {
-    if (!this.#sharing) {
-      this.#sharing = new NamespaceSharing({
-        resource: "sync",
-        client: this.client,
-        local: this.client.grantStore ?? null,
-        ownNs: () => this.client.appId
-      });
-    }
-    return this.#sharing;
   }
   async listWorkspaces() {
     const res = await this.client.request("/api/v1/sync/workspaces", {
@@ -5135,6 +5054,23 @@ class Sync {
       this.workspaces.set(workspaceId, ws);
     }
     return ws;
+  }
+  async openItem(ref, type, opts = {}) {
+    const items = new Items(this.client);
+    const item = {
+      role: (await items.get(ref)).role,
+      refresh: async () => (await items.get(ref)).role
+    };
+    const docRef = { ns: ref.app, collection: type.collection, id: ref.id };
+    if (item.role === "owner")
+      return this.workspace(ref.workspaceId, opts).doc(docRef, item);
+    const socket = new LiveSocket(this.client, ref.workspaceId, {
+      ...opts,
+      item: [ref.app, ref.type, ref.id].map(encodeURIComponent).join("/"),
+      onAccessEnded: () => doc.end()
+    });
+    const doc = new SyncDoc(this.client, ref.workspaceId, docRef, socket, () => {}, item);
+    return doc;
   }
   resolveBackend() {
     return this.client.snapshotBackend ?? null;
@@ -5401,8 +5337,7 @@ class Core {
       storage: options.storage,
       fs: options.fs,
       sync: options.sync,
-      callerKind: options.callerKind ?? "app",
-      grantStore: options.grantStore
+      callerKind: options.callerKind ?? "app"
     });
   }
   get defaultCompression() {
@@ -5425,9 +5360,6 @@ class Core {
   }
   get callerKind() {
     return this.options.callerKind;
-  }
-  get grantStore() {
-    return this.options.grantStore;
   }
   get serverCapable() {
     return this.options.token !== undefined;
@@ -5533,7 +5465,7 @@ var RESERVED_HEADERS = new Set([
   "x-unified-app",
   "x-unified-caller"
 ]);
-var DEFAULT_API_URL = "https://api.unifiedai.app";
+var DEFAULT_API_URL = "https://wolu.ai";
 function envVar(name) {
   if (typeof process === "undefined" || !process.env)
     return;
@@ -5617,11 +5549,14 @@ class UnifiedAI extends Core {
   get references() {
     return this.#resource(References);
   }
-  get artifacts() {
-    return this.#resource(Artifacts);
+  get items() {
+    return this.#resource(Items);
   }
-  get memory() {
-    return this.#resource(Memory);
+  get memories() {
+    return this.#resource(Memories);
+  }
+  get appAccess() {
+    return this.#resource(AppAccess);
   }
   get actions() {
     return this.#resource(Actions);
@@ -8153,7 +8088,7 @@ function grant(body) {
 async function redirectToSignIn() {
   const verifier = generateVerifier();
   const state = generateState();
-  sessionStorage.setItem(PENDING_KEY, JSON.stringify({ verifier, state }));
+  sessionStorage.setItem(PENDING_KEY, JSON.stringify({ verifier, state, back: location.href }));
   const url = new URL(OAUTH_AUTHORIZE_URL);
   url.search = new URLSearchParams({
     client_id: OAUTH_CLIENT_ID,
@@ -8166,11 +8101,13 @@ async function redirectToSignIn() {
   location.assign(url.toString());
   return new Promise(() => {});
 }
+var stopped = false;
 async function completeCallback() {
   const params = new URLSearchParams(location.search);
-  history.replaceState(null, "", "/");
   const pending = JSON.parse(sessionStorage.getItem(PENDING_KEY) ?? "null");
   sessionStorage.removeItem(PENDING_KEY);
+  history.replaceState(null, "", pending?.back ?? "/");
+  stopped = params.has("error");
   const code = params.get("code");
   if (!code || !pending || params.get("state") !== pending.state) {
     console.warn("[dev-host-api] OAuth sign-in failed:", params.get("error") ?? "state mismatch");
@@ -8182,9 +8119,32 @@ async function completeCallback() {
     code_verifier: pending.verifier,
     client_id: OAUTH_CLIENT_ID,
     redirect_uri: redirectUri()
-  }).catch((err) => console.warn("[dev-host-api] OAuth code exchange failed:", err));
+  }).catch((err) => {
+    stopped = true;
+    console.warn("[dev-host-api] OAuth code exchange failed:", err);
+  });
 }
 var callbackDone = typeof location !== "undefined" && location.pathname === "/callback" ? completeCallback() : Promise.resolve();
+function signedOut() {
+  const event = new CustomEvent("unified:signed-out", {
+    cancelable: true,
+    detail: { signIn: () => void redirectToSignIn(), stopped }
+  });
+  if (globalThis.dispatchEvent(event) && !stopped)
+    return redirectToSignIn();
+  return Promise.reject(tokenError("Signed out", 401));
+}
+var REJECTED_AGAIN_MS = 30000;
+var rejectedAt = 0;
+function tokenRejected(authorization) {
+  const tokens2 = readTokens();
+  if (!tokens2 || authorization !== `Bearer ${tokens2.access_token}`)
+    return;
+  if (Date.now() - rejectedAt < REJECTED_AGAIN_MS)
+    return;
+  rejectedAt = Date.now();
+  localStorage.setItem(TOKENS_KEY, JSON.stringify({ ...tokens2, expires_at: 0 }));
+}
 var refreshing = null;
 async function devToken() {
   await callbackDone;
@@ -8201,11 +8161,14 @@ async function devToken() {
     });
     try {
       return (await refreshing).access_token;
-    } catch {
+    } catch (err) {
+      const status2 = err.status ?? 0;
+      if (status2 < 400 || status2 >= 500 || status2 === 408 || status2 === 429)
+        throw err;
       localStorage.removeItem(TOKENS_KEY);
     }
   }
-  return redirectToSignIn();
+  return signedOut();
 }
 var sdk = null;
 function getSdk() {
@@ -8214,7 +8177,12 @@ function getSdk() {
       apiUrl: "",
       token: devToken,
       appId: env.VITE_UNIFIED_APP_ID || "dev-app",
-      fetch: (input, init) => fetch(input, { ...init, credentials: "include" })
+      fetch: async (input, init) => {
+        const res = await fetch(input, { ...init, credentials: "include" });
+        if (res.status === 401)
+          tokenRejected(new Headers(init?.headers).get("authorization"));
+        return res;
+      }
     });
   }
   return sdk;
@@ -8421,5 +8389,5 @@ export {
   runAgent
 };
 
-//# debugId=F320DF0F19DDB6FF64756E2164756E21
+//# debugId=5E04D9ADFA6CD7B564756E2164756E21
 //# sourceMappingURL=dev-host-api.js.map

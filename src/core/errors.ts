@@ -1,3 +1,4 @@
+import type { AccessScope } from "../resources/declare";
 import { parseRetryAfterValue } from "./_internal/retry";
 
 export type UnifiedErrorCode =
@@ -24,6 +25,9 @@ export type UnifiedErrorCode =
   | UnifiedAIHttpErrorCode
   // Streaming
   | "stream_interrupted"
+  // Live documents: a viewer tried to write, or access to the item ended
+  | "read_only"
+  | "access_ended"
   // Storage subsystem (also raises "not_found" / "invalid_input")
   | "storage_unavailable"
   | "storage_read_only"
@@ -107,6 +111,7 @@ export type UnifiedAIHttpErrorCode =
   | "rate_limited"
   | "usage_limit_exceeded"
   | "plan_required"
+  | "access_needed"
   | "storage_not_granted"
   | "sync_not_granted"
   | "fs_not_granted"
@@ -206,6 +211,26 @@ export class ForbiddenError extends UnifiedAIError {
   ) {
     super(code, message, status, body, headers);
     this.name = "ForbiddenError";
+  }
+}
+
+/**
+ * The app has not been given this access (HTTP 403 `{ code: "access_needed",
+ * scope }`). Ask for `scope` — `sdk.requestAccess([scope])` on the node client,
+ * or a new sign-in with `scope` — then make the call again.
+ */
+export class AccessNeededError extends ForbiddenError {
+  readonly scope: AccessScope;
+
+  constructor(
+    message: string,
+    status: number,
+    body: unknown,
+    headers?: Readonly<Record<string, string>>,
+  ) {
+    super(message, status, body, headers, "access_needed");
+    this.name = "AccessNeededError";
+    this.scope = fields(body).scope as AccessScope;
   }
 }
 
@@ -458,6 +483,9 @@ export function buildHttpError(
   // permission bug.
   if (isPlanRequiredBody(body)) {
     return new PlanRequiredError(message, status, body, headers);
+  }
+  if (status === 403 && code === "access_needed" && typeof fields(body).scope === "string") {
+    return new AccessNeededError(message, status, body, headers);
   }
   if (typeof code === "string" && NOT_GRANTED_CODES.has(code)) {
     return new ForbiddenError(message, status, body, headers, code as UnifiedAIHttpErrorCode);

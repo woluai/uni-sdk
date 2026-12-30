@@ -15,7 +15,7 @@ import { Observable } from "../../core/_internal/observable";
 import type { Core } from "../../core/core";
 import { cpkOf, pkOf } from "../_kv/keys";
 import type { SyncedRecordFields } from "../_kv/records";
-import { SyncDoc } from "./doc";
+import { type DocItem, SyncDoc } from "./doc";
 import { emit } from "./emit";
 import { isEpochMismatch, syncError } from "./errors";
 import { LiveSocket } from "./live";
@@ -150,7 +150,6 @@ export class WorkspaceSync {
   private failures = 0;
   private startPromise: Promise<void> | null = null;
   private syncInflight: Promise<void> | null = null;
-  private loopPromise: Promise<void> | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private abort = new AbortController();
   private readonly live: boolean;
@@ -230,9 +229,14 @@ export class WorkspaceSync {
    * share the workspace socket and see each other's updates. Call `load()`
    * first and `close()` when done. Opening one opens the live socket.
    */
-  doc(ref: DocRef): SyncDoc {
-    const d: SyncDoc = new SyncDoc(this.client, this.workspaceId, { ...ref }, this.socket(), () =>
-      this.docs.delete(d),
+  doc(ref: DocRef, item?: DocItem): SyncDoc {
+    const d: SyncDoc = new SyncDoc(
+      this.client,
+      this.workspaceId,
+      { ...ref },
+      this.socket(),
+      () => this.docs.delete(d),
+      item,
     );
     this.docs.add(d);
     return d;
@@ -357,7 +361,7 @@ export class WorkspaceSync {
     }
     // Hydration is done and rows are synchronously readable. Kick off the
     // background catch-up + poll loop WITHOUT awaiting it.
-    this.loopPromise = this.pollLoop();
+    void this.pollLoop();
   }
 
   private async pollLoop(): Promise<void> {

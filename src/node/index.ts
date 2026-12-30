@@ -26,6 +26,7 @@ export {
   AuthenticationError,
   BadRequestError,
   ForbiddenError,
+  AccessNeededError,
   NotFoundError,
   DeprecatedModelError,
   RateLimitError,
@@ -74,9 +75,12 @@ export {
 export * from "../resources/agent/index";
 export * from "../resources/audio";
 export * from "../resources/actions";
-export * from "../resources/artifacts";
+export * from "../resources/appAccess";
+export * from "../resources/declare";
+export * from "../resources/itemRef";
+export * from "../resources/items";
 export * from "../resources/chat";
-export * from "../resources/memory";
+export * from "../resources/memories";
 export * from "../resources/embeddings";
 export * from "../resources/decisions";
 export * from "../resources/files";

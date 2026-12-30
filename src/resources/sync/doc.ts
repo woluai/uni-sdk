@@ -8,11 +8,17 @@
 // whose broadcasts crossed, a dropped socket) are filled from HTTP. With no
 // socket, the doc polls HTTP.
 //
+// A shared item (`sdk.sync.openItem`) also has the person's `role`: a viewer is
+// read-only here as well as on the server, and when access ends the handle
+// closes for good (`ended`).
+//
 // Appends are at-least-once: an update the server stored but never confirmed
 // (the socket dropped between commit and ack) is sent again on reconnect.
 // That is harmless for a CRDT; a strict log should pass `expectSeq`.
 import { base64ToBytes, bytesToBase64 } from "../../core/_internal/base64";
 import type { Core } from "../../core/core";
+import { UnifiedError } from "../../core/errors";
+import type { ItemRole } from "../items";
 import { emit } from "./emit";
 import type { Listener, LiveFrame, LiveSocket } from "./live";
 import type { DocRef, DocUpdateInfo, PresencePeer, SyncDocLoad } from "./types";
@@ -37,6 +43,18 @@ interface Pending {
   sent: boolean;
 }
 
+/** What makes a document a shared item: the person's role, and how to read it again. */
+export interface DocItem {
+  role: ItemRole;
+  refresh: () => Promise<ItemRole>;
+}
+
+/** The server says this document is not ours (any more). */
+function refused(err: unknown): boolean {
+  const e = err as { status?: number; body?: { code?: unknown } } | undefined;
+  return [403, 404, 410].includes(e?.status ?? 0) && e?.body?.code !== "plan_required";
+}
+
 let refCounter = 0;
 
 function decodeRead(res: ReadResponse): SyncDocLoad {
@@ -52,7 +70,12 @@ export class SyncDoc {
   seq = 0;
   /** The server's snapshot covers every update through this seq (as of the last read). */
   snapshotSeq = 0;
+  /** The person's role on an item opened with `openItem`; undefined otherwise. */
+  role: ItemRole | undefined;
+  /** Access to the item ended. The handle is closed and stays so. */
+  ended = false;
 
+  private readonly accessListeners = new Set<(access: ItemRole | "ended") => void>();
   private loaded = false;
   private closed = false;
   /** seq → bytes, or null for our own acked update (already applied locally). */
@@ -65,6 +88,8 @@ export class SyncDoc {
   private gapTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private catchingUp: Promise<void> | null = null;
+  /** The last read failed. */
+  private unreachable = false;
   private readonly unsubs: (() => void)[] = [];
   private release: (() => void) | null = null;
   private joined = false;
@@ -77,7 +102,9 @@ export class SyncDoc {
     readonly ref: DocRef,
     private readonly socket: LiveSocket,
     private readonly onClose: () => void,
+    private readonly item?: DocItem,
   ) {
+    this.role = item?.role;
     this.key = JSON.stringify([ref.ns, ref.collection, ref.id]);
   }
 
@@ -92,7 +119,14 @@ export class SyncDoc {
     this.release = this.socket.retain();
     this.socket.join(this.key, this.ref);
     this.joined = true;
-    const res = await this.read(0);
+    let res: ReadResponse;
+    try {
+      res = await this.read(0);
+    } catch (err) {
+      // An item handle that could not load must not keep a socket reconnecting.
+      if (this.item) this.close();
+      throw err;
+    }
     this.seq = res.seq;
     this.snapshotSeq = res.snapshotSeq;
     this.loaded = true;
@@ -125,6 +159,8 @@ export class SyncDoc {
    * (0 = only into an empty log); a mismatch rejects with `doc_seq_conflict`.
    */
   append(data: Uint8Array, opts: { expectSeq?: number } = {}): Promise<{ seq: number }> {
+    const refusal = this.writeRefusal();
+    if (refusal) return Promise.reject(refusal);
     if (this.closed) return Promise.reject(new Error("SyncDoc is closed"));
     return new Promise((resolve, reject) => {
       const p: Pending = {
@@ -142,12 +178,25 @@ export class SyncDoc {
 
   /** Store a state covering every update through `seq`; the server drops those updates. */
   async snapshot(state: Uint8Array, seq: number): Promise<void> {
+    const refusal = this.writeRefusal();
+    if (refusal) throw refusal;
     const res = await this.client.request<{ snapshotSeq: number }>(this.path("/snapshot"), {
       method: "POST",
       body: { data: bytesToBase64(state), seq },
       retry: false,
     });
     this.snapshotSeq = Math.max(this.snapshotSeq, res.snapshotSeq);
+  }
+
+  /** True for a viewer, and once access ended: writes are refused before they are sent. */
+  get readOnly(): boolean {
+    return this.ended || this.role === "viewer";
+  }
+
+  /** The person's role changed, or (`"ended"`) access ended. */
+  onAccess(listener: (access: ItemRole | "ended") => void): () => void {
+    this.accessListeners.add(listener);
+    return () => this.accessListeners.delete(listener);
   }
 
   /** Short-lived state for this document (e.g. `{ name, color }`); `null` clears it. */
@@ -171,7 +220,7 @@ export class SyncDoc {
     return this.socket.connected;
   }
 
-  close(): void {
+  close(reason: Error = new Error("SyncDoc closed")): void {
     if (this.closed) return;
     this.closed = true;
     if (this.joined) this.socket.leave(this.key);
@@ -179,8 +228,44 @@ export class SyncDoc {
     if (this.gapTimer) clearTimeout(this.gapTimer);
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.release?.();
-    for (const p of this.pending.splice(0)) p.reject(new Error("SyncDoc closed"));
+    for (const p of this.pending.splice(0)) p.reject(reason);
     this.onClose();
+  }
+
+  /** @internal Access is gone: tell the listeners and close for good. */
+  end(): void {
+    if (this.closed) return;
+    this.ended = true;
+    if (this.peers.size) {
+      this.peers.clear();
+      this.emitPresence();
+    }
+    this.close(new UnifiedError("access_ended", "access to this item ended"));
+    emit(this.accessListeners, "ended");
+  }
+
+  private writeRefusal(): UnifiedError | null {
+    if (this.ended) return new UnifiedError("access_ended", "access to this item ended");
+    if (this.role === "viewer") {
+      return new UnifiedError("read_only", "you can view this item, not change it");
+    }
+    return null;
+  }
+
+  private setRole(role: ItemRole): void {
+    if (this.closed || role === this.role) return;
+    this.role = role;
+    emit(this.accessListeners, role);
+  }
+
+  /** Ask the server what we are to this item now. */
+  private async recheck(): Promise<void> {
+    if (!this.item || this.closed) return;
+    try {
+      this.setRole(await this.item.refresh());
+    } catch (err) {
+      if (refused(err)) this.end();
+    }
   }
 
   // ─── Incoming ────────────────────────────────────────────────────────────────
@@ -204,14 +289,25 @@ export class SyncDoc {
       if (i < 0) return;
       const p = this.pending.splice(i, 1)[0] as Pending;
       if (frame.type === "ack") this.ownSeq(p, Number(frame.seq));
-      else
+      else {
         p.reject(
           Object.assign(new Error(String(frame.message ?? frame.code)), { code: frame.code }),
         );
+        if (this.item && frame.code === "read_only") this.setRole("viewer");
+        else void this.recheck();
+      }
     } else if (frame.type === "presence") {
       const clientId = String(frame.clientId);
       if (frame.state === null || frame.state === undefined) this.peers.delete(clientId);
-      else this.peers.set(clientId, { clientId, userId: String(frame.userId), state: frame.state });
+      else {
+        const user = frame.user as PresencePeer["user"];
+        this.peers.set(clientId, {
+          clientId,
+          userId: String(frame.userId),
+          state: frame.state,
+          ...(user ? { user } : {}),
+        });
+      }
       this.emitPresence();
     }
   }
@@ -223,7 +319,10 @@ export class SyncDoc {
         this.socket.send({ type: "presence", doc: this.ref, state: this.myPresence });
       for (const p of this.pending) p.sent = false;
       this.flushPending();
-      if (this.loaded) void this.catchUp();
+      if (this.loaded) {
+        void this.catchUp();
+        void this.recheck(); // the role may have changed while we were away
+      }
     } else {
       if (this.peers.size) {
         this.peers.clear();
@@ -281,8 +380,14 @@ export class SyncDoc {
     let res: ReadResponse;
     try {
       res = await this.read(this.seq);
-    } catch {
+    } catch (err) {
+      this.unreachable = true;
+      if (this.item && refused(err)) void this.recheck();
       return; // next poll / reconnect tries again
+    }
+    if (this.unreachable) {
+      this.unreachable = false;
+      this.socket.wake();
     }
     if (this.closed) return;
     if (res.snapshot) {
@@ -355,6 +460,7 @@ export class SyncDoc {
                 cause: err,
               }),
             );
+            if (this.item && refused(err)) void this.recheck();
             continue;
           }
           p.sent = false;

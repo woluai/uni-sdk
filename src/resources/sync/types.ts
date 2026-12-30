@@ -208,9 +208,10 @@ export interface DocUpdateInfo {
   snapshot: boolean;
 }
 
-/** Someone else in a document. `userId` is stamped by the server; `state` is whatever they set. */
+/** Someone else in a document. The server stamps `userId` and `user`; `state` is whatever they set. */
 export interface PresencePeer {
   clientId: string;
   userId: string;
+  user?: { id: string; name: string };
   state: unknown;
 }

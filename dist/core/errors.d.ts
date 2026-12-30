@@ -1,4 +1,5 @@
-export type UnifiedErrorCode = "not_implemented" | "not_bootstrapped" | "invalid_input" | "aborted" | "app_not_installed" | "handoff_unreachable" | "auth_user_cancelled" | "auth_timeout" | "auth_state_mismatch" | "auth_token_exchange_failed" | "auth_refresh_failed" | "auth_retry_still_unauthorized" | "browser_open_failed" | "keychain_unavailable" | UnifiedAIHttpErrorCode | "stream_interrupted" | "storage_unavailable" | "storage_read_only" | "storage_not_granted" | "sync_not_granted" | "fs_unavailable" | "fs_read_only" | "fs_not_granted" | "invalid_path" | "edit_not_found" | "edit_not_unique" | (string & {});
+import type { AccessScope } from "../resources/declare.js";
+export type UnifiedErrorCode = "not_implemented" | "not_bootstrapped" | "invalid_input" | "aborted" | "app_not_installed" | "handoff_unreachable" | "auth_user_cancelled" | "auth_timeout" | "auth_state_mismatch" | "auth_token_exchange_failed" | "auth_refresh_failed" | "auth_retry_still_unauthorized" | "browser_open_failed" | "keychain_unavailable" | UnifiedAIHttpErrorCode | "stream_interrupted" | "read_only" | "access_ended" | "storage_unavailable" | "storage_read_only" | "storage_not_granted" | "sync_not_granted" | "fs_unavailable" | "fs_read_only" | "fs_not_granted" | "invalid_path" | "edit_not_found" | "edit_not_unique" | (string & {});
 export declare class UnifiedError extends Error {
     /**
      * Structural marker present on every SDK-typed error. The retry classifier
@@ -33,7 +34,7 @@ export declare class StreamInterruptedError extends UnifiedError {
     constructor(cause?: unknown, message?: string);
 }
 export type UnifiedAIAuthErrorCode = "auth_refresh_failed" | "auth_retry_still_unauthorized";
-export type UnifiedAIHttpErrorCode = "bad_request" | "unauthorized" | "forbidden" | "not_found" | "model_deprecated" | "rate_limited" | "usage_limit_exceeded" | "plan_required" | "storage_not_granted" | "sync_not_granted" | "fs_not_granted" | "server_error" | "request_failed";
+export type UnifiedAIHttpErrorCode = "bad_request" | "unauthorized" | "forbidden" | "not_found" | "model_deprecated" | "rate_limited" | "usage_limit_exceeded" | "plan_required" | "access_needed" | "storage_not_granted" | "sync_not_granted" | "fs_not_granted" | "server_error" | "request_failed";
 /**
  * Base class for HTTP errors returned by the unified-api backend. All
  * status-specific subclasses (`AuthenticationError`, `RateLimitError`, etc.)
@@ -73,6 +74,15 @@ export declare class UnifiedAIAuthError extends AuthenticationError {
  */
 export declare class ForbiddenError extends UnifiedAIError {
     constructor(message: string, status: number, body: unknown, headers?: Readonly<Record<string, string>>, code?: UnifiedAIHttpErrorCode);
+}
+/**
+ * The app has not been given this access (HTTP 403 `{ code: "access_needed",
+ * scope }`). Ask for `scope` — `sdk.requestAccess([scope])` on the node client,
+ * or a new sign-in with `scope` — then make the call again.
+ */
+export declare class AccessNeededError extends ForbiddenError {
+    readonly scope: AccessScope;
+    constructor(message: string, status: number, body: unknown, headers?: Readonly<Record<string, string>>);
 }
 export declare class NotFoundError extends UnifiedAIError {
     constructor(message: string, status: number, body: unknown, headers?: Readonly<Record<string, string>>);

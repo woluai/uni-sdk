@@ -1,5 +1,6 @@
 import { type TokenSet, isTokenSet } from "../core/_internal/tokens";
 import { UnifiedError } from "../core/errors";
+import type { AccessScope } from "../resources/declare";
 
 export interface QrPrompt {
   /**
@@ -19,6 +20,8 @@ export interface QrSignInArgs extends QrPrompt {
   readonly authorizeUrl: string;
   readonly tokenUrl: string;
   readonly fetch?: typeof globalThis.fetch;
+  /** As for `signInWithBrowser`: the scopes of a first-use request. */
+  readonly scope?: readonly AccessScope[];
   /** Stops waiting and drops the code; rejects with `aborted`. */
   readonly signal?: AbortSignal;
   /** Time between checks. Default 2000. */
@@ -65,6 +68,7 @@ export async function signInWithQr(args: QrSignInArgs): Promise<TokenSet> {
       client: "app",
       client_id: clientId,
       ...(args.deviceName && { device_name: args.deviceName.slice(0, 128) }),
+      ...(args.scope?.length && { scope: args.scope.join(" ") }),
     });
     const { id, secret } = (made.data ?? {}) as { id?: unknown; secret?: unknown };
     if (made.status !== 200 || typeof id !== "string" || typeof secret !== "string") {

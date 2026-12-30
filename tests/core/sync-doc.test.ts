@@ -182,6 +182,30 @@ describe("sdk.sync doc", () => {
     }
   }, 30_000);
 
+  test("a server that answers again ends a long wait for the socket", async () => {
+    const server = new FakeSyncServer();
+    const answer = server.fetch;
+    const doc = client(
+      Object.assign(server, {
+        fetch: (...a: Parameters<typeof answer>) =>
+          down ? Promise.reject(new TypeError("offline")) : answer(...a),
+      }),
+    ).doc(DOC);
+    let down = false;
+    await doc.load();
+    await until(() => doc.live);
+    // As after half a minute of failed tries.
+    (doc as unknown as { socket: { backoff: number } }).socket.backoff = 30_000;
+    down = true;
+    server.dropSockets();
+    await until(() => !doc.live);
+    await doc.catchUp();
+    down = false;
+    await doc.catchUp(); // the next poll
+    await until(() => doc.live);
+    doc.close();
+  });
+
   test("presence carries the server-stamped user and clears on close", async () => {
     const server = new FakeSyncServer();
     const a = client(server).doc(DOC);

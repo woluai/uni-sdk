@@ -1,16 +1,28 @@
 import type { Core } from "../../core/core.js";
+import type { ItemRole } from "../items.js";
 import type { LiveSocket } from "./live.js";
 import type { DocRef, DocUpdateInfo, PresencePeer, SyncDocLoad } from "./types.js";
+/** What makes a document a shared item: the person's role, and how to read it again. */
+export interface DocItem {
+    role: ItemRole;
+    refresh: () => Promise<ItemRole>;
+}
 export declare class SyncDoc {
     private readonly client;
     private readonly workspaceId;
     readonly ref: DocRef;
     private readonly socket;
     private readonly onClose;
+    private readonly item?;
     /** Highest seq delivered (or loaded) without a gap. */
     seq: number;
     /** The server's snapshot covers every update through this seq (as of the last read). */
     snapshotSeq: number;
+    /** The person's role on an item opened with `openItem`; undefined otherwise. */
+    role: ItemRole | undefined;
+    /** Access to the item ended. The handle is closed and stays so. */
+    ended: boolean;
+    private readonly accessListeners;
     private loaded;
     private closed;
     /** seq → bytes, or null for our own acked update (already applied locally). */
@@ -23,12 +35,14 @@ export declare class SyncDoc {
     private gapTimer;
     private pollTimer;
     private catchingUp;
+    /** The last read failed. */
+    private unreachable;
     private readonly unsubs;
     private release;
     private joined;
     private readonly key;
     private readonly frameListener;
-    constructor(client: Core, workspaceId: string, ref: DocRef, socket: LiveSocket, onClose: () => void);
+    constructor(client: Core, workspaceId: string, ref: DocRef, socket: LiveSocket, onClose: () => void, item?: DocItem | undefined);
     /**
      * First read: the snapshot (if any) and every update after it. Joins the
      * live room BEFORE reading so nothing between the read and the join is lost.
@@ -54,6 +68,10 @@ export declare class SyncDoc {
     }>;
     /** Store a state covering every update through `seq`; the server drops those updates. */
     snapshot(state: Uint8Array, seq: number): Promise<void>;
+    /** True for a viewer, and once access ended: writes are refused before they are sent. */
+    get readOnly(): boolean;
+    /** The person's role changed, or (`"ended"`) access ended. */
+    onAccess(listener: (access: ItemRole | "ended") => void): () => void;
     /** Short-lived state for this document (e.g. `{ name, color }`); `null` clears it. */
     setPresence(state: unknown): void;
     /** Everyone else here. Empty while the socket is down. */
@@ -61,7 +79,13 @@ export declare class SyncDoc {
     onPresence(listener: (peers: PresencePeer[]) => void): () => void;
     /** True while updates are flowing over the socket (false = polling). */
     get live(): boolean;
-    close(): void;
+    close(reason?: Error): void;
+    /** @internal Access is gone: tell the listeners and close for good. */
+    end(): void;
+    private writeRefusal;
+    private setRole;
+    /** Ask the server what we are to this item now. */
+    private recheck;
     private sameDoc;
     private onFrame;
     private onConnection;

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### One contract
+
+- **One contract for apps and plugins** (PROTOCOL.md §Apps and plugins):
+  `ItemRef`, `sdk.items`, `sdk.memories`, `sdk.appAccess`, `AccessNeededError`,
+  sign-in `scope` / `requestAccess`, shared live documents
+  (`sdk.sync.openItem`) and `createActionHandler` from
+  `@unifiedai/sdk/server`. **Removed**, their server routes being gone:
+  `sdk.memory`, `sdk.artifacts`, the `grants` accessors, `grantStore`,
+  `createLocalSharingRuntime`, and the `sdk.actions` invocation inbox, polling
+  and webhook. **Fixed:** `sdk.storage`, `sdk.sync` and `sdk.fs` were typed `any`
+  in the published declarations.
+
 ### Breaking
 
 - **Logo helpers moved to `@unifiedai/sdk/logos`.** `getProviderLogo`,
@@ -48,15 +60,7 @@
 - `headers` on `RequestOptions`, `chat.completions.create` options and
   `agent.run`: extra request headers for one call (a host's trace id, say). They
   go on every step of a run and cannot replace the SDK's own headers.
-- **Namespace sharing** (`sdk.storage.grants` / `sdk.sync.grants`) — any
-  marketplace app can expose a namespaced storage/sync resource to other apps
-  (`{ type: "app", appId }`) and authenticated agents (`{ type: "agent" }`)
-  without baking domain types into the SDK. Local backends enforce grants;
-  cloud backends map `403 storage_not_granted` / `sync_not_granted`.
-  Opt-in agent packs: `storageTools(ns)` and `syncTools(ws, ns)`. Local
-  UnifiedApp/desktop path: inject a shared `grantStore` (or use
-  `createLocalSharingRuntime()` from `@unifiedai/sdk/testing`). Production
-  unified-api deploy is out of scope.
+- Agent packs `storageTools(ns)` and `syncTools(ws, ns)`.
 - **Pro-gated cloud persistence.** Free (`plans.id = 0`) hitting cloud
   storage/fs/sync paths gets `PlanRequiredError` (`code: "plan_required"`,
   HTTP 403, `requiredPlan` / `currentPlanId`). Injected local backends are

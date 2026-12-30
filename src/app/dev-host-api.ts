@@ -97,7 +97,7 @@ function grant(body: Record<string, string>): Promise<TokenSet> {
 async function redirectToSignIn(): Promise<never> {
   const verifier = generateVerifier();
   const state = generateState();
-  sessionStorage.setItem(PENDING_KEY, JSON.stringify({ verifier, state }));
+  sessionStorage.setItem(PENDING_KEY, JSON.stringify({ verifier, state, back: location.href }));
   const url = new URL(OAUTH_AUTHORIZE_URL);
   url.search = new URLSearchParams({
     client_id: OAUTH_CLIENT_ID,
@@ -111,13 +111,17 @@ async function redirectToSignIn(): Promise<never> {
   return new Promise<never>(() => {}); // the page is navigating away
 }
 
-// Back from the authorize page: pull the code off the URL before the app's
-// router sees `/callback`, then exchange it.
+/** The person said no, or the sign-in broke: going straight back to it would be a loop. */
+let stopped = false;
+
+// Back from the authorize page: put back the address the sign-in started from before the
+// app's router sees `/callback`, then exchange the code.
 async function completeCallback(): Promise<void> {
   const params = new URLSearchParams(location.search);
-  history.replaceState(null, "", "/");
   const pending = JSON.parse(sessionStorage.getItem(PENDING_KEY) ?? "null");
   sessionStorage.removeItem(PENDING_KEY);
+  history.replaceState(null, "", pending?.back ?? "/");
+  stopped = params.has("error");
   const code = params.get("code");
   if (!code || !pending || params.get("state") !== pending.state) {
     console.warn("[dev-host-api] OAuth sign-in failed:", params.get("error") ?? "state mismatch");
@@ -129,7 +133,10 @@ async function completeCallback(): Promise<void> {
     code_verifier: pending.verifier,
     client_id: OAUTH_CLIENT_ID,
     redirect_uri: redirectUri(),
-  }).catch((err) => console.warn("[dev-host-api] OAuth code exchange failed:", err));
+  }).catch((err) => {
+    stopped = true;
+    console.warn("[dev-host-api] OAuth code exchange failed:", err);
+  });
 }
 
 const callbackDone: Promise<void> =
@@ -137,13 +144,41 @@ const callbackDone: Promise<void> =
     ? completeCallback()
     : Promise.resolve();
 
+/**
+ * There is no sign-in. The page goes to the sign-in, unless the app cancels the event to keep
+ * what is on the screen (unsaved work) and offers `detail.signIn` itself. After a sign-in the
+ * person declined (`detail.stopped`) the page stays either way.
+ */
+function signedOut(): Promise<never> {
+  const event = new CustomEvent("unified:signed-out", {
+    cancelable: true,
+    detail: { signIn: () => void redirectToSignIn(), stopped },
+  });
+  if (globalThis.dispatchEvent(event) && !stopped) return redirectToSignIn();
+  return Promise.reject(tokenError("Signed out", 401));
+}
+
+const REJECTED_AGAIN_MS = 30_000;
+let rejectedAt = 0;
+
+/**
+ * The server refused a token that has not run out: the app was turned off, or the sign-in
+ * revoked. Count it as run out, so the next `devToken` renews it or finds out. Not again right
+ * after: a new token refused too is not about the token.
+ */
+function tokenRejected(authorization: string | null): void {
+  const tokens = readTokens();
+  if (!tokens || authorization !== `Bearer ${tokens.access_token}`) return;
+  if (Date.now() - rejectedAt < REJECTED_AGAIN_MS) return;
+  rejectedAt = Date.now();
+  localStorage.setItem(TOKENS_KEY, JSON.stringify({ ...tokens, expires_at: 0 }));
+}
+
 let refreshing: Promise<TokenSet> | null = null;
 
 /**
  * The standalone-dev access token: cached → refreshed (single-flight, so a
  * burst of boot requests rotates the refresh token once) → full-page sign-in.
- * ponytail: a token revoked server-side before expiry keeps 401ing until it
- * expires or localStorage is cleared; add a 401 hook if that bites.
  */
 export async function devToken(): Promise<string> {
   await callbackDone;
@@ -159,11 +194,14 @@ export async function devToken(): Promise<string> {
     });
     try {
       return (await refreshing).access_token;
-    } catch {
+    } catch (err) {
+      // Refused: sign in again. Unreachable or down is neither, and the sign-in is still good.
+      const status = (err as UnifiedError).status ?? 0;
+      if (status < 400 || status >= 500 || status === 408 || status === 429) throw err;
       localStorage.removeItem(TOKENS_KEY);
     }
   }
-  return redirectToSignIn();
+  return signedOut();
 }
 
 let sdk: UnifiedAI | null = null;
@@ -176,7 +214,11 @@ export function getSdk(): UnifiedAI {
       apiUrl: "",
       token: devToken,
       appId: env.VITE_UNIFIED_APP_ID || "dev-app",
-      fetch: ((input, init) => fetch(input, { ...init, credentials: "include" })) as typeof fetch,
+      fetch: (async (input, init) => {
+        const res = await fetch(input, { ...init, credentials: "include" });
+        if (res.status === 401) tokenRejected(new Headers(init?.headers).get("authorization"));
+        return res;
+      }) as typeof fetch,
     });
   }
   return sdk;

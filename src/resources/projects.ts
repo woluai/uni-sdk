@@ -8,9 +8,13 @@
 // the extracted snapshot bytes (only the app knows how to extract its own
 // component/snippet), and `fragment` is an opaque, app-interpreted locator. See
 // `sdk.references` for reading a link back (including cross-app).
+//
+// An item (`sdk.items`) is added by its `ItemRef` alone, and every link that
+// names one carries it back: open a link through `link.item`.
 import type { Core, RequestOptions } from "../core/core";
 import { encodeSnapshot } from "./_internal/encode";
 import { withSignal } from "./_internal/request";
+import type { ItemRef } from "./itemRef";
 
 export type TargetKind = "object" | "file";
 
@@ -40,6 +44,13 @@ export interface ProjectLink {
   label: string | null;
   role: string;
   addedByApp: string;
+  /**
+   * The item linked, to read or open through `sdk.items`: set for every record
+   * of a declared type, however it was added. Null for a file. A link added by
+   * item has `collection: null`. Opening may fail (`item_not_found`) when the
+   * item was deleted or isn't shared with the person any more.
+   */
+  item: ItemRef | null;
   /** True when a portion snapshot was captured at link time. */
   hasSnapshot: boolean;
   snapshotPreview: string | null;
@@ -83,7 +94,21 @@ export interface AddLinkInput {
   addedByApp?: string;
   /** For a PORTION link, the app-extracted bytes to snapshot at link time. */
   snapshot?: SnapshotInput;
+  /** Naming an item is the other form, `AddItemLinkInput`. */
+  item?: never;
 }
+
+/**
+ * Add an item by its address: the server finds the rest. None of
+ * `AddLinkInput`'s other fields go with it. The whole item is linked, so
+ * `item.fragment` is not kept.
+ */
+export type AddItemLinkInput = {
+  item: ItemRef;
+  /** Kept with the link, and all that shows of it once the item can't be read. */
+  label?: string;
+  role?: string;
+} & Partial<Record<Exclude<keyof AddLinkInput, "item" | "label" | "role">, never>>;
 
 export interface ListProjectsOptions {
   archived?: boolean;
@@ -158,11 +183,28 @@ export class Projects {
   }
 
   /**
-   * Attach an artifact to a project. Pass `snapshot` to capture a PORTION (the
-   * app extracts the component/snippet bytes itself and supplies them here);
-   * omit it to link the whole artifact (resolved live).
+   * Add an item to a project (`{ item }`), for the project's owner. Adding one
+   * that is already there returns its link. Fails with `item_not_found` when the
+   * person can't read the item; an app also needs `projects`.
+   *
+   * Or attach a file or a portion (`{ targetApp, targetKind, … }`): pass
+   * `snapshot` to capture a PORTION (the app extracts the component/snippet bytes
+   * itself and supplies them here); omit it to link the whole artifact.
    */
-  addLink(projectId: string, input: AddLinkInput): Promise<ProjectLink> {
+  addLink(projectId: string, input: AddLinkInput | AddItemLinkInput): Promise<ProjectLink> {
+    const path = `${projectPath(projectId)}/links`;
+    if (input.item) {
+      const { app, type, id, workspaceId } = input.item;
+      const { label, role } = input;
+      return this.client.request<ProjectLink>(path, {
+        method: "POST",
+        body: {
+          item: { app, type, id, workspaceId },
+          ...(label !== undefined && { label }),
+          ...(role !== undefined && { role }),
+        },
+      });
+    }
     const body: Record<string, unknown> = {
       targetApp: input.targetApp,
       targetKind: input.targetKind,
@@ -181,10 +223,7 @@ export class Projects {
       if (input[key] !== undefined) body[key] = input[key];
     }
     if (input.snapshot) Object.assign(body, encodeSnapshot(input.snapshot));
-    return this.client.request<ProjectLink>(`${projectPath(projectId)}/links`, {
-      method: "POST",
-      body,
-    });
+    return this.client.request<ProjectLink>(path, { method: "POST", body });
   }
 
   /** Detach an artifact from a project. Returns whether a row existed. */

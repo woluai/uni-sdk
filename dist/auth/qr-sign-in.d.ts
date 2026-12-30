@@ -1,4 +1,5 @@
 import { type TokenSet } from "../core/_internal/tokens.js";
+import type { AccessScope } from "../resources/declare.js";
 export interface QrPrompt {
     /**
      * Draw `url` as a QR code, with any QR library. Called again with a new one
@@ -16,6 +17,8 @@ export interface QrSignInArgs extends QrPrompt {
     readonly authorizeUrl: string;
     readonly tokenUrl: string;
     readonly fetch?: typeof globalThis.fetch;
+    /** As for `signInWithBrowser`: the scopes of a first-use request. */
+    readonly scope?: readonly AccessScope[];
     /** Stops waiting and drops the code; rejects with `aborted`. */
     readonly signal?: AbortSignal;
     /** Time between checks. Default 2000. */

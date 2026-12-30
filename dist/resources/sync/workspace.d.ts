@@ -1,5 +1,5 @@
 import type { Core } from "../../core/core.js";
-import { SyncDoc } from "./doc.js";
+import { type DocItem, SyncDoc } from "./doc.js";
 import type { DocRef, SnapshotBackend, SyncApplyResult, SyncCollection, SyncOp, SyncStatusObservable, WorkspaceSyncOptions } from "./types.js";
 export interface SyncTiming {
     now(): number;
@@ -28,7 +28,6 @@ export declare class WorkspaceSync {
     private failures;
     private startPromise;
     private syncInflight;
-    private loopPromise;
     private saveTimer;
     private abort;
     private readonly live;
@@ -62,7 +61,7 @@ export declare class WorkspaceSync {
      * share the workspace socket and see each other's updates. Call `load()`
      * first and `close()` when done. Opening one opens the live socket.
      */
-    doc(ref: DocRef): SyncDoc;
+    doc(ref: DocRef, item?: DocItem): SyncDoc;
     /** The workspace's live socket, created on first use. */
     private socket;
     /** A read handle to one `(ns, collection)` within the local view. */

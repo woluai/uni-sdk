@@ -1,57 +1,46 @@
 import type { Core } from "../core/core.js";
-/** An action declaration. `id` is the actionId; the rest is the opaque, shell-owned spec. */
-export interface ActionSpec {
+import type { AccessScope, ActionDeclaration, ItemType } from "./declare.js";
+/** An action as registered: its declaration under the id it is called by. */
+export interface ActionSpec extends ActionDeclaration {
     id: string;
-    [key: string]: unknown;
 }
-export interface RegisteredAction {
-    appId: string;
-    actionId: string;
-    spec: Record<string, unknown>;
-    createdAt: number;
-    updatedAt: number;
-    /** On list: whether the app has a live pull channel. */
-    live?: boolean;
-}
-export interface Invocation {
-    id: string;
-    appId: string;
-    actionId: string;
-    args: unknown;
-    createdAt: number;
-}
-/** A developer-registered app (the platform-first identity root). */
+/** A developer-registered app. */
 export interface RegisteredApp {
     appId: string;
-    display: Record<string, unknown>;
-    declaredScopes: string[];
+    display: AppDisplay;
+    declaredScopes: AccessScope[];
+    itemTypes: ItemType[];
+    /** Where Wolu sends action requests. */
+    endpointUrl: string | null;
+    /** Where an item of this app opens. */
+    openUrl: string | null;
+    actions: ActionSpec[];
+    /** Until `approved`, the app works for its developer only. */
     reviewStatus: string;
     oauthClientId: string | null;
     createdAt: number;
     updatedAt: number;
 }
-export interface RegisterAppInput {
-    /** Developer-chosen, unique. Cannot claim an app_id another developer owns. */
-    appId: string;
-    display?: Record<string, unknown>;
-    declaredScopes?: string[];
-    oauthClientId?: string | null;
+export interface AppDisplay {
+    /** What people see. */
+    name?: string;
+    icon?: string;
+    description?: string;
+    homepage?: string;
 }
-export type InvokeResult = {
-    id: string;
-} | {
-    status: "offline";
-};
-export type InvocationResult = {
-    status: "pending";
-} | {
-    status: "done";
-    result?: unknown;
-    error?: {
-        code: string;
-        message: string;
+/** What is left out stays as it was; `actions` given replaces them all. URLs must be public https. */
+export interface RegisterAppInput {
+    /** `^[a-z0-9][a-z0-9-]{1,62}$`, unique, and yours once taken. */
+    appId: string;
+    display?: AppDisplay & {
+        name: string;
     };
-};
+    declaredScopes?: AccessScope[];
+    itemTypes?: ItemType[];
+    endpointUrl?: string | null;
+    openUrl?: string | null;
+    actions?: ActionSpec[];
+}
 /** What the server does with an account action: `major` waits for the person to allow it. */
 export type AccountActionEffect = "read" | "edit" | "major";
 /** An app whose data in the account can be read and changed without the app. */
@@ -88,8 +77,6 @@ export type AccountActionResult = {
  | {
     status: "changed";
 };
-/** A handler for one action: receives the invocation args, returns a JSON result. */
-export type ActionHandler = (args: unknown) => Promise<unknown> | unknown;
 export declare class Actions {
     private readonly client;
     constructor(client: Core);
@@ -104,47 +91,12 @@ export declare class Actions {
         approvalId?: string;
         signal?: AbortSignal;
     }): Promise<AccountActionResult>;
-    /** Register (or update) an app you develop: metadata + declared scopes. */
+    /**
+     * Register or change an app you develop: item types, scopes, actions and where
+     * they run. From your own sign-in or key: an app's token is refused.
+     */
     registerApp(input: RegisterAppInput): Promise<RegisteredApp>;
     /** List the apps you've registered. */
     listApps(): Promise<RegisteredApp[]>;
-    /** Declare this app's ActionSpecs (idempotent upsert). */
-    register(actions: ActionSpec[]): Promise<RegisteredAction[]>;
-    /** List registered actions (optionally one app), each with liveness. */
-    list(appId?: string): Promise<RegisteredAction[]>;
-    /** Enqueue an invocation for a (possibly other) app. `offline` if it has no channel. */
-    invoke(appId: string, actionId: string, args?: unknown): Promise<InvokeResult>;
-    /** Poll a single invocation's result. */
-    result(id: string): Promise<InvocationResult>;
-    /** Poll until the invocation completes or the deadline passes. */
-    awaitResult(id: string, options?: {
-        timeoutMs?: number;
-        intervalMs?: number;
-    }): Promise<InvocationResult>;
-    /** Register a push webhook (the server POSTs invocations to it), or clear it with "". */
-    setWebhook(url: string): Promise<{
-        ok: boolean;
-    }>;
-    /** Pull (and clear) this app's pending invocations. Also marks the app live. */
-    pull(): Promise<Invocation[]>;
-    /** Post an invocation's result or error. */
-    respond(id: string, payload: {
-        result?: unknown;
-    } | {
-        error: {
-            code: string;
-            message: string;
-        };
-    }): Promise<{
-        ok: boolean;
-    }>;
-    /**
-     * Serve registered actions: poll for work on an interval, dispatch to `handlers`, and
-     * post each result. Returns a stop function. Unknown actions and handler throws are
-     * reported back as errors so the invoker never hangs.
-     */
-    serve(handlers: Record<string, ActionHandler>, options?: {
-        intervalMs?: number;
-    }): () => void;
 }
 //# sourceMappingURL=actions.d.ts.map

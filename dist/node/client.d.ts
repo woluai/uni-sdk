@@ -2,6 +2,7 @@ import { type LoopbackServer, type OpenUrl } from "../auth/browser-sign-in.js";
 import { type QrPrompt } from "../auth/qr-sign-in.js";
 import { type UnifiedAIOptions as BaseOptions, UnifiedAI as BaseUnifiedAI } from "../core/client.js";
 import type { Identity } from "../core/identity.js";
+import type { AccessScope } from "../resources/declare.js";
 import { type DiscoveryReader } from "./_internal/discovery.js";
 import { type EnvReader } from "./_internal/env.js";
 import { type KeychainAdapter } from "./_internal/keychain.js";
@@ -43,6 +44,8 @@ export interface SignInOptions {
     readonly qr?: QrPrompt;
     /** Gives up the browser or QR sign-in, e.g. to offer the other; bootstrap() rejects with `aborted`. */
     readonly signal?: AbortSignal;
+    /** Scopes to ask for, when this call opens the browser or shows a code. See `requestAccess`. */
+    readonly scope?: readonly AccessScope[];
 }
 /**
  * Options for the node UnifiedAI client. Extends the browser-safe base with
@@ -161,6 +164,16 @@ export declare class UnifiedAI extends BaseUnifiedAI {
      * instead of being silently resurrected.
      */
     private doBootstrap;
+    /** The browser (PKCE) or a QR code: the steps a person takes part in. */
+    private askPerson;
+    /**
+     * Ask the person for access the app does not have yet — after an
+     * `AccessNeededError`, `await sdk.requestAccess([err.scope])` and make the
+     * call again. Opens the browser (or shows a QR code with `{ qr }`); the new
+     * sign-in replaces the current one. Declining rejects with the current
+     * session untouched.
+     */
+    requestAccess(scope: readonly AccessScope[], options?: Omit<SignInOptions, "scope">): Promise<void>;
     /**
      * Persist a token set minted mid-ladder (handoff or browser PKCE), honoring
      * a concurrent signOut(). Unlike the keychain-cached path, these tokens are

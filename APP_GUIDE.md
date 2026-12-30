@@ -6,6 +6,85 @@ marketplace with `@unifiedai/sdk`. The normative wire contract lives in
 tutorial. A runnable starting point is in
 [`templates/app-template`](templates/app-template/README.md).
 
+## Build an app
+
+An app connects to Wolu by saying what its items are and what it can be asked to
+do. Nothing in Wolu changes for it. All of this is in
+[`examples/outside-app`](examples/outside-app/README.md), a to-do list you can
+run with one command; the rules are in
+[PROTOCOL.md §Apps and plugins](PROTOCOL.md#apps-and-plugins).
+
+**1. Say what an item is.** An item is a record in a collection you name:
+
+```ts
+export const itemTypes: ItemType[] = [
+  { type: "list", label: "To-do list", collection: "lists", titleField: "title" },
+];
+```
+
+Writing a record there makes an item. Chat, projects, sharing and other apps
+reach it from then on, and `find`, `read`, `rename` and `delete` work with no
+code of yours.
+
+**2. Write your actions.** An action reads your data and answers with what to
+write. It never writes itself, so Wolu can show the person a big change first:
+
+```ts
+import { type Action, ActionError, write } from "@unifiedai/sdk/server";
+
+export const actions: Record<string, Action> = {
+  add_task: {
+    description: "Add a task to a to-do list.",
+    effect: "edit",
+    params: {
+      type: "object",
+      properties: { listId: { type: "string" }, text: { type: "string" } },
+      required: ["listId", "text"],
+      additionalProperties: false,
+    },
+    async run({ listId, text }, { data }) {
+      const list = await data.get("lists", listId);
+      if (!list) throw new ActionError("That list no longer exists.");
+      return { writes: [write.patch("lists", listId, { tasks: [...list.tasks as [], { text }] })] };
+    },
+  },
+};
+```
+
+**3. Serve them.** One function, on Cloudflare Workers, Bun or Node:
+
+```ts
+export default { fetch: createActionHandler({ app: "todo", actions }) };
+```
+
+**4. Register**, once, signed in as yourself (`token`: your own session's access
+token; an app's is refused):
+
+```ts
+await sdk.actions.registerApp({
+  appId: "todo",
+  display: { name: "To-do" },
+  itemTypes,
+  endpointUrl: "https://todo.example.com",
+  actions: Object.entries(actions).map(([id, action]) => ({ id, ...action })),
+});
+```
+
+**5. Use the person's things** from your app's own pages or CLI, signed in as
+your app. Signing people in takes an OAuth client linked to your app id, which
+Wolu sets up for you; there is no self-serve way yet.
+
+```ts
+const { items } = await sdk.items.list({ scope: "shared" });
+const doc = await sdk.sync.openItem(items[0].ref, itemTypes[0]); // live, for guests too
+```
+
+Anything more than your own data is asked at first use: catch
+`AccessNeededError`, call `sdk.requestAccess([scope])`, repeat.
+
+The rest of this guide is for **embedded** apps, whose UI runs inside the
+desktop shell.
+
 ## What an embedded app is
 
 An embedded app is a **web bundle** the UnifiedApp desktop shell loads
@@ -310,26 +389,13 @@ host would strip — and prints the precise breakage instead of a diff of two hi
 arrays. The benchmark asserts you sit far under the 1500 ms budget (which
 includes your module-load time in production).
 
-## Sharing a namespace (other apps + agents)
+## Another app's data
 
-Any marketplace app — planner, docs, yours — exposes its `sdk.storage` /
-`sdk.sync` namespace through **grants**, not a planner-specific SDK resource.
-Records stay opaque JSON; you own the collection schema.
-
-```ts
-const sdk = getSdk();
-await sdk.storage.grants.grant({ grantee: { type: "app", appId: "docs" }, mode: "read" });
-await sdk.storage.grants.grant({ grantee: { type: "agent" }, mode: "read" });
-```
-
-Consumers then `sdk.storage.namespace("your-app-id")` or read that `ns` from
-`WorkspaceSync`. In-process agents bind `storageTools(ns)` / `syncTools(ws, ns)`
-with **your** collection allowlist. See PROTOCOL.md §Namespace sharing.
-
-Local UnifiedApp/desktop injects a shared `grantStore` + `MemoryBackend` (or
-`createLocalSharingRuntime()` from `@unifiedai/sdk/testing`) so this works
-without production unified-api. Cloud Pro-gating (`plan_required`) stays in
-the contract; deploy comes later.
+Records under your app id are yours. Another app's take the person's yes:
+ask for `app.read:<app>` or `app.write:<app>` when you first need it
+([PROTOCOL.md §Access](PROTOCOL.md#access)), then
+`sdk.storage.namespace("<app>")`, or better `sdk.items`, which also knows what
+each item is called and who may use it.
 
 ## Live documents and presence
 
@@ -380,6 +446,12 @@ the agent bridge reports itself absent — which is exactly why
 `safeRegisterActions` and `hasRunAgent()` feature-detection exist. Pass
 `unifiedApp({ appId, devHostApi: "./src/my-shim.ts" })` to substitute your own
 shim.
+
+Without a key, the shim signs the person in with OAuth and comes back to the
+address they were at. When the sign-in ends (the app was turned off, or they
+declined), it fires a cancelable `unified:signed-out` event on `window` and goes
+to the sign-in page. An app with unsaved work on the screen cancels it and calls
+`event.detail.signIn()` when the person asks to.
 
 ## Build output
 

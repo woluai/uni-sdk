@@ -6,13 +6,13 @@
 // With no token and no injected backend, `sdk.storage` is unavailable — there is
 // no local browser fallback. See STORAGE-SPEC.md.
 import type { Core } from "../../core/core";
-import { NamespaceSharing } from "../_kv/grants";
 import {
   BackendResolver,
   assertWritableNamespace,
   deriveNamespace,
   requireAvailableBackend,
 } from "../_kv/namespace";
+import { namespaceAccess, notGrantedError } from "../_kv/sharing";
 import { CloudStorageBackend } from "./cloud";
 import { storageError, throwIfAborted } from "./errors";
 import { MemoryBackend } from "./memory";
@@ -38,6 +38,8 @@ import type {
   StoredRef,
   VersionMeta,
 } from "./types";
+
+type AssertAccess = (ns: string, mode: NamespaceMode) => void;
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
@@ -81,7 +83,7 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
     private readonly name: string,
     private readonly schema: CollectionSchema<T>,
     private readonly mode: NamespaceMode,
-    private readonly sharing: NamespaceSharing,
+    private readonly assertAccess: AssertAccess,
   ) {
     this.blobField = schema.blob;
     this.versioned = schema.versioned === true;
@@ -92,12 +94,12 @@ class CollectionImpl<T extends StorageRecord> implements Collection<T> {
   }
 
   private assertReadable(): void {
-    this.sharing.assertLocalAccess(this.ns, "read");
+    this.assertAccess(this.ns, "read");
   }
 
   private assertWritable(): void {
     assertWritableNamespace(this.mode, this.ns, "storage");
-    this.sharing.assertLocalAccess(this.ns, "readwrite");
+    this.assertAccess(this.ns, "readwrite");
   }
 
   private ensure(backend: StorageBackend): Promise<void> {
@@ -376,11 +378,11 @@ class NamespaceImpl implements Namespace {
     private readonly backend: StorageBackend | null,
     readonly id: string,
     readonly mode: NamespaceMode,
-    private readonly sharing: NamespaceSharing,
+    private readonly assertAccess: AssertAccess,
   ) {}
 
   collection<T extends StorageRecord>(name: string, schema: CollectionSchema<T>): Collection<T> {
-    return new CollectionImpl<T>(this.backend, this.id, name, schema, this.mode, this.sharing);
+    return new CollectionImpl<T>(this.backend, this.id, name, schema, this.mode, this.assertAccess);
   }
 }
 
@@ -389,16 +391,14 @@ class NamespaceImpl implements Namespace {
  *
  * `namespace()` opens the calling app's own (read-write) namespace; the
  * namespace id is derived from the client's `appId` (host-stamped per app).
- * `namespace("other-app")` opens another app's data and requires a grant
- * (`sdk.storage.grants.grant`). Local backends enforce grants here;
- * cloud backends let unified-api enforce and map `storage_not_granted`.
+ * `namespace("other-app")` opens another app's data and needs the person's
+ * approval (`app.read:` / `app.write:`), which unified-api enforces.
  */
 export class Storage {
   // Shared resolution machinery: injected backend wins → server-capable clients
   // get a lazily-built (cached) CloudStorageBackend → null (Supabase-only;
   // there is no local browser IndexedDB fallback).
   private readonly resolver: BackendResolver<StorageBackend>;
-  #sharing?: NamespaceSharing;
 
   constructor(private readonly client: Core) {
     this.resolver = new BackendResolver(
@@ -413,32 +413,18 @@ export class Storage {
     return this.resolver.available();
   }
 
-  /**
-   * Grant CRUD for this app's storage namespace. Any marketplace app can
-   * expose its collections to other apps or authenticated agents without
-   * baking domain types into the SDK.
-   */
-  get grants(): NamespaceSharing {
-    this.#sharing ??= new NamespaceSharing({
-      resource: "storage",
-      client: this.client,
-      local: this.localGrantStore(),
-      ownNs: () => this.client.appId,
-    });
-    return this.#sharing;
-  }
-
   /** Open a namespace handle (defaults to the calling app's own namespace). */
   namespace(appId?: string, opts: NamespaceOptions = {}): Namespace {
     const { id, mode } = deriveNamespace(this.client.appId, appId, opts.mode);
-    const sharing = this.grants;
-    sharing.assertLocalAccess(id, mode);
-    return new NamespaceImpl(this.resolver.resolve(), id, mode, sharing);
+    this.assertAccess(id, mode);
+    return new NamespaceImpl(this.resolver.resolve(), id, mode, this.assertAccess);
   }
 
-  private localGrantStore() {
-    if (this.client.grantStore) return this.client.grantStore;
+  /** Only a MemoryBackend checks here; the server checks cloud calls itself. */
+  private readonly assertAccess: AssertAccess = (ns, mode) => {
     const backend = this.client.storageBackend;
-    return backend instanceof MemoryBackend ? backend.grants : null;
-  }
+    if (!(backend instanceof MemoryBackend)) return;
+    const caller = { appId: this.client.appId, kind: this.client.callerKind };
+    if (!namespaceAccess(backend.grants, caller, ns, mode)) throw notGrantedError("storage", ns);
+  };
 }

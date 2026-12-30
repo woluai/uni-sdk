@@ -8,9 +8,15 @@ export interface LiveSocketOptions {
     wsBaseUrl?: string;
     /** Injected for tests / node; defaults to `globalThis.WebSocket`. */
     webSocket?: typeof WebSocket;
+    /**
+     * A socket for one shared item (`<app>/<type>/<id>`, each part encoded), as a
+     * guest opens it. When the server closes it with 4403 it stays closed.
+     */
+    item?: string;
+    onAccessEnded?: () => void;
 }
 export type Listener = (frame: LiveFrame) => void;
-export declare function liveSocketUrl(client: Core, workspaceId: string, explicit?: string): string;
+export declare function liveSocketUrl(client: Core, workspaceId: string, explicit?: string, item?: string): string;
 export declare class LiveSocket {
     private readonly client;
     private readonly workspaceId;
@@ -18,6 +24,7 @@ export declare class LiveSocket {
     /** Server-assigned id for this connection (from `hello`); null while closed. */
     clientId: string | null;
     private ws;
+    private refused;
     private holders;
     private readonly listeners;
     private readonly connectListeners;
@@ -47,6 +54,8 @@ export declare class LiveSocket {
     echo(frame: LiveFrame, from: Listener): void;
     /** Send when connected; false means the caller should use HTTP instead. */
     send(frame: LiveFrame): boolean;
+    /** The server can be reached again: don't sit out the rest of a long wait. */
+    wake(): void;
     private hidden;
     private visibilityChanged;
     private connect;
