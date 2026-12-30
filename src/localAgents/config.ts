@@ -3,10 +3,10 @@
 // The relay half (agent-relay.md) is an ordinary unified-api surface: `GET
 // /api/v1/relay/hosts` over HTTP and a WebSocket whose bearer rides the
 // `Sec-WebSocket-Protocol` value. Both need the SAME credential the caller's
-// `UnifiedAI` already sends — a `uapi_` key, an OAuth access token, an internal
-// JWT — so this module never reads env vars or invents a second auth path. The
-// host wires its client in once with `configureLocalAgents({ client })` and the
-// relay reads through it.
+// `UnifiedAI` already sends — an OAuth access token or an app-token JWT — so
+// this module never reads env vars or invents a second auth path. The host wires
+// its client in once with `configureLocalAgents({ client })` and the relay reads
+// through it.
 //
 // The loopback bridge half needs none of this: it is authenticated by its own
 // pairing token and works signed-out.

@@ -152,6 +152,8 @@ describe("sdk.projects.addLink", () => {
     add({ item: REF, snapshot: { content: "x" } });
     // @ts-expect-error one of the two is needed
     add({ label: "x" });
-    expect(add({ targetApp: "docs", targetKind: "file", path: "a", artifactType: "file" }).item).toBeUndefined();
+    expect(
+      add({ targetApp: "docs", targetKind: "file", path: "a", artifactType: "file" }).item,
+    ).toBeUndefined();
   });
 });

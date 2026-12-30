@@ -220,8 +220,7 @@ manifest, search-provider, and host-limits contract).
 
 When both `token` and `appId` are supplied, `token` selects trusted-token
 authentication while `appId` still namespaces `sdk.storage` and `sdk.fs`,
-and is sent as `X-Unified-App` so a shared `uapi_` testing key can attribute
-usage per app.
+and is sent as `X-Unified-App`.
 The browser entry cannot run OAuth: `appId` without `token` does not
 authenticate there.
 
@@ -496,7 +495,7 @@ extend `UnifiedAIError` (itself a `UnifiedError`), which adds `body`,
 | `BadRequestError`        | 400  | request rejected as invalid                                    | —            |
 | `AuthenticationError`    | 401  | credential missing, invalid, or expired — refresh may help     | —            |
 | `UnifiedAIAuthError`     | 401  | the SDK's own refresh flow failed, or a retried 401 still 401'd; extends `AuthenticationError` | — |
-| `ForbiddenError`         | 403  | credential accepted but not permitted (app-scoped token, disabled key) — terminal, refreshing won't help | — |
+| `ForbiddenError`         | 403  | credential accepted but not permitted (app-scoped token) — terminal, refreshing won't help | — |
 | `NotFoundError`          | 404  | no such resource (model, file, conversation, …)                | —            |
 | `DeprecatedModelError`   | 410  | model retired; keyed off body `code: "model_deprecated"`, not the status alone (410 is also used for expired upload sessions) — switch models | `isDeprecated` |
 | `RateLimitError`         | 429  | transient throttling — wait and retry                          | `retryAfter` (seconds) |
@@ -566,7 +565,7 @@ try {
   } else if (err instanceof ForbiddenError) {
     console.error("Credential not permitted for this operation");
   } else if (err instanceof AuthenticationError) {
-    console.error("API key invalid or revoked");
+    console.error("Credential invalid or expired");
   } else if (err instanceof BadRequestError) {
     console.error("Request rejected:", err.body);
   } else if (err instanceof ServerError) {

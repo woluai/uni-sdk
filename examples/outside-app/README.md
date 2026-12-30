@@ -30,7 +30,7 @@ write that comes back, and shows an unsigned request refused.
 Wolu calls public https only, so deploy `server.ts` (or tunnel to it), then:
 
 ```sh
-UNIFIEDAI_API_KEY=uapi_... ENDPOINT_URL=https://todo.example.com bun examples/outside-app/register.ts
+WOLU_SESSION_TOKEN=... ENDPOINT_URL=https://todo.example.com bun examples/outside-app/register.ts
 bun examples/outside-app/server.ts
 ```
 

@@ -828,9 +828,9 @@ export class UnifiedAI extends Core {
     // token would be rejected by most backends.
     if (accessToken) h.authorization = `Bearer ${accessToken}`;
     if (hasBody) h["content-type"] = "application/json";
-    // Per-app attribution for shared uapi_ testing keys. unified-api honors
-    // this only on own-credential API keys; JWT `app` claims and OAuth
-    // client_id ignore it. Empty appId (unscoped client) omits the header.
+    // Names the calling app. unified-api honors this only on a local gateway
+    // running with auth bypass; JWT `app` claims and OAuth client_id ignore it.
+    // Empty appId (unscoped client) omits the header.
     const appId = this.appId.trim();
     if (appId) h["x-unified-app"] = appId;
     if (this.callerKind === "agent") h["x-unified-caller"] = "agent";

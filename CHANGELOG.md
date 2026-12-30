@@ -144,6 +144,9 @@
 
 ### Fixed
 
+- **A live document keeps every queued edit across a reconnect.** If the socket
+  came back while an append was on its way over HTTP, both confirmed it, and the
+  second confirmation removed the next edit from the queue unsent.
 - **The node client signs in at `wolu.ai` by default.** The old default
   addresses, `web.unifiedai.app` and `api.unifiedai.app`, no longer exist. (a949586)
 - **Security: `web_fetch` blocks disguised private addresses.** A trailing dot

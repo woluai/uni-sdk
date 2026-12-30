@@ -160,7 +160,7 @@ export declare class ServerError extends UnifiedAIError {
 export declare function isPlanRequiredBody(body: unknown): boolean;
 /**
  * Distinguish quota exhaustion from generic throttling. unified-api's
- * `apiKeyAuthPlugin` emits `{message: "Usage limit exceeded..."}` for
+ * auth plugin emits `{message: "Usage limit exceeded..."}` for
  * billing-window exhaustion; its in-memory rate limiter emits
  * `{error: "rate_limited"}` for transient throttling.
  *

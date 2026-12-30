@@ -1,10 +1,10 @@
-// Tell the real Wolu about the app, once, with your own `uapi_` key, and make a
-// first list. ENDPOINT_URL is where `server.ts` is reachable (public https).
+// Tell the real Wolu about the app, once, signed in as yourself, and make a
+// first list. WOLU_SESSION_TOKEN is your own session's access token; ENDPOINT_URL is where `server.ts` is reachable (public https).
 import { UnifiedAI } from "@unifiedai/sdk";
 import { APP_ID, actions, itemTypes } from "./app";
 
-const { UNIFIEDAI_API_KEY: token, ENDPOINT_URL: endpointUrl } = process.env;
-if (!token || !endpointUrl) throw new Error("Set UNIFIEDAI_API_KEY and ENDPOINT_URL");
+const { WOLU_SESSION_TOKEN: token, ENDPOINT_URL: endpointUrl } = process.env;
+if (!token || !endpointUrl) throw new Error("Set WOLU_SESSION_TOKEN and ENDPOINT_URL");
 
 const sdk = new UnifiedAI({ token });
 
