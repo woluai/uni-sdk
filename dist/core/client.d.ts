@@ -1,22 +1,23 @@
 import { Actions } from "../resources/actions.js";
-import { Agent } from "../resources/agent.js";
-import { Artifacts } from "../resources/artifacts.js";
+import { Agent } from "../resources/agent/index.js";
+import { AppAccess } from "../resources/appAccess.js";
 import { Audio } from "../resources/audio.js";
 import { Chat } from "../resources/chat.js";
 import { Decisions } from "../resources/decisions.js";
 import { Embeddings } from "../resources/embeddings.js";
 import { Files } from "../resources/files.js";
-import { Fs } from "../resources/fs.js";
+import { Fs } from "../resources/fs/index.js";
 import { Helpers } from "../resources/helpers.js";
 import { Images } from "../resources/images.js";
-import { Memory } from "../resources/memory.js";
+import { Items } from "../resources/items.js";
+import { Memories } from "../resources/memories.js";
 import { Messages } from "../resources/messages.js";
 import { Models } from "../resources/models.js";
 import { Projects } from "../resources/projects.js";
 import { References } from "../resources/references.js";
 import { Responses } from "../resources/responses.js";
-import { Storage } from "../resources/storage.js";
-import { Sync } from "../resources/sync.js";
+import { Storage } from "../resources/storage/index.js";
+import { Sync } from "../resources/sync/index.js";
 import { Usage } from "../resources/usage.js";
 import { Users } from "../resources/users.js";
 import { Videos } from "../resources/videos.js";
@@ -61,31 +62,18 @@ export declare class UnifiedAI extends Core {
      * a `uniref://` handle (or linkId) to a portion snapshot or a live artifact.
      */
     get references(): References;
+    /** Items of every app (`sdk.items`): list, read, rename, edit, share, pictures. */
+    get items(): Items;
     /**
-     * Artifacts (`sdk.artifacts`). The cross-app export contract — publish a
-     * canonical, self-contained snapshot of an app's work (design/doc/sheet) that
-     * chat, other apps, and external agents can consume. Versions are whole
-     * snapshots; `resolveRef` reads an `artifact://<id>@<v>` reference.
-     *
-     * @deprecated The server routes (`/api/v1/artifacts`) are removed; every call
-     * fails. Use `sdk.projects` links and `sdk.references.resolve` instead.
+     * Wolu's memory of the person (`sdk.memories`): search and suggest. Needs the
+     * `memory.read` / `memory.suggest` access.
      */
-    get artifacts(): Artifacts;
+    get memories(): Memories;
+    /** What each app may do (`sdk.appAccess`). For the person's own sign-in. */
+    get appAccess(): AppAccess;
     /**
-     * Agent memory (`sdk.memory`). The server-side append-only ledger — append
-     * events (the server stamps taint origin + applied/proposed status from the
-     * credential), sync since a cursor, and lexically query. Standalone-app parity
-     * with the desktop shell's memory.
-     *
-     * @deprecated The server ledger (`/api/v1/memory/events`) is removed; every call
-     * fails. Memory lives in app-namespaced storage (`sdk.storage`).
-     */
-    get memory(): Memory;
-    /**
-     * Cross-app actions (`sdk.actions`). Declare this app's ActionSpecs and SERVE
-     * invocations over a pull channel (`serve(handlers)` polls, runs, responds) — or
-     * INVOKE another app's action (`invoke` + `awaitResult`). Offline apps report as
-     * unavailable so callers can fall back to artifacts.
+     * App actions (`sdk.actions`): run one on the account, or register your app and
+     * the actions Wolu calls its endpoint with.
      */
     get actions(): Actions;
     /**
@@ -93,7 +81,7 @@ export declare class UnifiedAI extends Core {
      * swappable backend — the server-backed Cloud store (unified-api → Supabase)
      * when a token is configured, or a host-injected backend. Requires a token (or
      * an injected backend): there is no local browser fallback. Cross-app and
-     * agent access go through {@link Storage.grants}. Cloud paths are Pro-gated
+     * agent access go through sharing grants. Cloud paths are Pro-gated
      * (`PlanRequiredError`).
      */
     get storage(): Storage;

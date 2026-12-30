@@ -18,6 +18,8 @@ const ROOT = join(import.meta.dir, "..");
 const BUNDLES = [
   { path: join(ROOT, "dist", "index.browser.js"), build: "bun run build:browser" },
   { path: join(ROOT, "dist", "app", "index.js"), build: "bun run build:app" },
+  // An app's action endpoint runs on Cloudflare Workers too.
+  { path: join(ROOT, "dist", "server", "index.js"), build: "bun run build:server" },
 ];
 
 interface Check {

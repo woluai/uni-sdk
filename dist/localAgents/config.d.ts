@@ -40,7 +40,7 @@ export declare function unifiedApiUrl(): string;
  * in the documented order: explicit `wsBaseUrl` → the client's own absolute
  * `apiUrl` → the page origin (a dev proxy).
  *
- * `Core.apiUrl` is an ORIGIN (`https://api.unifiedai.app`) — the version prefix
+ * `Core.apiUrl` is an ORIGIN (`https://wolu.ai`) — the version prefix
  * lives in each path (`/api/v1/models`). The relay is mounted under both
  * `/v1/relay` and `/api/v1/relay`; `/api/v1` is the one a dev proxy already
  * forwards, so it is appended here unless the configured base carries a version

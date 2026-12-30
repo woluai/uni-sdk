@@ -61,7 +61,7 @@ async function bindYDoc(doc, ydoc, opts = {}) {
   applyMerged(ydoc, contentOf(loaded));
   if (loaded.updates.some(isMarker))
     await resync(loaded.seq);
-  if (opts.seed && loaded.seq === 0 && !loaded.snapshot) {
+  if (opts.seed && loaded.seq === 0 && !loaded.snapshot && !doc.readOnly) {
     const scratch = new Y.Doc;
     opts.seed(scratch);
     const update = Y.encodeStateAsUpdate(scratch);
@@ -75,7 +75,7 @@ async function bindYDoc(doc, ydoc, opts = {}) {
     }
   }
   const maybeCompact = () => {
-    if (compacting || doc.seq - doc.snapshotSeq < compactEvery)
+    if (compacting || doc.readOnly || doc.seq - doc.snapshotSeq < compactEvery)
       return;
     compacting = true;
     doc.snapshot(Y.encodeStateAsUpdate(ydoc), doc.seq).catch(() => {}).finally(() => {
@@ -132,5 +132,5 @@ export {
   bindYDoc
 };
 
-//# debugId=7E0132E3F842320064756E2164756E21
+//# debugId=C1775AD690D6ABD964756E2164756E21
 //# sourceMappingURL=index.js.map

@@ -16,8 +16,8 @@
 // bundler and NodeNext, so every consumer is covered. The runtime JS bundles are
 // single flat files with no relative imports, so only `.d.ts` need this.
 
-import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 const DIST = join(import.meta.dir, "..", "dist");
 
@@ -31,10 +31,14 @@ function needsExtension(spec: string): boolean {
   return !/\.(js|json)$/.test(spec);
 }
 
-function rewrite(source: string): string {
-  return source.replace(SPECIFIER, (match, head: string, spec: string, tail: string) =>
-    needsExtension(spec) ? `${head}${spec}.js${tail}` : match,
-  );
+// `./storage` naming a folder means its index: `./storage.js` would resolve to
+// nothing and the type would silently become `any`.
+function rewrite(source: string, from: string): string {
+  return source.replace(SPECIFIER, (match, head: string, spec: string, tail: string) => {
+    if (!needsExtension(spec)) return match;
+    const folder = !existsSync(join(from, `${spec}.d.ts`)) && existsSync(join(from, spec));
+    return `${head}${spec}${folder ? "/index" : ""}.js${tail}`;
+  });
 }
 
 function walk(dir: string): string[] {
@@ -50,7 +54,7 @@ function walk(dir: string): string[] {
 let patched = 0;
 for (const file of walk(DIST)) {
   const before = readFileSync(file, "utf8");
-  const after = rewrite(before);
+  const after = rewrite(before, dirname(file));
   if (after !== before) {
     writeFileSync(file, after);
     patched += 1;

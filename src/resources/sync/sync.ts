@@ -3,11 +3,13 @@
 // handle) and threads through the host-injected `SnapshotBackend` (if any). The
 // engine itself works online-only when no backend is present — there is no
 // browser persistence fallback. See PROTOCOL.md ("Sync").
-//
-// `sdk.sync.grants` is the namespace-sharing surface: any marketplace app can
-// expose its `ns` (e.g. `"planner"`) to other apps and authenticated agents.
+
 import type { Core } from "../../core/core";
-import { NamespaceSharing } from "../_kv/grants";
+import type { ItemType } from "../declare";
+import type { ItemRef } from "../itemRef";
+import { Items } from "../items";
+import { SyncDoc } from "./doc";
+import { LiveSocket } from "./live";
 import type {
   SnapshotBackend,
   SyncDeltaOptions,
@@ -23,27 +25,8 @@ interface WorkspaceListResponse {
 
 export class Sync {
   private readonly workspaces = new Map<string, WorkspaceSync>();
-  #sharing?: NamespaceSharing;
 
   constructor(private readonly client: Core) {}
-
-  /**
-   * Grant CRUD for this app's sync namespace. Grants are namespace-scoped
-   * (not workspace-scoped): the owning app publishes access to its `ns`.
-   * With `grantStore` injected (local UnifiedApp), CRUD stays in-process.
-   * Otherwise HTTP to unified-api / FakeSyncServer.
-   */
-  get grants(): NamespaceSharing {
-    if (!this.#sharing) {
-      this.#sharing = new NamespaceSharing({
-        resource: "sync",
-        client: this.client,
-        local: this.client.grantStore ?? null,
-        ownNs: () => this.client.appId,
-      });
-    }
-    return this.#sharing;
-  }
 
   /**
    * List the workspaces the authenticated caller belongs to (id, name, kind,
@@ -102,6 +85,35 @@ export class Sync {
       this.workspaces.set(workspaceId, ws);
     }
     return ws;
+  }
+
+  /**
+   * Open the live document of an item, wherever it is: your own, or one shared
+   * with you from someone else's workspace. `type` is its declared item type (the
+   * app's own). Then `load()` it, or `bindYDoc` it; see `role`, `readOnly` and
+   * `onAccess`. Call `close()` when done. `opts` also applies to the owner's
+   * workspace socket only on the first call for that workspace.
+   */
+  async openItem(
+    ref: ItemRef,
+    type: Pick<ItemType, "collection">,
+    opts: Pick<WorkspaceSyncOptions, "wsBaseUrl" | "webSocket"> = {},
+  ): Promise<SyncDoc> {
+    const items = new Items(this.client);
+    const item = {
+      role: (await items.get(ref)).role,
+      refresh: async () => (await items.get(ref)).role,
+    };
+    const docRef = { ns: ref.app, collection: type.collection, id: ref.id };
+    if (item.role === "owner") return this.workspace(ref.workspaceId, opts).doc(docRef, item);
+    // Anyone else gets a socket for this one document.
+    const socket = new LiveSocket(this.client, ref.workspaceId, {
+      ...opts,
+      item: [ref.app, ref.type, ref.id].map(encodeURIComponent).join("/"),
+      onAccessEnded: () => doc.end(),
+    });
+    const doc = new SyncDoc(this.client, ref.workspaceId, docRef, socket, () => {}, item);
+    return doc;
   }
 
   private resolveBackend(): SnapshotBackend | null {

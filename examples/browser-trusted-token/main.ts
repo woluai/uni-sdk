@@ -8,7 +8,7 @@
 import { UnifiedAI } from "../../src/index";
 
 // Point at a local gateway during development if you have one running.
-const API_URL = "https://api.unifiedai.app";
+const API_URL = "https://wolu.ai";
 
 const $ = <T extends HTMLElement>(id: string): T => {
   const el = document.getElementById(id);

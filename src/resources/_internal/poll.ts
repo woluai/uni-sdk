@@ -1,5 +1,5 @@
 // Shared abortable sleep + generic poll loop used by resources that wait on
-// server-side jobs (videos.waitUntilReady, actions.awaitResult) and by retry
+// server-side jobs (videos.waitUntilReady) and by retry
 // backoff (chunked uploads). Browser-safe: no node imports, no .unref().
 
 function defaultAbortError(): Error {

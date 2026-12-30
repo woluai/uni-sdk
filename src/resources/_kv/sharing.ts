@@ -1,11 +1,6 @@
-// Generic namespace sharing — the capability layer that lets any marketplace
-// app expose its namespaced storage/sync data to (a) other apps and
-// (b) authenticated agents. Domain-agnostic: no planner (or any app) types.
-//
-// Isolation by default: a caller always has read-write on its own namespace
-// (`client.appId`). Cross-app and agent access require an explicit grant,
-// enforced locally for injected backends (MemoryBackend / FakeSyncServer) and
-// at unified-api for the Cloud backends. See PROTOCOL.md §Namespace sharing.
+// Namespace grants as the test doubles (MemoryBackend, FakeSyncServer) keep and
+// check them: a caller always has read-write on its own namespace
+// (`client.appId`), and needs a grant for any other. The server enforces its own.
 import { subsystemError } from "../../core/errors";
 import type { KvNamespaceMode } from "./namespace";
 
@@ -33,22 +28,6 @@ export interface NamespaceGrant {
   mode: NamespaceGrantMode;
   createdAt: number;
   updatedAt: number;
-}
-
-export interface NamespaceGrantInput {
-  /**
-   * Namespace to share. Omit to share the calling app's own namespace
-   * (`client.appId`). A caller may only grant its own namespace.
-   */
-  ns?: string;
-  grantee: NamespaceGrantee;
-  /** Defaults to `"read"`. Cross-app write grants are allowed but uncommon. */
-  mode?: NamespaceGrantMode;
-}
-
-export interface ListNamespaceGrantsOptions {
-  /** Restrict to one namespace. Defaults to the calling app's own. */
-  ns?: string;
 }
 
 /** Caller identity used when checking a grant (host-stamped, never self-declared). */

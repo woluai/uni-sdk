@@ -1,4 +1,5 @@
 import type { Core } from "../core/core.js";
+import type { ItemRef } from "./itemRef.js";
 export type TargetKind = "object" | "file";
 /** A user-owned project container. */
 export interface Project {
@@ -25,6 +26,13 @@ export interface ProjectLink {
     label: string | null;
     role: string;
     addedByApp: string;
+    /**
+     * The item linked, to read or open through `sdk.items`: set for every record
+     * of a declared type, however it was added. Null for a file. A link added by
+     * item has `collection: null`. Opening may fail (`item_not_found`) when the
+     * item was deleted or isn't shared with the person any more.
+     */
+    item: ItemRef | null;
     /** True when a portion snapshot was captured at link time. */
     hasSnapshot: boolean;
     snapshotPreview: string | null;
@@ -64,7 +72,20 @@ export interface AddLinkInput {
     addedByApp?: string;
     /** For a PORTION link, the app-extracted bytes to snapshot at link time. */
     snapshot?: SnapshotInput;
+    /** Naming an item is the other form, `AddItemLinkInput`. */
+    item?: never;
 }
+/**
+ * Add an item by its address: the server finds the rest. None of
+ * `AddLinkInput`'s other fields go with it. The whole item is linked, so
+ * `item.fragment` is not kept.
+ */
+export type AddItemLinkInput = {
+    item: ItemRef;
+    /** Kept with the link, and all that shows of it once the item can't be read. */
+    label?: string;
+    role?: string;
+} & Partial<Record<Exclude<keyof AddLinkInput, "item" | "label" | "role">, never>>;
 export interface ListProjectsOptions {
     archived?: boolean;
     signal?: AbortSignal;
@@ -87,11 +108,15 @@ export declare class Projects {
     /** List the artifacts (and portions) attached to a project. */
     links(projectId: string): Promise<ProjectLink[]>;
     /**
-     * Attach an artifact to a project. Pass `snapshot` to capture a PORTION (the
-     * app extracts the component/snippet bytes itself and supplies them here);
-     * omit it to link the whole artifact (resolved live).
+     * Add an item to a project (`{ item }`), for the project's owner. Adding one
+     * that is already there returns its link. Fails with `item_not_found` when the
+     * person can't read the item; an app also needs `projects`.
+     *
+     * Or attach a file or a portion (`{ targetApp, targetKind, … }`): pass
+     * `snapshot` to capture a PORTION (the app extracts the component/snippet bytes
+     * itself and supplies them here); omit it to link the whole artifact.
      */
-    addLink(projectId: string, input: AddLinkInput): Promise<ProjectLink>;
+    addLink(projectId: string, input: AddLinkInput | AddItemLinkInput): Promise<ProjectLink>;
     /** Detach an artifact from a project. Returns whether a row existed. */
     removeLink(projectId: string, linkId: string): Promise<boolean>;
     /** List a project's members (owner or a member may read). */

@@ -287,16 +287,12 @@ by malice.
 - **Identity is host-stamped.** The host knows which app a brokered SDK belongs to (same mechanism that scopes
   app-tokens) and stamps that identity on every storage call in the trusted layer. The SDK-level `ns` is a hint;
   **Rust / unified-api re-derives and enforces.**
-- **Cross-app access is a grant, not a manifest-only capability.** The owning app publishes a grant via
-  `sdk.storage.grants.grant({ grantee, mode })` (wire: `POST /storage/grants`). Grantees are
-  `{ type: "app", appId }` (another marketplace app) or `{ type: "agent" }` (authenticated agents).
-  `namespace("other-app")` without a grant → `storage_not_granted`. See PROTOCOL.md §Namespace sharing.
-- **Writes stay owner-only unless a `readwrite` grant exists** and the consumer opens
-  `{ mode: "readwrite" }`. Sharing defaults to publish/consume.
-- **Enforcement location:** injected backends (MemoryBackend) and a host
-  `grantStore` enforce in the SDK (local UnifiedApp/desktop path — no production
-  API). The Cloud backend lets unified-api enforce and maps
-  `403 { code: "storage_not_granted" }`. Never trust app JS to scope itself.
+- **Cross-app access is the person's yes.** An app asks for `app.read:<app>` /
+  `app.write:<app>` (PROTOCOL.md §Access); without it the server refuses.
+  Writing also means opening the namespace with `{ mode: "readwrite" }`.
+- **Enforcement location:** the server. An injected `MemoryBackend` refuses the
+  same way from the grants a test puts in it (`storage_not_granted`). Never trust
+  app JS to scope itself.
 - **Cloud persistence is Pro-gated.** Free (`plans.id = 0`) hitting `/storage/*`
   gets `403 plan_required` (`PlanRequiredError`). Injected local backends are
   not gated. Local-dev models the gate with `FakeSyncServer({ cloudPlanId: 0 })`;

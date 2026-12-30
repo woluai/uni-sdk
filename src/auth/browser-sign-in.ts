@@ -2,6 +2,7 @@ import { challengeFor, generateState, generateVerifier } from "../core/_internal
 import { postTokenGrant } from "../core/_internal/token-endpoint";
 import type { TokenSet } from "../core/_internal/tokens";
 import { UnifiedError } from "../core/errors";
+import type { AccessScope } from "../resources/declare";
 
 export interface LoopbackHandle {
   readonly redirectUri: string;
@@ -22,6 +23,11 @@ export interface BrowserSignInArgs {
   readonly fetch?: typeof globalThis.fetch;
   readonly openUrl: OpenUrl;
   readonly loopback: LoopbackServer;
+  /**
+   * Ask for these scopes (a first-use request). Without it the person is asked
+   * for the install scopes the app declares.
+   */
+  readonly scope?: readonly AccessScope[];
   /** Stops waiting for the browser; rejects with `aborted`. */
   readonly signal?: AbortSignal;
 }
@@ -54,6 +60,7 @@ export async function signInWithBrowser(args: BrowserSignInArgs): Promise<TokenS
     url.searchParams.set("code_challenge", challenge);
     url.searchParams.set("code_challenge_method", "S256");
     url.searchParams.set("state", state);
+    if (args.scope?.length) url.searchParams.set("scope", args.scope.join(" "));
     if (!signal?.aborted) await openUrl(url.toString());
     const code = await Promise.race([stopped, handle.waitForCode(state)]);
     return await postTokenGrant({

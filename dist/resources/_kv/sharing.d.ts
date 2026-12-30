@@ -28,20 +28,6 @@ export interface NamespaceGrant {
     createdAt: number;
     updatedAt: number;
 }
-export interface NamespaceGrantInput {
-    /**
-     * Namespace to share. Omit to share the calling app's own namespace
-     * (`client.appId`). A caller may only grant its own namespace.
-     */
-    ns?: string;
-    grantee: NamespaceGrantee;
-    /** Defaults to `"read"`. Cross-app write grants are allowed but uncommon. */
-    mode?: NamespaceGrantMode;
-}
-export interface ListNamespaceGrantsOptions {
-    /** Restrict to one namespace. Defaults to the calling app's own. */
-    ns?: string;
-}
 /** Caller identity used when checking a grant (host-stamped, never self-declared). */
 export interface SharingCaller {
     appId: string;

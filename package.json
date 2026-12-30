@@ -45,6 +45,11 @@
       "import": "./dist/testing/index.js",
       "default": "./dist/testing/index.js"
     },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js",
+      "default": "./dist/server/index.js"
+    },
     "./yjs": {
       "types": "./dist/yjs/index.d.ts",
       "import": "./dist/yjs/index.js",
@@ -91,7 +96,7 @@
   "scripts": {
     "clean": "rm -rf dist docs",
     "logos": "bun run scripts/generate-logos.ts",
-    "build": "bun run clean && bun run logos && bun run build:browser && bun run build:node && bun run build:logos-entry && bun run build:testing && bun run build:yjs && bun run build:app && bun run build:app-testkit && bun run build:dev-host-api && bun run build:embed && bun run build:host-api && bun run build:vite && bun run build:types && bun run build:fixup-dts && bun run build:verify",
+    "build": "bun run clean && bun run logos && bun run build:browser && bun run build:node && bun run build:logos-entry && bun run build:testing && bun run build:yjs && bun run build:server && bun run build:app && bun run build:app-testkit && bun run build:dev-host-api && bun run build:embed && bun run build:host-api && bun run build:vite && bun run build:types && bun run build:fixup-dts && bun run build:verify",
     "prepare": "bun run scripts/prepare.ts",
     "build:browser": "bun build ./src/index.ts --outdir dist --target browser --format esm --minify --sourcemap --entry-naming index.browser.js",
     "build:node": "bun build ./src/node/index.ts --outdir dist/node --target node --format esm --sourcemap --external @napi-rs/keyring --entry-naming index.js",
@@ -118,6 +123,7 @@
     "demo": "bun install && bun examples/demo-app/run-app.ts",
     "changeset": "changeset",
     "release": "bun run build && changeset publish",
+    "build:server": "bun build ./src/server/index.ts --outdir dist/server --target browser --format esm --sourcemap --entry-naming index.js",
     "build:yjs": "bun build ./src/yjs/index.ts --outdir dist/yjs --target browser --format esm --sourcemap --external yjs --entry-naming index.js"
   },
   "devDependencies": {

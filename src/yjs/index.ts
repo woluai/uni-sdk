@@ -7,6 +7,10 @@
 //   …
 //   binding.unbind(); doc.close();
 //
+// An item (yours or shared with you) is opened with `sdk.sync.openItem(ref, type)`
+// and bound the same way. For a viewer nothing is stored: make the editor
+// read-only when `doc.readOnly`, and watch `doc.onAccess`.
+//
 // Local Y.Doc updates are batched per microtask, merged, and appended. Remote
 // updates are applied with `REMOTE_ORIGIN`, so they are never sent back and a
 // Y.UndoManager tracking local origins ignores them. Every `compactEvery`
@@ -128,7 +132,7 @@ export async function bindYDoc(
   applyMerged(ydoc, contentOf(loaded));
   if (loaded.updates.some(isMarker)) await resync(loaded.seq);
 
-  if (opts.seed && loaded.seq === 0 && !loaded.snapshot) {
+  if (opts.seed && loaded.seq === 0 && !loaded.snapshot && !doc.readOnly) {
     const scratch = new Y.Doc();
     opts.seed(scratch);
     const update = Y.encodeStateAsUpdate(scratch);
@@ -142,7 +146,7 @@ export async function bindYDoc(
   }
 
   const maybeCompact = () => {
-    if (compacting || doc.seq - doc.snapshotSeq < compactEvery) return;
+    if (compacting || doc.readOnly || doc.seq - doc.snapshotSeq < compactEvery) return;
     compacting = true;
     doc
       .snapshot(Y.encodeStateAsUpdate(ydoc), doc.seq)

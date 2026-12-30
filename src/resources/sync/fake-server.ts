@@ -11,12 +11,7 @@
 import { bytesToBase64 } from "../../core/_internal/base64";
 import { pkOf } from "../_kv/keys";
 import type { SyncedRecordFields } from "../_kv/records";
-import {
-  MemoryGrantStore,
-  type NamespaceGrantee,
-  type SharingCaller,
-  namespaceAccess,
-} from "../_kv/sharing";
+import { MemoryGrantStore, type SharingCaller, namespaceAccess } from "../_kv/sharing";
 import { PLAN_FREE_ID } from "../usage";
 import { nextMetadata } from "./merge";
 import type { SyncApplyResult } from "./types";
@@ -128,7 +123,7 @@ export interface FakeSyncServerOptions {
    */
   cloudPlanId?: number;
   /**
-   * Share this grant table with `MemoryBackend` / `UnifiedAI({ grantStore })`
+   * Share this grant table with `MemoryBackend`
    * in the same local host process. Omit to create a private table.
    */
   grants?: MemoryGrantStore;
@@ -506,11 +501,6 @@ export class FakeSyncServer {
       return this.listWorkspaces();
     }
 
-    // Namespace grants (also static — not scoped to a workspace id).
-    if (parts.length >= si + 2 && parts[si + 1] === "grants") {
-      return this.handleGrants(method, parts.slice(si + 2), init, caller, url);
-    }
-
     if (parts.length < si + 3) return errorResponse(404, "route_not_found");
     const workspaceId = decodeURIComponent(parts[si + 1] ?? "");
     const action = parts[si + 2];
@@ -734,41 +724,6 @@ export class FakeSyncServer {
   private nsVisible(caller: SharingCaller, ns: string, mode: "read" | "readwrite"): boolean {
     if (!caller.appId.trim()) return true;
     return namespaceAccess(this.grants, caller, ns, mode);
-  }
-
-  private handleGrants(
-    method: string,
-    rest: string[],
-    init: RequestInit | undefined,
-    caller: SharingCaller,
-    url: URL,
-  ): Response {
-    const own = caller.appId.trim();
-    if (!own) return errorResponse(400, "invalid_input");
-    if (rest.length === 0 && method === "GET") {
-      const ns = (url.searchParams.get("ns") ?? "").trim() || own;
-      if (ns !== own) return errorResponse(400, "invalid_input");
-      return jsonResponse(200, { grants: this.grants.list(ns) });
-    }
-    if (rest.length === 0 && method === "POST") {
-      const body = readBody<{ ns?: unknown; grantee?: NamespaceGrantee; mode?: unknown }>(init);
-      if (body instanceof Response) return body;
-      const ns = typeof body.ns === "string" && body.ns.trim() ? body.ns.trim() : own;
-      if (ns !== own || !body.grantee) return errorResponse(400, "invalid_input");
-      const mode = body.mode === "readwrite" ? "readwrite" : "read";
-      try {
-        return jsonResponse(200, this.grants.upsert(ns, body.grantee, mode));
-      } catch {
-        return errorResponse(400, "invalid_input");
-      }
-    }
-    if (rest.length === 1 && method === "DELETE") {
-      const id = decodeURIComponent(rest[0] ?? "");
-      const g = this.grants.get(id);
-      if (g && g.ns !== own) return errorResponse(403, "forbidden");
-      return jsonResponse(200, { revoked: this.grants.delete(id) });
-    }
-    return errorResponse(404, "route_not_found");
   }
 }
 

@@ -73,13 +73,22 @@ import { getProviderLogo, getModelLogo, listProviderLogos } from "@unifiedai/sdk
 import type { LogoTheme, ProviderLogoInput, ModelLogoInput } from "@unifiedai/sdk/logos";
 
 // Test doubles — never ship in production bundles
-import { FakeSyncServer, createLocalSharingRuntime } from "@unifiedai/sdk/testing";
-import type { FakeSyncServerOptions, LocalSharingRuntime } from "@unifiedai/sdk/testing";
+import { FakeSyncServer } from "@unifiedai/sdk/testing";
+import type { FakeSyncServerOptions } from "@unifiedai/sdk/testing";
 ```
 
 > **Breaking (unreleased):** the logo helpers and `FakeSyncServer` were
 > previously exported from the root/node entries. Import them from
 > `@unifiedai/sdk/logos` and `@unifiedai/sdk/testing` now.
+
+Building an **app that connects to Wolu** (its items in chat, projects and other
+apps, its actions run by chat)? See [APP_GUIDE.md](APP_GUIDE.md#build-an-app)
+and [`examples/outside-app`](examples/outside-app/README.md). Its server side is
+its own entry, for Cloudflare Workers, Bun and Node:
+
+```ts
+import { createActionHandler, write } from "@unifiedai/sdk/server";
+```
 
 Building an **embedded marketplace app** for the UnifiedApp shell? That's a
 first-class SDK surface with its own subpaths:
@@ -233,7 +242,7 @@ Runnable examples use the working-tree source directly:
 import { UnifiedAI } from "@unifiedai/sdk";
 
 const sdk = new UnifiedAI({
-  apiUrl: "https://api.unifiedai.app",
+  apiUrl: "https://wolu.ai",
   // Static string, or async function called on every request.
   token: async () => readBearerFromSession(),
 });
@@ -591,14 +600,15 @@ constructed on first access, so `sdk.chat` alone doesn't pay for the other 20.
 | `sdk.usage` | Account usage stats (tokens, costs) + subscription plan details. |
 | `sdk.users` | Authenticated profile (`me()`) and public user lookup by id(s). |
 | `sdk.helpers` | Stateless multimodal helpers — source normalization, part construction. |
-| `sdk.projects` | Cross-app projects — user-owned containers gathering work from many apps. |
+| `sdk.projects` | Cross-app projects — user-owned containers gathering work from many apps. Add an item with `addLink(projectId, { item })`; open a link through `link.item`. |
 | `sdk.references` | Resolve `uniref://` project links back into renderable content. |
-| `sdk.artifacts` | Canonical, versioned snapshots of app work (docs, sheets, designs). |
-| `sdk.memory` | Append-only agent-memory ledger with server-stamped taint origin. |
-| `sdk.actions` | Cross-app action registry — declare `ActionSpec`s, serve or invoke actions. |
-| `sdk.storage` | App-namespaced typed collections + blobs (see [`STORAGE-SPEC.md`](STORAGE-SPEC.md)). Cross-app/agent access via `sdk.storage.grants`. |
+| `sdk.items` | Every app's items: list, read, rename, edit, share, pictures. |
+| `sdk.memories` | Search what Wolu remembers about the person; suggest a memory. |
+| `sdk.appAccess` | What each app may do (for Wolu's own clients). |
+| `sdk.actions` | Run an app action on the person's account; register your app and its actions. |
+| `sdk.storage` | App-namespaced typed collections + blobs (see [`STORAGE-SPEC.md`](STORAGE-SPEC.md)). Another app's data takes `app.read:` / `app.write:`. |
 | `sdk.fs` | App-namespaced jailed file workspace — read/write/edit a directory tree. |
-| `sdk.sync` | Per-workspace sync engine: bootstrap/delta hydration + optimistic writes (see [`PROTOCOL.md`](PROTOCOL.md) §Sync; `FakeSyncServer` ships in `@unifiedai/sdk/testing`). Namespace grants: `sdk.sync.grants`. |
+| `sdk.sync` | Per-workspace sync engine: bootstrap/delta hydration + optimistic writes (see [`PROTOCOL.md`](PROTOCOL.md) §Sync; `FakeSyncServer` ships in `@unifiedai/sdk/testing`). `openItem()` opens a shared live document. |
 | `sdk.agent` | Unopinionated tool-loop scaffolding — run a model over app-supplied tools. Opt-in packs: `fsTools(ns)`, `storageTools(ns)`, `syncTools(ws, ns)`, and `webTools()`. |
 
 ### App data, sync, and polling
@@ -606,12 +616,9 @@ constructed on first access, so `sdk.chat` alone doesn't pay for the other 20.
 - `sdk.storage` uses the cloud backend when the client can authenticate, or a
   host-injected backend. There is no browser-local fallback. The app's own
   namespace is read-write; cross-app namespaces default to read-only and
-  require a grant (`sdk.storage.grants`). Cloud writes/reads are Pro-gated
+  require the `app.read:` / `app.write:` scope. Cloud writes/reads are Pro-gated
   (`PlanRequiredError` / `plan_required`); injected local backends are not.
   Collections support metadata queries, out-of-line blobs, and versioning.
-  Local UnifiedApp/desktop injects `MemoryBackend` + a shared `grantStore`
-  (see `createLocalSharingRuntime` in `@unifiedai/sdk/testing`) so sharing
-  works without production unified-api.
 - `sdk.fs` follows the same cloud/injected/no-fallback selection. It exposes a
   jailed POSIX-style tree with text/byte reads, writes, unique-string edits,
   listing, stat, and delete. Cloud fs is Pro-gated the same way.
@@ -619,13 +626,11 @@ constructed on first access, so `sdk.chat` alone doesn't pay for the other 20.
   optional snapshot then catches up, background polling reads deltas, `sync()`
   forces catch-up, and `apply()` performs optimistic writes with rollback on
   failure. Observe `workspace.status`; cursor epoch mismatch automatically
-  discards stale state and re-bootstraps. `sdk.sync.grants` shares a namespace
-  with other apps and authenticated agents. Bootstrap/delta/apply are
+  discards stale state and re-bootstraps. Bootstrap/delta/apply are
   Pro-gated; `listWorkspaces()` is not.
 - `videos.waitUntilReady()` polls every 5 seconds for up to 10 minutes by
   default, supports abort, throws on timeout, and returns both completed and
-  failed terminal jobs. `actions.awaitResult()` polls every 400 ms for up to
-  30 seconds and returns the last pending result on timeout.
+  failed terminal jobs.
 
 The hand-written guide in [`site/`](site/index.html) covers install, auth, the
 three text surfaces, streaming, and errors in more depth.

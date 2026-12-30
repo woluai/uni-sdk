@@ -18,6 +18,8 @@ export interface ArtifactRef {
     collection?: string | null;
     /** Owning project, when the caller knows it — lets the shell scope the app. */
     projectId?: string | null;
+    /** The workspace holding the record, for an item (see `ItemRef`). */
+    workspaceId?: string | null;
     /**
      * The app's own artifact kind ("issue", "note", "design"…). Apps that route
      * differently per kind need this; a search hit's `kind` and a link's

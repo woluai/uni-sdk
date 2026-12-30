@@ -142,6 +142,70 @@ describe("sdk.sync doc", () => {
     a.close();
   });
 
+  test("a socket back while an append is on its way over HTTP loses nothing", async () => {
+    for (const status of [200, 409]) {
+      const server = new FakeSyncServer();
+      server.refuseSockets(true);
+      let answer = () => {};
+      const held = new Promise<void>((r) => (answer = r));
+      let posts = 0;
+      const sdk = new UnifiedAI({
+        apiUrl: server.baseUrl,
+        token: "t",
+        fetch: (async (url: string, init?: RequestInit) => {
+          if (init?.method !== "POST" || !String(url).endsWith("/updates"))
+            return server.fetch(url, init);
+          posts++;
+          const res = await server.fetch(url, init);
+          await held; // stored, but the answer is slow
+          return status === 200
+            ? res
+            : Response.json({ code: "conflict", message: "no" }, { status });
+        }) as unknown as typeof fetch,
+      });
+      const a = sdk.sync.workspace("ws", { webSocket: server.WebSocket }).doc(DOC);
+      await a.load();
+      const settled: string[] = [];
+      const note = (name: string) => () => void settled.push(name);
+      a.append(enc("1")).then(note("1"), note("1"));
+      await until(() => posts === 1);
+      server.refuseSockets(false);
+      await until(() => a.live, 10_000); // sends "1" again
+      await until(() => settled.length === 1); // the socket confirms it first
+      // The socket takes these but its answer is still to come when the HTTP one lands.
+      a.append(enc("2")).then(note("2"), note("2"));
+      a.append(enc("3")).then(note("3"), note("3"));
+      answer();
+      await until(() => settled.length === 3);
+      expect(settled).toEqual(["1", "2", "3"]);
+      a.close();
+    }
+  }, 30_000);
+
+  test("a server that answers again ends a long wait for the socket", async () => {
+    const server = new FakeSyncServer();
+    const answer = server.fetch;
+    const doc = client(
+      Object.assign(server, {
+        fetch: (...a: Parameters<typeof answer>) =>
+          down ? Promise.reject(new TypeError("offline")) : answer(...a),
+      }),
+    ).doc(DOC);
+    let down = false;
+    await doc.load();
+    await until(() => doc.live);
+    // As after half a minute of failed tries.
+    (doc as unknown as { socket: { backoff: number } }).socket.backoff = 30_000;
+    down = true;
+    server.dropSockets();
+    await until(() => !doc.live);
+    await doc.catchUp();
+    down = false;
+    await doc.catchUp(); // the next poll
+    await until(() => doc.live);
+    doc.close();
+  });
+
   test("presence carries the server-stamped user and clears on close", async () => {
     const server = new FakeSyncServer();
     const a = client(server).doc(DOC);

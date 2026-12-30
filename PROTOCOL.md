@@ -221,6 +221,7 @@ Query params:
 - `client_id`
 - `redirect_uri` — `http://127.0.0.1:<ephemeral>/callback`
 - `response_type=code`
+- `scope` (optional) — extra access asked at first use, space separated (§Access)
 - `code_challenge`
 - `code_challenge_method=S256`
 - `state` — random per-request token; the loopback listener MUST ignore
@@ -258,7 +259,7 @@ token URL, with `/oauth/token` replaced by `/auth/qr`. All are `POST` with JSON.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `/auth/qr` | `{ "client": "app", "client_id", "device_name"? }` | `{ id, secret, expires_at }`; 400 when the client isn't registered |
+| `/auth/qr` | `{ "client": "app", "client_id", "device_name"?, "scope"? }` | `{ id, secret, expires_at }`; 400 when the client isn't registered |
 | `/auth/qr/<id>/status` | `{ "secret" }` | `{ status, expires_at, approver_initials? }`; 404 when unknown |
 | `/auth/qr/<id>/claim` | `{ "secret" }` | TokenSet JSON, once; 410 when not approved, too late or used |
 | `/auth/qr/<id>/cancel` | `{ "secret" }` | `{ ok: true }` |
@@ -367,7 +368,7 @@ Stored value is the `TokenSet` JSON, UTF-8.
 | `UNIFIEDAI_TOKEN_URL` | Override the OAuth token endpoint URL (testing / staging). |
 | `UNIFIEDAI_REVOKE_URL` | Override the OAuth revoke endpoint URL. Defaults to `tokenUrl` with `/oauth/token` → `/oauth/revoke`. |
 | `UNIFIEDAI_AUTHORIZE_URL` | Override the OAuth authorize endpoint URL (testing / staging). |
-| `UNIFIEDAI_API_URL` | Override the base URL for `/api/v1/*` and `/v1/messages` requests. Defaults to `https://api.unifiedai.app`. |
+| `UNIFIEDAI_API_URL` | Override the base URL for `/api/v1/*` and `/v1/messages` requests. Defaults to `https://wolu.ai`. |
 | `UNIFIEDAI_ECOSYSTEM_URL` | Authoritative local Ecosystem API base injected into a desktop-launched child process. Use with `UNIFIEDAI_ECOSYSTEM_TOKEN`. |
 | `UNIFIEDAI_ECOSYSTEM_TOKEN` | Bearer token paired with `UNIFIEDAI_ECOSYSTEM_URL` for the local Ecosystem API. |
 
@@ -404,12 +405,262 @@ Savings are observable through usage telemetry (character counts before/after
 compression per call). There are no new error codes: requesting compression
 never fails a call — surfaces without support simply ignore the parameter.
 
+## Apps and plugins
+
+One contract connects every app and plugin, Wolu's own included. An app says
+what its **items** are and what **actions** it answers; chat, projects, memory,
+people and other apps then reach it the same way. The walkthrough is
+[APP_GUIDE.md](APP_GUIDE.md#build-an-app); a whole small app is
+[`examples/outside-app`](examples/outside-app/README.md).
+
+- **app id**: the namespace (`ns`) of the app's records, `^[a-z0-9][a-z0-9-]{1,62}$`.
+  A desktop plugin's is `plugins/<id>`.
+- **item**: one record in a collection that an item type names. It is created by
+  writing the record (`sdk.storage`, `sdk.sync`, an action's `writes`).
+
+### Item references
+
+```ts
+interface ItemRef {
+  app: string;
+  type: string;          // the item type's name, not the collection
+  id: string;
+  workspaceId: string;   // where the record is: the owner's
+  fragment?: Record<string, unknown>; // the app's own locator; absent or {} = the whole item
+}
+```
+
+Text form: `wolu://item/<workspaceId>/<app>/<type>/<id>`, each part
+percent-encoded, the fragment as `?f=<encoded JSON>`. `formatItemRef` writes it;
+`parseItemRef` returns null for anything else. `itemRefToArtifactRef` /
+`artifactRefToItemRef` convert to the `openArtifact` shape (`kind` = type).
+
+### Registering an app
+
+```
+POST /registry/apps     { appId, display?, declaredScopes?, itemTypes?, endpointUrl?, openUrl?, actions? }  → RegisteredApp
+GET  /registry/apps     → { apps: RegisteredApp[] }      // the developer's own
+GET  /registry/whoami   → { appId, scopes }              // the signed-in app (class-4 enroll)
+```
+
+SDK: `sdk.actions.registerApp(input)` / `listApps()`, with the developer's own
+session or `uapi_` key; an app's token is refused (403 `forbidden`). What is left
+out stays as it was; `actions` given replaces them all. Another developer's id,
+or one of Wolu's, is 409 `app_id_taken`; a registration that does not check out
+is 400 `invalid_registration`. `endpointUrl` and `openUrl` are https with a
+public host. At most 20 item types and 50 actions. Until Wolu approves an app it
+works for its developer only.
+
+```ts
+interface ItemType {
+  type: string;          // ^[a-z][a-z0-9-]{0,39}$
+  label: string;
+  collection: string;    // ^[a-z][A-Za-z0-9_-]{0,63}$
+  titleField: string;    // the record field holding the title
+  previewField?: string; // a short text shown on the card
+  thumbField?: string;
+  mime?: string;
+  live?: { format: "yjs"; html?: string; titleMap?: [map: string, key: string] };
+}
+```
+
+A `live` type keeps its body in a document log (§Sync documents). `html` names
+the `Y.Text` holding it, which is what makes the item editable from outside.
+
+### Access
+
+| Scope | Lets the app | Asked |
+| --- | --- | --- |
+| `items` | keep its own items (implied) | — |
+| `share` | change who may use its items | at sign-in |
+| `agent` | have agents use it (§Actions) | at sign-in |
+| `chat` | have its items attached to messages | at sign-in |
+| `projects` | have its items added to projects | at sign-in |
+| `models` | call models on the person's plan | at sign-in |
+| `memory.read` | search memories | at first use |
+| `memory.suggest` | suggest memories | at first use |
+| `app.read:<app>` / `app.write:<app>` | another app's items and records | at first use |
+
+A registered app can only be given what its `declaredScopes` name, first-use
+ones included; `app.read:` / `app.write:` need no declaring.
+
+A call without the scope is **403** `{ "code": "access_needed", "scope": "…" }`,
+in the TS SDK `AccessNeededError` (a `ForbiddenError`) with `.scope`.
+
+To ask, the app signs in again with the extra `scope` (space separated on
+`/oauth/authorize`, the same string as `scope` in the `/auth/qr` body), then
+repeats the call:
+
+```ts
+try {
+  return await sdk.memories.search("coffee");
+} catch (e) {
+  if (!(e instanceof AccessNeededError)) throw e;
+  await sdk.requestAccess([e.scope as AccessScope]); // node entry; browsers pass `scope` to their sign-in
+  return sdk.memories.search("coffee");
+}
+```
+
+A person who declines leaves the app signed in as it was.
+
+For Wolu's own clients only (the person's sign-in, never an app's), SDK
+`sdk.appAccess`:
+
+```
+GET    /app-access         → AppApproval[]   // { app, name, scopes, itemTypes, approvedAt }
+PUT    /app-access/:app    { scopes, itemTypes? } → AppApproval   // :app percent-encoded; itemTypes: plugins only
+DELETE /app-access/:app    → 204             // turns the app off: sign-ins ended, sockets closed
+```
+
+### Items
+
+`sdk.items`. An app reaches its own items, and another app's with `app.read:` /
+`app.write:`. Paths are `/items/<workspaceId>/<app>/<type>/<id>`.
+
+```
+GET    /items?q&app&type&scope=mine|shared|all&before&limit   → { items: Item[], next: number | null }  // limit ≤ 100
+GET    /items/…                    → Item
+GET    /items/…/text               → { text, html?, seq?, truncated? }   // ≤ 200,000 characters
+GET    /items/…/thumb              → image bytes
+PATCH  /items/…                    { title }
+DELETE /items/…                    // owner or workspace member
+POST   /items/…/edits              { edits: ItemEdit[], expectSeq? }     // types with live.html
+GET    /items/…/access             → { people: [{ id, name, email, role }] }  // owner first
+PUT    /items/…/access/:userId     { role: "viewer" | "editor" }         // owner; needs `share`
+DELETE /items/…/access/:userId     // owner; a guest may remove themselves
+POST   /items/…/pictures           raw png/jpeg/webp/gif, ≤ 5 MB → { picture }
+GET    /items/…/pictures/:picture  → image bytes
+
+Item     = { ref: ItemRef, title, preview, hasThumb, updatedAt, role: "owner"|"editor"|"viewer",
+             othersCanEdit, owner: { id, name } | null, typeLabel, appName, openUrl }
+ItemEdit = { op: "append", text } | { op: "replace", find, text }
+```
+
+Edits take plain text; the server escapes it and makes paragraphs of blank
+lines. `replace` needs exactly one match in the visible text, else 409
+`find_missing` / `find_not_unique`. `text` of a live item is read from its
+document log, never the cached record.
+
+HTML in a shared item is unsafe input: whoever puts it on screen cleans it, on
+first load and on every remote change.
+
+### Items in projects
+
+`sdk.projects.addLink(projectId, { item, label?, role? })`, for the project's
+owner; an app needs `projects` and must be able to read the item. No collection
+is sent or returned: the server finds it from the item's type.
+
+```
+POST /projects/:id/links   { item: { app, type, id, workspaceId }, label?, role? } → ProjectLink
+```
+
+- An item the person can't read: 404 `item_not_found`. One already in the
+  project: its link, unchanged.
+- Every link comes back with `item: ItemRef | null` (null for a file or an
+  undeclared type), so open any of them through `sdk.items`.
+- An item in the person's own workspace is also read by the project's members
+  through `sdk.references`. An item anywhere else is not the project's to share:
+  `resolve` answers its title and time only to someone who has it now, and
+  `found: false` otherwise, deleted or unshared alike. The link and its label
+  stay.
+
+The other body (`targetApp`, `targetKind`, …) stays, for files and portions; the
+two are not mixed.
+
+### Memory
+
+`sdk.memories`. Needs the scope; the person's own chats do not.
+
+```
+POST /memories/search   { query, limit? ≤ 20 }  → { memories: [{ id, text, type, updatedAt }] }
+POST /memories/suggest  { text, type?, ref?: ItemRef } → { id }
+```
+
+`type` is `user | feedback | project | reference`. Search never returns private
+or on-device memories. A suggestion is kept as proposed, marked with the app, and
+unused until the person accepts it; `ref` must be one of the app's own items.
+`query` and `text` are at most 1000 characters.
+
+### Actions
+
+Chat runs what an app can do. `sdk.actions.accountApps()` lists it for this
+person and `runAccount()` runs one:
+
+```
+GET  /apps/actions                    → { apps: AccountApp[] }
+POST /apps/:app/actions/:action       { args? } | { approvalId }
+     → { status: "done", result } | { status: "needs_approval", approval } | { status: "changed" }
+```
+
+Every item type has `find`, `read`, `rename`, `delete` and (with `live.html`)
+`edit` with no code at all; an app cannot declare those ids. A declared action is
+`{ id, description, effect: "read" | "edit" | "major", params, external? }`:
+`id` matches `^[A-Za-z][A-Za-z0-9_]{0,63}$`; `params` is a JSON Schema of type
+`object` using only `type`, `properties`, `required`, `additionalProperties`,
+`items`, `enum`, `const`, `anyOf`, `uniqueItems`, `description`, `title`,
+`default` and the numeric and length limits. `external: true` (it changes data
+outside Wolu) asks the person before the request is even sent.
+
+#### The signed request
+
+Wolu `POST`s to the app's `endpointUrl`:
+
+```
+Wolu-Signature: <ES256 JWT>   header { alg: "ES256", kid, typ: "wolu-action+jwt" }
+                              claims { iss: "wolu", aud: "app:<app id>", jti, exp (60 s), sha256 }
+{ "id", "app", "action", "args", "user": { "id" }, "api": { "baseUrl", "token" }, "sentAt" }
+```
+
+`sha256` is the hex SHA-256 of the exact body; keys are at
+`<api origin>/.well-known/jwks.json`; `user.id` is this person for this app only;
+`api.token` reads this app's own data as them, for 2 minutes. The app answers
+within 15 s, at most 1 MB:
+
+```
+{ result?, writes?: Write[], docEdits?: [{ type, id, edits: ItemEdit[], expectSeq }], summary? }
+Write = { collection, id, patch, expectVersion? } | { collection, id, replace, expectVersion? }
+```
+
+The app never writes. Wolu applies `writes` to the app's own namespace (at most
+200) and `docEdits` to its live items, both the person's own, after working out
+from the records what changes; a delete or a loss of content waits for the
+person. `patch` removes a field with `null`; a delete is
+`patch: { deletedAt: <ISO time> }`. `summary` is shown as the app's own words.
+`expectVersion` is the record's `version` as the app read it (0: there was none):
+if it has moved since, nothing is written. `createActionHandler` fills it in for
+every record read through `data`. Any status but 2xx fails the call, and only the status is passed on.
+
+#### `createActionHandler`
+
+`@unifiedai/sdk/server` (Web Crypto and fetch only) is the whole endpoint:
+
+```ts
+import { createActionHandler } from "@unifiedai/sdk/server";
+
+export default { fetch: createActionHandler({ app: "todo", actions }) };
+```
+
+In order, it refuses: a method other than POST (405); a signature, audience or
+expiry that does not check out, before the body is read, or a body that does not
+match it (401 `bad_signature`); a repeated `id` (409 `repeated_request`); an
+unknown action (404); arguments outside `params` (400 `invalid_args`). Keys that
+cannot be fetched are 503. `ActionError` is answered 200 with
+`result: { refused, code }` so that its words arrive; any other throw is 500
+`action_failed` and is only logged.
+
+**Replay protection** by default is one process's memory: it does not cover a
+second instance, another Worker isolate or a restart, so a captured request could
+run once more on each within its 60 s. Where a repeat must never run twice, pass
+`replayStore: { add(id, expiresAt) }`, atomic and shared (a unique key, `SET NX`,
+a Durable Object), returning false for an id it has. Capturing a request takes
+breaking TLS or reading the app's own logs.
+
 ## Ecosystem API
 
 The **Ecosystem API** is the server-side surface that gives standalone apps (and
 external agents over MCP) the same interconnection services embedded apps get
-from the desktop shell: projects, artifacts, memory, and cross-app actions. It
-is a **contract, not a place** — it has two hostings that MUST expose identical
+from the desktop shell, projects above all (items, memory and actions are §Apps
+and plugins). It is a **contract, not a place** — it has two hostings that MUST expose identical
 routes, shapes, and policy order:
 
 - **Cloud hosting** — unified-api under `UNIFIEDAI_API_URL` at `/api/v1/*`,
@@ -477,144 +728,6 @@ Omitting `policy` on PATCH leaves it unchanged; policy fields are merged
 shallowly (a partial `policy` patches only the named keys). Member **mutations**
 are owner-only; a member gets read-only access to the project's shared reads.
 
-### Artifacts
-
-An **Artifact** is a canonical, self-contained export of an app's work
-(a design, doc, sheet) — independent of app-internal state and of whether the
-producing app is currently running. It is the representation the main chat, other
-apps, and external agents consume.
-
-```json
-// Artifact — the record
-{
-  "id": "string",
-  "projectId": "string | null",
-  "appId": "string",   // producing app, SERVER-attributed, never self-declared
-  "kind": "string",    // open vocab, namespaced: "docs/document", "sheets/spreadsheet", "design/canvas"
-  "title": "string",
-  "version": 0,          // current version pointer
-  "createdAt": 0,        // epoch ms
-  "updatedAt": 0
-}
-
-// ArtifactVersion — an immutable snapshot
-{
-  "artifactId": "string",
-  "version": 0,          // monotonic, server-assigned
-  "content": {},         // canonical machine-readable JSON; per-kind, owned by the producing app; MUST be self-contained (no refs into app-private storage)
-  "previewRef": { "bucket": "string", "path": "string", "mime": "string" }, // optional rendered preview; fetch a signed URL via GET .../preview
-  "text": "string",      // REQUIRED plain-text projection for search/embedding/LLM context
-  "contributedBy": "string", // client attribution, SERVER-stamped
-  "createdAt": 0
-}
-```
-
-- `text` is **required** on every version — it is what makes artifacts uniformly
-  queryable (chat search, memory link-events, MCP context) without knowing the
-  kind. An app that cannot render text forgoes searchability.
-- Versions are **whole snapshots** (no deltas). The append-only version list is
-  what lets chat reference an artifact "as of" a prior version.
-- `content` schema is owned by the producing app and published via its manifest
-  `kinds` field so consumers (including external agents) can interpret it;
-  `previewRef` + `text` keep an artifact useful to consumers that cannot.
-
-```
-GET  /artifacts?projectId=&kind=          → { artifacts: Artifact[] }   // projectId REQUIRED in v1 (local hosting); kind filter is Phase 2
-POST /artifacts                            Body: { projectId?, kind, title, content, text, previewB64?, previewMime? }
-                                           → { artifact, version }         // creates the artifact + version 1
-GET  /artifacts/:id                        → { artifact, latest }          // latest = newest ArtifactVersion
-POST /artifacts/:id/versions               Body: { content, text, previewB64?, previewMime? }
-                                           → { artifact, version }         // appends a version, bumps the pointer
-GET  /artifacts/:id/versions/:v            → { version }                   // content + text (preview via signed URL)
-GET  /artifacts/:id/preview?v=             → { url, mime }                 // signed URL to the version's preview (defaults to latest)
-```
-
-A chat reference is `artifact://<id>@<version>`, resolved through these routes.
-
-### Memory
-
-The memory ledger is **append-only events**. A write is a batch append; the
-server stamps `id`, `createdAt`, and (per the taint rule above) `taintOrigin`.
-Writes from untrusted callers (`app:*`, `mcp-external`) are **proposals**,
-surfaced for confirmation in the owning app; first-party (`host`) writes apply
-directly.
-
-```json
-// MemoryEvent — on read
-{
-  "id": "string",
-  "projectId": "string | null",
-  "type": "string",       // append vocabulary: "observation" | "summary" | "tombstone" | ...
-  "content": {},          // event payload (ledger-defined)
-  "taintOrigin": "string",// SERVER-stamped (host | app:<id> | mcp-external)
-  "provenance": {},       // source refs
-  "salience": {},         // optional salience inputs
-  "status": "applied | proposed",
-  "seq": 0,                // monotonic append cursor (the value echoed back as `cursor`)
-  "createdAt": 0
-}
-```
-
-```
-POST /memory/events                 Body: { projectId?, events: [{ type, content, provenance?, salience? }] }
-                                    → { events: MemoryEvent[] }   // each with server-stamped id/origin/status
-GET  /memory/events?since=&projectId=  → { events: MemoryEvent[], cursor }   // append-only sync; `since` is the opaque `seq` cursor
-POST /memory/query                  Body: { projectId?, query, k, hybrid? }
-                                    → { results }
-```
-
-`hybrid: true` requests RRF-fused lexical+vector ranking (the `mcp-external` read
-path); omitted/false is lexical-only. Ranking is still caller-class gated server-side —
-the flag can only *request* hybrid, never widen what the caller may read.
-
-`results` shape is hosting-dependent: the **cloud** hosting returns `[{ event, score }]`
-(RRF-fused for `mcp-external`); the **local** hosting returns the grant-gated,
-per-caller-redacted memory items directly (no score — it uses the full client-side
-scorer for ordering). Callers MUST treat an item's presence, not a numeric score, as
-the contract.
-
-- A **tombstone** is itself an append (`type: "tombstone"`, `content` naming the
-  target event id) — deletions never mutate history.
-- `POST /memory/query` ranking is caller-class gated: lexical (`tsvector`) for
-  shell/standalone callers; RRF-fused lexical+vector for the `mcp-external` read
-  path (vector rows populated lazily, so a not-yet-embedded row contributes only
-  its lexical score). The local hosting serves this query with the full
-  client-side retrieval scorer (MMR/salience/epoch).
-
-### Action registry
-
-Standalone apps participate in cross-app actions by **declaring** the same
-`ActionSpec` embedded apps use, then serving invocations over a **pull** channel
-(so a CLI behind NAT needs no reachable HTTPS endpoint). An optional push webhook
-is available for apps that can host one.
-
-```
-# Developer app identity (the platform-first root; appId is developer-chosen + unique)
-POST /registry/apps                 Body: { appId, display?, declaredScopes?, oauthClientId? }  → RegisteredApp
-GET  /registry/apps                 → { apps: RegisteredApp[] }     // the caller's own registered apps
-GET  /registry/whoami               → { appId, scopes }             // resolve the caller's app identity (class-4 enroll)
-
-# Action declaration + discovery
-POST /registry/actions              Body: { actions: ActionSpec[] }   // appId is SERVER-derived from the credential
-GET  /registry/actions?appId=       → { actions: RegisteredAction[] } // each with a `live` flag; discovery for the chat agent loop
-
-# Pull-based invocation transport
-POST /registry/invocations              Body: { appId, actionId, args }  → { id } | { status: "offline" }   // invoker enqueues
-GET  /registry/invocations/pending      → { invocations: [{ id, actionId, args }] }   // the app pulls (and clears) its work; marks it live
-POST /registry/invocations/:id/respond  Body: { result } | { error }   // only the TARGET app may respond
-GET  /registry/invocations/:id          → { status: "pending" } | { status: "done", result?, error? }   // invoker polls the result
-POST /registry/webhook                  Body: { url }   // optional: push invocations here instead of pull (https + public host)
-```
-
-- Wire action names remain `<appId>__<actionId>` — identical to the in-shell
-  path, so the (embedded)/(standalone) surfaces cannot drift. `ActionSpec` is the
-  exact shape from the shell (`src/apps/types.ts`); it is not redefined here.
-- **Liveness is explicit:** an app is *live* if it pulled its inbox recently or
-  registered a webhook. The chat agent loop treats actions of a non-live app as
-  unavailable and falls back to that app's artifacts.
-- A registered webhook makes delivery **push-only** (not also enqueued), so an app
-  that both handles the push and polls can't execute one invocation twice.
-
 ### Embedded apps
 
 An **embedded app** is a web bundle the desktop shell loads in-process: a
@@ -643,9 +756,8 @@ the normative contract between an app bundle and any host that loads it.
 }
 ```
 
-Each `actions[]` entry is the same `ActionSpec` the standalone action registry
-declares (it is deliberately **one shape**, so the embedded and standalone
-surfaces cannot drift):
+Each `actions[]` entry is an embedded app's `ActionSpec`, run inside the shell.
+(Actions an app's own server answers are §Actions.)
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -659,7 +771,7 @@ surfaces cannot drift):
 | `exposeToMcp` | boolean | Opt in to the external MCP surface. Default `false`. |
 
 Wire action names are `<appId>__<actionId>` (e.g. `docs__createDocument`) —
-identical to the standalone registry above. An app that can surface an artifact
+as below. An app that can surface an artifact
 MUST declare the ecosystem-standard `openArtifact` action **verbatim** from
 `OPEN_ARTIFACT_SPEC` in `@unifiedai/sdk` (hosts may assert deep equality); at
 runtime it registers a handler for it, typically via `makeOpenArtifactAdapter`.
@@ -934,7 +1046,7 @@ server → client
   { type: "ack",      doc, ref, seq }          // the sender's update is stored
   { type: "nack",     doc, ref, code, message }
   { type: "update",   doc, seq, data, origin } // to everyone else in the room
-  { type: "presence", doc, clientId, userId, state }   // userId is server-stamped
+  { type: "presence", doc, clientId, userId, user, state }   // userId and user: { id, name } are server-stamped
   { type: "poke",     syncId, ns: string[] }   // records changed: fetch a delta
   { type: "error",    message }
 ```
@@ -949,119 +1061,47 @@ server → client
   re-`join`, resend unacked updates (at-least-once) and catch up over HTTP.
   The hub is in memory on one instance.
 
-## Namespace sharing
+**Guests.** Someone an item is shared with is not a member of its workspace.
+Their socket is `…/live?item=<app>/<type>/<id>` (each part encoded): that one
+document, no pokes, and the document HTTP routes by the same rule. A viewer's
+`update` is nacked `read_only`. When access ends the socket closes with **4403**
+and clients MUST NOT reconnect. SDK: `sdk.sync.openItem(ref, itemType)` picks
+the right socket, gives the person's `role`, is read-only for a viewer, and
+`onAccess` reports a new role or `"ended"`.
 
-A generic, domain-agnostic grant layer so **any** marketplace app can expose a
-namespaced `sdk.storage` / `sdk.sync` resource to (a) other apps and
-(b) authenticated agents. No app-specific types (Issue, Milestone, …) belong
-in the SDK — the producing app owns the collection schema; consumers see
-opaque JSON records.
+## Namespace access
 
-Planner (and any future app) stores under its own namespace (e.g. `ns:
-"planner"`) and publishes grants. Grok Bot and other UnifiedApp apps consume
-those grants through the same SDK methods.
+An app reads and writes the records of its own namespace (`ns` = its app id).
+Another app's takes the `app.read:<app>` / `app.write:<app>` scope (§Access);
+the server refuses, clients only hide. A person's own credentials (session,
+`uapi_` key) are not limited.
 
-### Isolation & identity
-
-- **Isolation by default.** `sdk.storage.namespace()` and sync records whose
-  `ns` equals the caller's `appId` are always readable/writable by that app.
 - **Identity is host-stamped.** The SDK sends `x-unified-app: <appId>` on every
-  request. A client constructed with `callerKind: "agent"` also sends
-  `x-unified-caller: agent`. The server MUST re-derive caller class from the
-  credential (OAuth client, MCP, …) and MUST ignore a spoofed header.
-- An **unscoped** caller (no `appId`, first-party host / `uapi_` key) is not
-  grant-filtered — it sees every namespace. Marketplace apps always have an
-  `appId`.
+  request, and `x-unified-caller: agent` for `callerKind: "agent"`. The server
+  MUST derive the caller from the credential and ignore a spoofed header.
 
-### Grant shape
+### Local test doubles
 
-```json
-{
-  "id": "string",
-  "ns": "string",
-  "grantee": { "type": "app", "appId": "string" } | { "type": "agent" },
-  "mode": "read | readwrite",
-  "createdAt": 0,
-  "updatedAt": 0
-}
-```
-
-- `{ "type": "app", "appId" }` — another marketplace app (the same id the host
-  stamps on its SDK).
-- `{ "type": "agent" }` — any authenticated agent credential (Grok Bot,
-  `mcp-external`, or `callerKind: "agent"`). Agent grants are not app-scoped.
-- `mode: "readwrite"` implies `read`. Cross-app writes are allowed but uncommon;
-  consumers still have to open the namespace with `{ mode: "readwrite" }`.
-- Only the **owning app** (`ns === caller.appId`) may list/create/revoke grants
-  for that namespace. Re-granting the same grantee upserts `mode`.
-
-```
-GET    /storage/grants?ns=                 → { grants: NamespaceGrant[] }
-POST   /storage/grants                     Body: { ns?, grantee, mode? }  → NamespaceGrant
-DELETE /storage/grants/:id                 → { revoked: boolean }
-
-GET    /sync/grants?ns=                    → { grants: NamespaceGrant[] }
-POST   /sync/grants                        Body: { ns?, grantee, mode? }  → NamespaceGrant
-DELETE /sync/grants/:id                    → { revoked: boolean }
-```
-
-`ns` defaults to the caller's `appId`. Grants are **namespace-scoped**, not
-workspace-scoped: a sync grant on `"planner"` applies to that `ns` in every
-workspace the caller can access. unified-api MUST filter `bootstrap`/`delta`
-to granted namespaces and reject `apply` ops against an ungranted `ns` with
-`403 sync_not_granted`. Storage collection ops against an ungranted `ns`
-return `403 storage_not_granted`.
-
-### Agent access
-
-In-process agents (`sdk.agent.run`) are the calling app: bind
-`storageTools(sdk.storage.namespace())` / `syncTools(ws, ns)` (optionally with
-a collection allowlist and `write: true`). External/authenticated agents need
-a `{ type: "agent" }` grant, then use the same tools or the same
-`namespace("other-app")` / `workspace().collection(ns, name)` reads.
-
-### Local-dev wiring (no production API)
-
-This change is **local-first**. Production unified-api / unified-db deploy is
-out of scope. The cloud Pro-gate and grant HTTP paths stay in the contract so
-base-api can match them later; UnifiedApp desktop must work **in-process**.
-
-The host constructs one grant table and injects it into every per-app SDK:
+`MemoryBackend` (storage and fs) and `FakeSyncServer` refuse cross-app access
+the way the server does, from a `MemoryGrantStore` that a test fills in:
 
 ```ts
-import { MemoryGrantStore } from "@unifiedai/sdk";
-import { MemoryBackend } from "@unifiedai/sdk";
-import { createLocalSharingRuntime } from "@unifiedai/sdk/testing";
+import { MemoryBackend, MemoryGrantStore } from "@unifiedai/sdk";
 
-// One-liner for local UnifiedApp / tests:
-const host = createLocalSharingRuntime(); // optional { cloudPlanId: 0 } to model Free
-const planner = host.client({ appId: "planner" });
-const docs = host.client({ appId: "docs" });
-const grok = host.client({ appId: "grok-bot", callerKind: "agent" });
+const grants = new MemoryGrantStore();
+grants.upsert("planner", { type: "app", appId: "docs" }, "read");
+const backend = new MemoryBackend({ grants });
 ```
 
-Equivalent wiring by hand:
-
-- One `MemoryGrantStore` passed as `UnifiedAI({ grantStore })`,
-  `new MemoryBackend({ grants })`, and `new FakeSyncServer({ grants })`.
-- `FakeSyncServer.fetch` as the client's `fetch` + `apiUrl: server.baseUrl`.
-- Injected `MemoryBackend` so `sdk.storage` never opens `CloudStorageBackend`.
-- `callerKind: "agent"` on the Grok Bot client.
-
-Grant CRUD then stays in-process (`sdk.storage.grants` / `sdk.sync.grants`
-do not hit `/storage/grants` or `/sync/grants` HTTP). `FakeSyncServer`
-filters bootstrap/delta/apply against the same table. Set
-`cloudPlanId: 0` to exercise `plan_required` locally — do not call
-production billing.
-
-Injected local backends (`MemoryBackend`, a host snapshot store) are **not**
-Pro-gated. Only the fake/cloud sync HTTP paths (`bootstrap`/`delta`/`apply`)
-honor `cloudPlanId`.
+Pass it as `new UnifiedAI({ appId: "docs", storage: backend })` and the same
+`grants` to `new FakeSyncServer({ grants })`. Refusals are `storage_not_granted`
+and `sync_not_granted`. Set `cloudPlanId: 0` on the fake server to exercise
+`plan_required`. Injected local backends are **not** Pro-gated; only the
+fake/cloud sync HTTP paths (`bootstrap`/`delta`/`apply`) honor `cloudPlanId`.
 
 ### Cloud persistence is Pro-gated
 
-Cloud paths — `POST /storage/*` (except grant CRUD MAY be gated the same way),
-`POST /fs/*`, and `GET|POST /sync/:workspaceId/{bootstrap,delta,apply}` — require
+Cloud paths — `POST /storage/*`, `POST /fs/*`, and `GET|POST /sync/:workspaceId/{bootstrap,delta,apply}` — require
 a paid plan. **Free is `plans.id = 0`** (the same numbering as
 `users.me().account_type`). Pro is a higher id in the `plans` table; this
 client treats `plan.id > 0` as entitled and does **not** hard-code a Pro id.
@@ -1172,6 +1212,9 @@ Sync API (HTTP status in parentheses):
   (`/storage/*`, `/fs/*`, `/sync/:id/{bootstrap,delta,apply}`). Body includes
   `required_plan: "Pro"` and `current_plan_id`. SDKs MUST key off the body
   `code` (403 alone is `forbidden` / grant-denial). Upgrade-shaped, not a 500.
+- `access_needed` (403) — an app without the scope; the body names it (§Access).
+- `read_only` (403, or a `nack`) — a viewer wrote to a document.
+- `access_ended` — SDK only: a write to a document no longer shared with the person.
 - `storage_not_granted` (403) — cross-app `sdk.storage` access without a grant.
 - `sync_not_granted` (403) — `apply` (or a filtered read that the client still
   attempted as a write) against a namespace the caller has no grant for.
@@ -1187,16 +1230,11 @@ Ecosystem API (returned by both hostings; HTTP status in parentheses):
 - `policy_denied` (403) — scopes admit the route but the per-project policy or a
   per-app grant does not (e.g. `appContrib` excludes a standalone caller, or
   `mcpRead` is false for an `mcp-external` reader).
-- `artifact_not_found` (404) — no artifact/version for the id (`artifact://`
-  resolution failures use this).
 - `app_not_registered` (403) — an `actions:register`/OAuth caller whose
   `oauth_clients.id` has no linked `registered_apps` row, so app identity cannot
   be attributed.
-- `route_not_found` (404) — no ecosystem route matches the method+path (distinct
-  from `artifact_not_found`, which means the route matched but the resource is
-  absent).
-- `bad_request` (400) — a required parameter is missing or malformed (e.g. a
-  `list_artifacts` with no `projectId`, or a `search_memory` with no `query`).
+- `route_not_found` (404) — no ecosystem route matches the method+path.
+- `bad_request` (400) — a required parameter is missing or malformed.
 - `timeout` (504) — the local hosting forwarded the request to the webview but no
   reply arrived within the per-request deadline.
 - `internal` (500) — an unclassified handler error; the message is diagnostic

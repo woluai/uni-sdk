@@ -4,6 +4,7 @@ import type { TokenSet } from "../core/_internal/tokens";
 import { type UnifiedAIOptions as BaseOptions, UnifiedAI as BaseUnifiedAI } from "../core/client";
 import { UnifiedAIAuthError, UnifiedError } from "../core/errors";
 import type { Identity } from "../core/identity";
+import type { AccessScope } from "../resources/declare";
 import { type DiscoveryReader, createDefaultDiscoveryReader } from "./_internal/discovery";
 import { type EnvReader, defaultEnvReader } from "./_internal/env";
 import { requestHandoff } from "./_internal/handoff";
@@ -91,6 +92,8 @@ export interface SignInOptions {
   readonly qr?: QrPrompt;
   /** Gives up the browser or QR sign-in, e.g. to offer the other; bootstrap() rejects with `aborted`. */
   readonly signal?: AbortSignal;
+  /** Scopes to ask for, when this call opens the browser or shows a code. See `requestAccess`. */
+  readonly scope?: readonly AccessScope[];
 }
 
 /**
@@ -547,7 +550,7 @@ export class UnifiedAI extends BaseUnifiedAI {
    */
   private async doBootstrap(
     generationAtStart: number,
-    { qr, signal }: SignInOptions,
+    { qr, signal, scope }: SignInOptions,
   ): Promise<void> {
     const clientId = this.resolveClientId();
 
@@ -590,19 +593,60 @@ export class UnifiedAI extends BaseUnifiedAI {
       if (disc) tokens = await this.tryHandoff(disc.port, clientId, "discovery", handoffToken);
     }
     if (!tokens) {
-      this.emitAuthEvent({ type: qr ? "qr_start" : "browser_pkce_start" });
-      const ask = {
-        clientId,
-        authorizeUrl: this.authorizeUrl,
-        tokenUrl: this.tokenUrl,
-        fetch: this.options.fetch,
-        ...(signal && { signal }),
-      };
-      tokens = qr
-        ? await signInWithQr({ ...ask, ...qr })
-        : await runBrowserPkce({ ...ask, openUrl: this.openUrl, loopback: this.loopback });
+      tokens = await this.askPerson(clientId, { qr, signal, scope });
     }
     await this.persistBootstrapTokens(clientId, tokens, generationAtStart);
+  }
+
+  /** The browser (PKCE) or a QR code: the steps a person takes part in. */
+  private askPerson(
+    clientId: string,
+    { qr, signal, scope }: { [K in keyof SignInOptions]: SignInOptions[K] | undefined },
+  ): Promise<TokenSet> {
+    this.emitAuthEvent({ type: qr ? "qr_start" : "browser_pkce_start" });
+    const ask = {
+      clientId,
+      authorizeUrl: this.authorizeUrl,
+      tokenUrl: this.tokenUrl,
+      fetch: this.options.fetch,
+      ...(signal && { signal }),
+      ...(scope && { scope }),
+    };
+    return qr
+      ? signInWithQr({ ...ask, ...qr })
+      : runBrowserPkce({ ...ask, openUrl: this.openUrl, loopback: this.loopback });
+  }
+
+  /**
+   * Ask the person for access the app does not have yet — after an
+   * `AccessNeededError`, `await sdk.requestAccess([err.scope])` and make the
+   * call again. Opens the browser (or shows a QR code with `{ qr }`); the new
+   * sign-in replaces the current one. Declining rejects with the current
+   * session untouched.
+   */
+  async requestAccess(
+    scope: readonly AccessScope[],
+    options: Omit<SignInOptions, "scope"> = {},
+  ): Promise<void> {
+    if (this.options.token !== undefined) {
+      throw new UnifiedError(
+        "not_implemented",
+        "requestAccess() needs an OAuth session; with `token`, sign the person in again with `scope`",
+      );
+    }
+    const generationAtStart = this.sessionGeneration;
+    const clientId = this.resolveClientId();
+    const tokens = await this.askPerson(clientId, { ...options, scope });
+    // A refresh of the old tokens must land first, not on top of the new ones.
+    await this.refreshPromise?.catch(() => {});
+    // A sign-out meanwhile wins (persistBootstrapTokens revokes and rejects).
+    await this.persistBootstrapTokens(clientId, tokens, generationAtStart);
+    this.autoBootstrapArmed = false;
+    this.session.markSignedIn({
+      expiresAt: tokens.expires_at * 1000,
+      identity: this.identityFromTokens(tokens),
+    });
+    this.scheduleProactiveRefresh();
   }
 
   /**

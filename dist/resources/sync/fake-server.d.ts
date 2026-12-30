@@ -23,7 +23,7 @@ export interface FakeSyncServerOptions {
      */
     cloudPlanId?: number;
     /**
-     * Share this grant table with `MemoryBackend` / `UnifiedAI({ grantStore })`
+     * Share this grant table with `MemoryBackend`
      * in the same local host process. Omit to create a private table.
      */
     grants?: MemoryGrantStore;
@@ -130,7 +130,6 @@ export declare class FakeSyncServer {
      * app identity is grant-filtered.
      */
     private nsVisible;
-    private handleGrants;
 }
 export {};
 //# sourceMappingURL=fake-server.d.ts.map

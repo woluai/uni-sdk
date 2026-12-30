@@ -28,6 +28,7 @@ function link(over: Partial<ProjectLink> = {}): ProjectLink {
     label: "Landing page",
     role: "member",
     addedByApp: "planner",
+    item: null,
     hasSnapshot: false,
     snapshotPreview: null,
     createdAt: 0,

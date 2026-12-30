@@ -1,4 +1,4 @@
-import type { WorkspaceSync } from "../sync.js";
+import type { WorkspaceSync } from "../sync/index.js";
 import type { ToolSpec } from "./types.js";
 export interface SyncToolsOptions {
     /** Collection names the model may touch. Omit to allow any name in `ns`. */

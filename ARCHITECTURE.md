@@ -12,7 +12,8 @@ without forcing any consumer to bundle Node-only or test-only modules.
 @unifiedai/sdk           → browser-safe (default; zero `node:*` deps; minified)
 @unifiedai/sdk/node      → strict superset; adds OAuth/PKCE/keychain/loopback
 @unifiedai/sdk/logos     → brand-logo helpers (~58 KB data-URI table, kept out of the core bundle)
-@unifiedai/sdk/testing   → test doubles (FakeSyncServer, createLocalSharingRuntime)
+@unifiedai/sdk/testing   → test doubles (FakeSyncServer)
+@unifiedai/sdk/server    → createActionHandler; Web Crypto and fetch only (Workers, Bun, Node)
 @unifiedai/sdk/yjs       → bindYDoc(doc, ydoc) for sdk.sync documents (yjs is an optional peer dep)
 ```
 
@@ -28,7 +29,8 @@ src/
 ├── logos/
 │   └── index.ts              # @unifiedai/sdk/logos entry — brand-logo helpers (~58 KB data-URIs)
 ├── testing/
-│   └── index.ts              # @unifiedai/sdk/testing entry — FakeSyncServer + local sharing runtime
+│   └── index.ts              # @unifiedai/sdk/testing entry — FakeSyncServer
+├── server/                   # @unifiedai/sdk/server entry — action requests: verify, read, answer
 ├── yjs/
 │   └── index.ts              # @unifiedai/sdk/yjs entry — bindYDoc over a SyncDoc
 ├── auth/
@@ -55,21 +57,24 @@ src/
 │       └── upload-progress.ts# upload progress tracking
 ├── resources/                # one file (or dir) per resource; browser-safe
 │   ├── _internal/            # chunkedUpload, contentDisposition, mime, poll
-│   ├── _kv/                  # shared keys, records, queries, namespace/backend resolution, grants
+│   ├── _kv/                  # shared keys, records, queries, namespace/backend resolution, test-double grants
 │   ├── agent/                # tool-loop scaffolding (agent, fs-tools, storage-tools, sync-tools, web-tools)
-│   ├── sharing.ts            # public namespace-grant types (sdk.storage.grants / sdk.sync.grants)
+│   ├── sharing.ts            # grant types for the test doubles
 │   ├── fs/                   # jailed file workspace (cloud backend, path jail, errors)
 │   ├── storage/              # typed collections (cloud + in-memory backends)
 │   ├── sync/                 # workspace sync engine, document logs (doc.ts), live socket (live.ts) (+ fake-server, exported via /testing)
 │   ├── actions.ts            # ─┐
-│   ├── artifacts.ts          #  │
+│   ├── appAccess.ts          #  │
 │   ├── audio.ts              #  │
 │   ├── chat.ts               #  │
 │   ├── embeddings.ts         #  │
 │   ├── files.ts              #  │
 │   ├── helpers.ts            #  │ flat single-file resources
 │   ├── images.ts             #  │
-│   ├── memory.ts             #  │
+│   ├── itemRef.ts            #  │
+│   ├── items.ts              #  │
+│   ├── declare.ts            #  │
+│   ├── memories.ts           #  │
 │   ├── messages.ts           #  │
 │   ├── models.ts             #  │
 │   ├── projects.ts           #  │

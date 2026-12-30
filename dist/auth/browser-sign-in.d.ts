@@ -1,4 +1,5 @@
 import type { TokenSet } from "../core/_internal/tokens.js";
+import type { AccessScope } from "../resources/declare.js";
 export interface LoopbackHandle {
     readonly redirectUri: string;
     waitForCode(expectedState: string): Promise<string>;
@@ -15,6 +16,11 @@ export interface BrowserSignInArgs {
     readonly fetch?: typeof globalThis.fetch;
     readonly openUrl: OpenUrl;
     readonly loopback: LoopbackServer;
+    /**
+     * Ask for these scopes (a first-use request). Without it the person is asked
+     * for the install scopes the app declares.
+     */
+    readonly scope?: readonly AccessScope[];
     /** Stops waiting for the browser; rejects with `aborted`. */
     readonly signal?: AbortSignal;
 }

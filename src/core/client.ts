@@ -1,6 +1,6 @@
 import { Actions } from "../resources/actions";
 import { Agent } from "../resources/agent";
-import { Artifacts } from "../resources/artifacts";
+import { AppAccess } from "../resources/appAccess";
 import { Audio } from "../resources/audio";
 import { Chat } from "../resources/chat";
 import { Decisions } from "../resources/decisions";
@@ -9,7 +9,8 @@ import { Files } from "../resources/files";
 import { Fs } from "../resources/fs";
 import { Helpers } from "../resources/helpers";
 import { Images } from "../resources/images";
-import { Memory } from "../resources/memory";
+import { Items } from "../resources/items";
+import { Memories } from "../resources/memories";
 import { Messages } from "../resources/messages";
 import { Models } from "../resources/models";
 import { Projects } from "../resources/projects";
@@ -58,7 +59,7 @@ const RESERVED_HEADERS = new Set([
   "x-unified-caller",
 ]);
 
-const DEFAULT_API_URL = "https://api.unifiedai.app";
+const DEFAULT_API_URL = "https://wolu.ai";
 
 // Browser bundles don't have `process`. Read env vars defensively so importing
 // the SDK in a Vite/Workers/edge runtime doesn't throw at construction time.
@@ -206,37 +207,27 @@ export class UnifiedAI extends Core {
     return this.#resource(References);
   }
 
-  /**
-   * Artifacts (`sdk.artifacts`). The cross-app export contract — publish a
-   * canonical, self-contained snapshot of an app's work (design/doc/sheet) that
-   * chat, other apps, and external agents can consume. Versions are whole
-   * snapshots; `resolveRef` reads an `artifact://<id>@<v>` reference.
-   *
-   * @deprecated The server routes (`/api/v1/artifacts`) are removed; every call
-   * fails. Use `sdk.projects` links and `sdk.references.resolve` instead.
-   */
-  get artifacts(): Artifacts {
-    return this.#resource(Artifacts);
+  /** Items of every app (`sdk.items`): list, read, rename, edit, share, pictures. */
+  get items(): Items {
+    return this.#resource(Items);
   }
 
   /**
-   * Agent memory (`sdk.memory`). The server-side append-only ledger — append
-   * events (the server stamps taint origin + applied/proposed status from the
-   * credential), sync since a cursor, and lexically query. Standalone-app parity
-   * with the desktop shell's memory.
-   *
-   * @deprecated The server ledger (`/api/v1/memory/events`) is removed; every call
-   * fails. Memory lives in app-namespaced storage (`sdk.storage`).
+   * Wolu's memory of the person (`sdk.memories`): search and suggest. Needs the
+   * `memory.read` / `memory.suggest` access.
    */
-  get memory(): Memory {
-    return this.#resource(Memory);
+  get memories(): Memories {
+    return this.#resource(Memories);
+  }
+
+  /** What each app may do (`sdk.appAccess`). For the person's own sign-in. */
+  get appAccess(): AppAccess {
+    return this.#resource(AppAccess);
   }
 
   /**
-   * Cross-app actions (`sdk.actions`). Declare this app's ActionSpecs and SERVE
-   * invocations over a pull channel (`serve(handlers)` polls, runs, responds) — or
-   * INVOKE another app's action (`invoke` + `awaitResult`). Offline apps report as
-   * unavailable so callers can fall back to artifacts.
+   * App actions (`sdk.actions`): run one on the account, or register your app and
+   * the actions Wolu calls its endpoint with.
    */
   get actions(): Actions {
     return this.#resource(Actions);
@@ -247,7 +238,7 @@ export class UnifiedAI extends Core {
    * swappable backend — the server-backed Cloud store (unified-api → Supabase)
    * when a token is configured, or a host-injected backend. Requires a token (or
    * an injected backend): there is no local browser fallback. Cross-app and
-   * agent access go through {@link Storage.grants}. Cloud paths are Pro-gated
+   * agent access go through sharing grants. Cloud paths are Pro-gated
    * (`PlanRequiredError`).
    */
   get storage(): Storage {

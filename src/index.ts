@@ -48,6 +48,7 @@ export {
   AuthenticationError,
   BadRequestError,
   ForbiddenError,
+  AccessNeededError,
   NotFoundError,
   DeprecatedModelError,
   RateLimitError,
@@ -92,9 +93,12 @@ export * from "./localAgents/index";
 export * from "./resources/agent/index";
 export * from "./resources/audio";
 export * from "./resources/actions";
-export * from "./resources/artifacts";
+export * from "./resources/appAccess";
+export * from "./resources/declare";
+export * from "./resources/itemRef";
+export * from "./resources/items";
 export * from "./resources/chat";
-export * from "./resources/memory";
+export * from "./resources/memories";
 export * from "./resources/embeddings";
 export * from "./resources/decisions";
 export * from "./resources/files";
@@ -118,8 +122,7 @@ export * from "./resources/openArtifact";
 // reference ".../storage/index.js" (the dts-fixup would otherwise produce a
 // non-resolving ".../storage.js").
 export * from "./resources/storage/index";
-// Generic namespace sharing (grants for storage + sync). Types live here so
-// the storage and sync barrels don't double-export them.
+// The in-process grant table of the test doubles (MemoryBackend, FakeSyncServer).
 export * from "./resources/sharing";
 // Explicit /index: sync is a directory barrel (same dts-fixup reason as storage).
 export * from "./resources/sync/index";

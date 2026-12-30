@@ -25,7 +25,16 @@ export interface LiveSocketOptions {
   wsBaseUrl?: string;
   /** Injected for tests / node; defaults to `globalThis.WebSocket`. */
   webSocket?: typeof WebSocket;
+  /**
+   * A socket for one shared item (`<app>/<type>/<id>`, each part encoded), as a
+   * guest opens it. When the server closes it with 4403 it stays closed.
+   */
+  item?: string;
+  onAccessEnded?: () => void;
 }
+
+/** The server's close code for "your access ended". */
+const CLOSE_FORBIDDEN = 4403;
 
 export type Listener = (frame: LiveFrame) => void;
 
@@ -34,7 +43,12 @@ function withApiPrefix(base: string): string {
   return /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
 }
 
-export function liveSocketUrl(client: Core, workspaceId: string, explicit?: string): string {
+export function liveSocketUrl(
+  client: Core,
+  workspaceId: string,
+  explicit?: string,
+  item?: string,
+): string {
   const api = client.apiUrl.trim();
   const configured = localAgentsConfig().wsBaseUrl?.trim();
   const base =
@@ -44,6 +58,7 @@ export function liveSocketUrl(client: Core, workspaceId: string, explicit?: stri
     `${typeof location !== "undefined" ? location.origin : "http://localhost"}/api/v1`;
   const url = new URL(`${base}/sync/${encodeURIComponent(workspaceId)}/live`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  if (item) url.searchParams.set("item", item);
   return url.toString();
 }
 
@@ -51,6 +66,7 @@ export class LiveSocket {
   /** Server-assigned id for this connection (from `hello`); null while closed. */
   clientId: string | null = null;
   private ws: WebSocket | null = null;
+  private refused = false;
   private holders = 0;
   private readonly listeners = new Set<Listener>();
   private readonly connectListeners = new Set<(connected: boolean) => void>();
@@ -146,6 +162,12 @@ export class LiveSocket {
     }
   }
 
+  /** The server can be reached again: don't sit out the rest of a long wait. */
+  wake(): void {
+    this.backoff = BACKOFF_MIN_MS;
+    if (this.retryTimer) void this.connect();
+  }
+
   private hidden(): boolean {
     return typeof document !== "undefined" && document.visibilityState === "hidden";
   }
@@ -165,14 +187,14 @@ export class LiveSocket {
   }
 
   private async connect(): Promise<void> {
-    if (!this.WS || this.ws || this.holders === 0 || this.hidden()) return;
+    if (!this.WS || this.ws || this.refused || this.holders === 0 || this.hidden()) return;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     const token = await (this.client as Core & { accessToken?: () => Promise<string> })
       .accessToken?.()
       .catch(() => "");
     if (this.ws || this.holders === 0) return;
-    const url = liveSocketUrl(this.client, this.workspaceId, this.opts.wsBaseUrl);
+    const url = liveSocketUrl(this.client, this.workspaceId, this.opts.wsBaseUrl, this.opts.item);
     let ws: WebSocket;
     try {
       ws = token ? new this.WS(url, [`unified-bearer.${token}`]) : new this.WS(url);
@@ -196,11 +218,15 @@ export class LiveSocket {
       }
       emit(this.listeners, frame);
     };
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       if (this.ws !== ws) return;
       this.ws = null;
       const was = this.connected;
       this.clientId = null;
+      if (this.opts.item && e?.code === CLOSE_FORBIDDEN) {
+        this.refused = true;
+        return this.opts.onAccessEnded?.();
+      }
       if (was) emit(this.connectListeners, false);
       this.scheduleRetry();
     };

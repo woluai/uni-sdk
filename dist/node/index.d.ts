@@ -1,6 +1,6 @@
 export { Core } from "../core/core.js";
 export type { CacheConfig, CoreOptions, RequestOptions, RetryAttempt, RetryConfig, RetryListener, TokenProvider, } from "../core/core.js";
-export { UnifiedError, UnifiedAIError, UnifiedAIAuthError, AuthenticationError, BadRequestError, ForbiddenError, NotFoundError, DeprecatedModelError, RateLimitError, UsageLimitError, PlanRequiredError, planRequiredError, isPlanRequiredBody, ServerError, StreamInterruptedError, buildHttpError, httpErrorCodeFromStatus, } from "../core/errors.js";
+export { UnifiedError, UnifiedAIError, UnifiedAIAuthError, AuthenticationError, BadRequestError, ForbiddenError, AccessNeededError, NotFoundError, DeprecatedModelError, RateLimitError, UsageLimitError, PlanRequiredError, planRequiredError, isPlanRequiredBody, ServerError, StreamInterruptedError, buildHttpError, httpErrorCodeFromStatus, } from "../core/errors.js";
 export type { UnifiedErrorCode, UnifiedAIAuthErrorCode, UnifiedAIHttpErrorCode, } from "../core/errors.js";
 export type { Identity } from "../core/identity.js";
 export { Session } from "../core/session.js";
@@ -12,9 +12,12 @@ export { extractServerMessage, formatBody, httpErrorMessage, } from "../core/_in
 export * from "../resources/agent/index.js";
 export * from "../resources/audio.js";
 export * from "../resources/actions.js";
-export * from "../resources/artifacts.js";
+export * from "../resources/appAccess.js";
+export * from "../resources/declare.js";
+export * from "../resources/itemRef.js";
+export * from "../resources/items.js";
 export * from "../resources/chat.js";
-export * from "../resources/memory.js";
+export * from "../resources/memories.js";
 export * from "../resources/embeddings.js";
 export * from "../resources/decisions.js";
 export * from "../resources/files.js";

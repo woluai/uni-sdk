@@ -9,7 +9,7 @@ import {
 import { storageTools, syncTools } from "../../src/resources/agent";
 import { MemoryBackend } from "../../src/resources/storage";
 import { PLAN_FREE_ID, isCloudPlan } from "../../src/resources/usage";
-import { FakeSyncServer, createLocalSharingRuntime } from "../../src/testing";
+import { FakeSyncServer } from "../../src/testing";
 
 interface Note extends Record<string, unknown> {
   id: string;
@@ -26,23 +26,13 @@ function pair(ownerApp = "notes", readerApp = "docs") {
 }
 
 describe("namespace sharing (storage)", () => {
-  test("owner can grant another app read access to its namespace", async () => {
-    const { owner, reader } = pair();
+  test("a grant lets another app read the namespace, and only read it", async () => {
+    const { backend, owner, reader } = pair();
     const notes = owner.storage.namespace().collection<Note>("notes", { key: "id" });
     await notes.put({ id: "n1", title: "Hello", body: "world" });
 
     expect(() => reader.storage.namespace("notes")).toThrow(/no grant/);
-
-    const grant = await owner.storage.grants.grant({
-      grantee: { type: "app", appId: "docs" },
-      mode: "read",
-    });
-    expect(grant.ns).toBe("notes");
-    expect(grant.grantee).toEqual({ type: "app", appId: "docs" });
-    expect(grant.mode).toBe("read");
-
-    const listed = await owner.storage.grants.list();
-    expect(listed.map((g) => g.id)).toEqual([grant.id]);
+    backend.grants.upsert("notes", { type: "app", appId: "docs" }, "read");
 
     const shared = reader.storage.namespace("notes");
     expect(shared.mode).toBe("read");
@@ -57,11 +47,8 @@ describe("namespace sharing (storage)", () => {
   });
 
   test("readwrite grant lets the consumer write when they request that mode", async () => {
-    const { owner, reader } = pair();
-    await owner.storage.grants.grant({
-      grantee: { type: "app", appId: "docs" },
-      mode: "readwrite",
-    });
+    const { backend, owner, reader } = pair();
+    backend.grants.upsert("notes", { type: "app", appId: "docs" }, "readwrite");
     const shared = reader.storage.namespace("notes", { mode: "readwrite" });
     await shared
       .collection<Note>("notes", { key: "id" })
@@ -72,12 +59,12 @@ describe("namespace sharing (storage)", () => {
   });
 
   test("agent grant lets callerKind:agent read; an app client still cannot", async () => {
-    const { owner, reader, agent } = pair();
+    const { backend, owner, reader, agent } = pair();
     await owner.storage
       .namespace()
       .collection<Note>("notes", { key: "id" })
       .put({ id: "n1", title: "secret", body: "" });
-    await owner.storage.grants.grant({ grantee: { type: "agent" }, mode: "read" });
+    backend.grants.upsert("notes", { type: "agent" }, "read");
 
     expect(() => reader.storage.namespace("notes")).toThrow(/no grant/);
     const ns = agent.storage.namespace("notes");
@@ -86,33 +73,21 @@ describe("namespace sharing (storage)", () => {
     });
   });
 
-  test("revoke removes access", async () => {
-    const { owner, reader } = pair();
-    const grant = await owner.storage.grants.grant({
-      grantee: { type: "app", appId: "docs" },
-    });
+  test("a removed grant removes access", async () => {
+    const { backend, reader } = pair();
+    const grant = backend.grants.upsert("notes", { type: "app", appId: "docs" }, "read");
     expect(reader.storage.namespace("notes").id).toBe("notes");
-    expect(await owner.storage.grants.revoke(grant.id)).toBe(true);
+    expect(backend.grants.delete(grant.id)).toBe(true);
     expect(() => reader.storage.namespace("notes")).toThrow(/no grant/);
   });
 
-  test("an app cannot grant someone else's namespace", async () => {
-    const { reader } = pair();
-    await expect(
-      reader.storage.grants.grant({
-        ns: "notes",
-        grantee: { type: "app", appId: "docs" },
-      }),
-    ).rejects.toThrow(/owning app/);
-  });
-
   test("storageTools read the bound namespace; write tools are opt-in", async () => {
-    const { owner, agent } = pair();
+    const { backend, owner, agent } = pair();
     await owner.storage
       .namespace()
       .collection<Note>("notes", { key: "id" })
       .put({ id: "n1", title: "Hello", body: "world" });
-    await owner.storage.grants.grant({ grantee: { type: "agent" }, mode: "read" });
+    backend.grants.upsert("notes", { type: "agent" }, "read");
 
     const readOnly = storageTools(agent.storage.namespace("notes"), {
       collections: ["notes"],
@@ -134,7 +109,7 @@ describe("namespace sharing (storage)", () => {
     );
     expect(blocked.isError).toBe(true);
 
-    await owner.storage.grants.grant({ grantee: { type: "agent" }, mode: "readwrite" });
+    backend.grants.upsert("notes", { type: "agent" }, "readwrite");
     const writable = storageTools(agent.storage.namespace("notes", { mode: "readwrite" }), {
       collections: ["notes"],
       write: true,
@@ -161,12 +136,6 @@ describe("namespace sharing (sync)", () => {
       { ns: "notes", collection: "notes", id: "n1", metadata: { title: "Private" } },
     ]);
 
-    const owner = new UnifiedAI({
-      apiUrl: server.baseUrl,
-      token: "t",
-      appId: "planner",
-      fetch: server.fetch as unknown as typeof fetch,
-    });
     const other = new UnifiedAI({
       apiUrl: server.baseUrl,
       token: "t",
@@ -180,10 +149,7 @@ describe("namespace sharing (sync)", () => {
     expect(otherWs.collection("planner", "issues").list()).toEqual([]);
     expect(otherWs.collection("notes", "notes").list()).toEqual([]);
 
-    await owner.sync.grants.grant({
-      grantee: { type: "app", appId: "docs" },
-      mode: "read",
-    });
+    server.grants.upsert("planner", { type: "app", appId: "docs" }, "read");
 
     const other2 = new UnifiedAI({
       apiUrl: server.baseUrl,
@@ -226,13 +192,7 @@ describe("namespace sharing (sync)", () => {
     server.seed("ws", [
       { ns: "planner", collection: "issues", id: "i1", metadata: { title: "Ship" } },
     ]);
-    const owner = new UnifiedAI({
-      apiUrl: server.baseUrl,
-      token: "t",
-      appId: "planner",
-      fetch: server.fetch as unknown as typeof fetch,
-    });
-    await owner.sync.grants.grant({ grantee: { type: "agent" }, mode: "read" });
+    server.grants.upsert("planner", { type: "agent" }, "read");
 
     const agent = new UnifiedAI({
       apiUrl: server.baseUrl,
@@ -398,68 +358,5 @@ describe("sharing helpers", () => {
       expect((err as UnifiedError).code).toBe("storage_not_granted");
       expect((err as UnifiedError).status).toBeUndefined();
     }
-  });
-});
-
-describe("local UnifiedApp / desktop path", () => {
-  test("createLocalSharingRuntime shares storage + sync + agent without production HTTP", async () => {
-    const host = createLocalSharingRuntime();
-    const planner = host.client({ appId: "planner" });
-    const docs = host.client({ appId: "docs" });
-    const grok = host.client({ appId: "grok-bot", callerKind: "agent" });
-
-    await planner.storage
-      .namespace()
-      .collection<Note>("notes", { key: "id" })
-      .put({ id: "n1", title: "Ship", body: "" });
-    host.server.seed("ws", [
-      { ns: "planner", collection: "issues", id: "i1", metadata: { title: "Ship" } },
-    ]);
-
-    expect(() => docs.storage.namespace("planner")).toThrow(/no grant/);
-
-    await planner.storage.grants.grant({ grantee: { type: "app", appId: "docs" }, mode: "read" });
-    await planner.sync.grants.grant({ grantee: { type: "app", appId: "docs" }, mode: "read" });
-    await planner.storage.grants.grant({ grantee: { type: "agent" }, mode: "read" });
-    await planner.sync.grants.grant({ grantee: { type: "agent" }, mode: "read" });
-
-    expect(
-      await docs.storage.namespace("planner").collection<Note>("notes", { key: "id" }).get("n1"),
-    ).toMatchObject({ title: "Ship" });
-
-    const docsWs = docs.sync.workspace("ws");
-    await docsWs.start();
-    await docsWs.sync();
-    expect(
-      docsWs
-        .collection("planner", "issues")
-        .list()
-        .map((r) => r.metadata.title),
-    ).toEqual(["Ship"]);
-    await docsWs.stop();
-
-    const tools = storageTools(grok.storage.namespace("planner"), { collections: ["notes"] });
-    const got = await tools[0]?.execute(
-      { collection: "notes", id: "n1" },
-      new AbortController().signal,
-    );
-    expect(got?.isError).toBeUndefined();
-    expect(JSON.parse(got?.content ?? "null")).toMatchObject({ title: "Ship" });
-  });
-
-  test("local Pro gate: Free FakeSyncServer still returns PlanRequiredError (no production billing)", async () => {
-    const host = createLocalSharingRuntime({ cloudPlanId: PLAN_FREE_ID });
-    const planner = host.client({ appId: "planner" });
-    const ws = planner.sync.workspace("ws");
-    await ws.start();
-    await expect(ws.sync()).rejects.toBeInstanceOf(PlanRequiredError);
-    await ws.stop();
-    await planner.storage
-      .namespace()
-      .collection<Note>("notes", { key: "id" })
-      .put({ id: "n1", title: "local", body: "" });
-    expect(
-      await planner.storage.namespace().collection<Note>("notes", { key: "id" }).get("n1"),
-    ).toMatchObject({ title: "local" });
   });
 });
