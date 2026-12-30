@@ -4751,6 +4751,11 @@ class SyncDoc {
     }
     this.flushHttp();
   }
+  settled(p) {
+    const i = this.pending.indexOf(p);
+    if (i >= 0)
+      this.pending.splice(i, 1);
+  }
   httpFlushing = false;
   async flushHttp() {
     if (this.httpFlushing)
@@ -4770,13 +4775,13 @@ class SyncDoc {
             },
             retry: false
           });
-          this.pending.shift();
+          this.settled(p);
           this.ownSeq(p, res.seq);
         } catch (err) {
           const e = err;
           const status = e.status;
           if (status !== undefined && status < 500 && status !== 429) {
-            this.pending.shift();
+            this.settled(p);
             p.reject(Object.assign(new Error(e.message), {
               code: typeof e.body?.code === "string" ? e.body.code : e.code,
               status,
@@ -6433,5 +6438,5 @@ export {
   createLocalSharingRuntime
 };
 
-//# debugId=0FC4C9817803BAE164756E2164756E21
+//# debugId=5E632D3CF4771E2F64756E2164756E21
 //# sourceMappingURL=index.js.map

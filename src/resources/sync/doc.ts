@@ -315,6 +315,12 @@ export class SyncDoc {
     void this.flushHttp();
   }
 
+  /** Take out this one: a socket that came back meanwhile may have confirmed it, and the first is another by now. */
+  private settled(p: Pending): void {
+    const i = this.pending.indexOf(p);
+    if (i >= 0) this.pending.splice(i, 1);
+  }
+
   private httpFlushing = false;
 
   private async flushHttp(): Promise<void> {
@@ -334,13 +340,13 @@ export class SyncDoc {
             },
             retry: false,
           });
-          this.pending.shift();
+          this.settled(p);
           this.ownSeq(p, res.seq);
         } catch (err) {
           const e = err as Error & { status?: number; code?: unknown; body?: { code?: unknown } };
           const status = e.status;
           if (status !== undefined && status < 500 && status !== 429) {
-            this.pending.shift();
+            this.settled(p);
             // Same shape as a socket nack: `code` is the server's code (e.g. doc_seq_conflict).
             p.reject(
               Object.assign(new Error(e.message), {
