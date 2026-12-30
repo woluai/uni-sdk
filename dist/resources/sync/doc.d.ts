@@ -73,6 +73,8 @@ export declare class SyncDoc {
     catchUp(): Promise<void>;
     private doCatchUp;
     private flushPending;
+    /** Take out this one: a socket that came back meanwhile may have confirmed it, and the first is another by now. */
+    private settled;
     private httpFlushing;
     private flushHttp;
     private syncPolling;
